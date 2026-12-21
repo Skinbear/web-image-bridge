@@ -4,8 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import * as c from '../scripts/lib/clients.mjs';
-import { polishPrompt } from '../src/providers/polish.ts';
-import { polishSetting, readSettings, routeEnv, saveSettings } from '../src/utils/settings.ts';
+import { polishSetting, promptRule, readSettings, routeEnv, saveSettings } from '../src/utils/settings.ts';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-clients-'));
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -37,15 +36,42 @@ test('JSON client: env added by the user is kept on reconnect; a missing file is
   assert.deepEqual(JSON.parse(read(f)).mcpServers['web-image-bridge'], { command: 'node', args: ['b.js'], env: { PROXY_SERVER: 'p' } });
 });
 
+test('JSON reconnect is a no-op for a matching entry and keeps the previous backup', () => {
+  const original = '\uFEFF{"theme":"dark"}';
+  const f = file('reconnect.json', original);
+  assert.equal(c.jsonConnect(f, 'node', 'a.js', { existingOnly: true }), false);
+  assert.equal(read(f), original);
+  c.jsonConnect(f, 'node', 'a.js');
+  const customFormat = JSON.stringify(JSON.parse(read(f)));
+  fs.writeFileSync(f, customFormat, 'utf-8');
+  assert.equal(c.jsonConnect(f, 'node', 'a.js', { existingOnly: true }), true);
+  assert.equal(read(f), customFormat);
+  assert.equal(read(`${f}.wib-backup`), original);
+});
+
+test('backup failure leaves the config intact and no temporary files behind', () => {
+  const f = file('blocked.json', '{}');
+  fs.mkdirSync(`${f}.wib-backup`);
+  assert.throws(() => c.jsonConnect(f, 'node', 'a.js'));
+  assert.equal(read(f), '{}');
+  assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith('.tmp')), []);
+});
+
 test('a config we cannot understand is never changed', () => {
-  for (const text of ['{ broken', '[]', '{"mcpServers": []}']) {
+  const badEntries = [null, 0, 'manual', [], {}, { command: 'x', args: 1 }, { command: 'x', type: 'http' }, { command: 'x', url: 'manual' }]
+    .map((v) => JSON.stringify({ mcpServers: { [c.SERVER_NAME]: v } }));
+  for (const text of ['{ broken', '[]', '{"mcpServers": []}', ...badEntries]) {
     const f = file('bad.json', text);
     assert.throws(() => c.jsonConnect(f, 'node', 's'), /没有改动/);
+    assert.throws(() => c.jsonDisconnect(f), /没有改动/);
     assert.equal(read(f), text);
+    assert.equal(fs.existsSync(`${f}.wib-backup`), false);
   }
-  const y = file('bad.yml', 'key: value\n');
-  assert.throws(() => c.dshConnect(y, 'node', 's'), /没有改动/);
-  assert.equal(read(y), 'key: value\n');
+  for (const text of ['key: value\n', '---\nkey: value\n', '- insert: []\nkey: value\n']) {
+    const y = file('bad.yml', text);
+    assert.throws(() => c.dshConnect(y, 'node', 's'), /没有改动/);
+    assert.equal(read(y), text);
+  }
 });
 
 test('dsh: block is appended once and removed exactly; manual entries are left alone', () => {
@@ -64,11 +90,72 @@ test('dsh: block is appended once and removed exactly; manual entries are left a
   assert.equal(read(f), manual);
 });
 
-test('settings: saved values, removal, environment precedence', () => {
+test('dsh: edits in place, preserves original backup and ignores similarly named plugins', () => {
+  const before = '- insert:\r\n    - id: mcp-web-image-bridge-other\r\n';
+  const f = file('reconnect.yml', before);
+  assert.equal(c.dshConnected(f), false);
+  c.dshConnect(f, 'node', 'a.js');
+  c.dshConnect(f, 'node', 'a.js');
+  assert.equal(read(`${f}.wib-backup`), before);
+  const after = '- insert: []\r\n';
+  fs.appendFileSync(f, after, 'utf-8');
+  c.dshConnect(f, 'node', 'b.js');
+  assert.equal(read(f), before + c.dshBlock('node', 'b.js').replaceAll('\n', '\r\n') + after);
+  assert.ok(c.dshDisconnect(f));
+  assert.equal(read(f), before + after);
+});
+
+test('dsh: never replace or remove broken, duplicate, inline or modified blocks', () => {
+  const block = c.dshBlock('node', 's');
+  const begin = '# >>> web-image-bridge >>>';
+  const end = '# <<< web-image-bridge <<<';
+  for (const text of [
+    begin, end, end + '\n' + begin, 'prefix ' + block, block + block,
+    block.replace(end, '- insert: []\n' + end), block.replace('600000', '900000'),
+    '- insert: [{id: "mcp-web-image-bridge"}]\n',
+    '- insert:\n    - id: custom\n      config: { serverName: web-image-bridge }\n',
+  ]) {
+    const f = file('broken.yml', text);
+    assert.throws(() => c.dshConnect(f, 'node', 's'), /没有改动/);
+    assert.throws(() => c.dshDisconnect(f), /手动/);
+    assert.equal(read(f), text);
+    assert.equal(fs.existsSync(`${f}.wib-backup`), false);
+  }
+});
+
+test('dsh: disconnecting the last item restores an empty YAML array', () => {
+  for (const before of ['[]\r\n', '# retain user comments\n[]\n']) {
+    const f = file('empty.yml', before);
+    c.dshConnect(f, 'node', 'a.js');
+    assert.ok(c.dshDisconnect(f));
+    assert.equal(read(f), before);
+  }
+});
+
+test('skill: ownership requires matching frontmatter, updates are backed up and removal is scoped', () => {
+  const skills = path.join(dir, 'skills');
+  const target = path.join(skills, c.SERVER_NAME, 'SKILL.md');
+  const template = file('template.md', '---\nname: web-image-bridge\n---\n');
+  c.installSkill(skills, template);
+  assert.equal(read(target), read(template));
+  const custom = '---\nname: other\n---\nname: web-image-bridge\n';
+  fs.writeFileSync(target, custom, 'utf-8');
+  assert.throws(() => c.installSkill(skills, template), /没有改动/);
+  assert.equal(c.removeSkill(skills), false);
+  assert.equal(read(target), custom);
+  const old = read(template) + 'old content';
+  fs.writeFileSync(target, old, 'utf-8');
+  c.installSkill(skills, template);
+  assert.ok(c.removeSkill(skills));
+  assert.equal(read(`${target}.wib-backup`), old);
+  assert.equal(fs.existsSync(target), false);
+});
+
+test('settings: saved values, removal, environment precedence', async () => {
   const f = file('settings.json');
   assert.deepEqual(readSettings(f), {});
-  saveSettings({ preferredProvider: 'gemini', promptPolish: true }, f);
-  assert.deepEqual(saveSettings({ preferredProvider: undefined }, f), { promptPolish: true });
+  await saveSettings({ preferredProvider: 'gemini', promptPolish: true }, f);
+  assert.deepEqual(await saveSettings({ preferredProvider: undefined }, f), { promptPolish: true });
   assert.equal(polishSetting({}, { promptPolish: true }), true);
   assert.equal(polishSetting({ PROMPT_POLISH: '0' }, { promptPolish: true }), false);
   assert.equal(polishSetting({}, {}), undefined);
@@ -76,7 +163,8 @@ test('settings: saved values, removal, environment precedence', () => {
   assert.equal(routeEnv({ DEFAULT_PROVIDER_ORDER: 'chatgpt' }, { preferredProvider: 'gemini' }).DEFAULT_PROVIDER_ORDER, 'chatgpt');
 });
 
-test('polish keeps the idea verbatim and treats edits differently', () => {
-  assert.ok(polishPrompt(' 一只猫 ', false).endsWith('创意：一只猫'));
-  assert.match(polishPrompt('改成水彩', true), /保持不变[\s\S]*要求：改成水彩$/);
+test('the rule for chat models: never chosen counts as off, like the switch on the settings page', () => {
+  assert.match(promptRule(false), /已关闭.*原话一字不改.*不要扩写/);
+  assert.match(promptRule(true), /已开启.*由你.*扩写.*原样发给网页/);
+  assert.equal(promptRule(polishSetting({}, {}) ?? false), promptRule(false));
 });

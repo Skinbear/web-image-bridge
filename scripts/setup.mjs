@@ -4,11 +4,11 @@
  *
  *   node scripts/setup.mjs                 menu (first run: guided install)
  *   node scripts/setup.mjs install [--login chatgpt|gemini|all|none] [--polish on|off] [--connect claude,claude-code,dsh|none] [--no-shortcut]
- *   node scripts/setup.mjs login | polish | connect | generate | status | update | uninstall
+ *   node scripts/setup.mjs studio | login | polish | connect | generate | status | check-update | update | uninstall
  *
  * Options given on the command line are not asked for.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,8 +19,9 @@ import { parseArgs } from 'node:util';
 import * as clients from './lib/clients.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CLI = path.join(ROOT, 'dist', 'cli.js');
-const SERVER = path.join(ROOT, 'dist', 'mcp-server.js');
+const DIST = path.join(ROOT, 'dist');
+const CLI = path.join(DIST, 'cli.js');
+const SERVER = path.join(DIST, 'mcp-server.js');
 const HOME = os.homedir();
 const APP_HOME = path.join(HOME, '.web-image-bridge');
 const WIN = process.platform === 'win32';
@@ -30,6 +31,11 @@ const REPO = 'https://github.com/Skinbear/web-image-bridge';
 /** WIB_UPDATE_URL: a mirror or a fork. */
 const ZIP_URL = process.env.WIB_UPDATE_URL || `${REPO}/archive/refs/heads/main.zip`;
 const SHORTCUT = 'web-image-bridge 管理菜单.lnk';
+/** What is known about new versions and the last update. The studio shows it (src/studio/updates.ts). */
+const UPDATE_FILE = path.join(APP_HOME, 'studio', 'update.json');
+const CHECK_EVERY_MS = 12 * 3600_000;
+/** Started by the studio, without a window of its own: its helpers must not open one either. */
+const windowsHide = !process.stdout.isTTY;
 
 // ---------------------------------------------------------------------------
 // console
@@ -45,7 +51,10 @@ const dim = color(90);
 const say = (s = '') => process.stdout.write(`${s}\n`);
 const ok = (s) => say(`${green('✔')} ${s}`);
 const warn = (s) => say(`${yellow('!')} ${s}`);
-const bad = (s) => say(`${red('✘')} ${s}`);
+function bad(message) {
+  say(`${red('✘')} ${message}`);
+  return false;
+}
 const step = (s) => say(`\n${cyan('▶')} ${bold(s)}`);
 
 class Cancelled extends Error {}
@@ -115,85 +124,133 @@ const exists = (...p) => fs.existsSync(path.join(...p));
 const version = () => readJson(path.join(ROOT, 'package.json'))?.version ?? '?';
 const settings = () => readJson(path.join(APP_HOME, 'settings.json')) ?? {};
 const LOCK_STAMP = path.join(ROOT, 'node_modules', '.wib-lock-hash');
-const lockHash = () => crypto.createHash('sha256').update(fs.readFileSync(path.join(ROOT, 'package-lock.json'))).digest('hex');
+const lockHash = () => crypto.createHash('sha256').update(fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf-8')).digest('hex');
+function runtimeReady() {
+  const deps = readJson(path.join(ROOT, 'package.json'))?.dependencies;
+  return deps && Object.keys(deps).every((pkg) => exists(ROOT, 'node_modules', pkg, 'package.json'));
+}
 
 function depsReady() {
   try {
-    return fs.readFileSync(LOCK_STAMP, 'utf-8') === lockHash();
+    return fs.readFileSync(LOCK_STAMP, 'utf-8') === lockHash() && runtimeReady() && exists(ROOT, 'node_modules', 'typescript', 'package.json');
   } catch {
     return false;
   }
 }
-const built = () => fs.existsSync(CLI) && fs.existsSync(SERVER);
-const installed = () => built() && exists(ROOT, 'node_modules', 'playwright-core');
+const built = (dir = DIST) => exists(dir, 'cli.js') && exists(dir, 'mcp-server.js');
+const installed = () => built() && runtimeReady();
 
-/** Run our CLI. capture=true returns stdout instead of showing it; 'stdout' still shows errors and progress. */
-function cli(args, capture = false) {
+/** Keep stdout for parsing and pass CLI errors and recovery instructions through to the user. */
+function cli(args, stderr = 'inherit') {
   const r = spawnSync(process.execPath, [CLI, ...args], {
     cwd: ROOT,
     encoding: 'utf-8',
-    stdio: ['ignore', capture ? 'pipe' : 'inherit', capture === true ? 'ignore' : 'inherit'],
+    windowsHide,
+    stdio: ['ignore', 'pipe', stderr],
     env: { ...process.env, LOG_LEVEL: process.env.LOG_LEVEL ?? 'warn' },
   });
   return { ok: r.status === 0, out: r.stdout ?? '' };
 }
 const cliJson = (args) => {
   try {
-    return JSON.parse(cli(args, true).out);
+    const result = cli(args);
+    return result.ok ? JSON.parse(result.out.replace(/^\uFEFF/, '')) : null;
   } catch {
     return null;
   }
 };
 /** Constant command lines only: npm / claude are .cmd files on Windows and need a shell. */
-const shell = (command, opts = {}) => spawnSync(command, { cwd: ROOT, shell: true, stdio: ['ignore', 'inherit', 'inherit'], ...opts }).status === 0;
+const shell = (command, env = {}) => spawnSync(command, {
+  cwd: ROOT, shell: true, windowsHide, stdio: ['ignore', 'inherit', 'inherit'], env: { ...process.env, ...env },
+}).status === 0;
 const hasCommand = (name) => spawnSync(WIN ? `where ${name}` : `command -v ${name}`, { shell: true, stdio: 'ignore' }).status === 0;
 
 // ---------------------------------------------------------------------------
 // clients
 // ---------------------------------------------------------------------------
 
-/** Folders Claude Desktop may read its config from (the Store build keeps its own copy). */
+/** Folders Claude Desktop may read its config from: the current one, the older one, and the one of the Store build. */
 function claudeDirs() {
   if (process.platform === 'darwin') return [path.join(HOME, 'Library', 'Application Support', 'Claude')];
   if (!WIN) return [path.join(HOME, '.config', 'Claude')];
-  const packages = path.join(process.env.LOCALAPPDATA ?? path.join(HOME, 'AppData', 'Local'), 'Packages');
-  let store = [];
-  try {
-    store = fs.readdirSync(packages).filter((d) => /^Claude_/i.test(d)).map((d) => path.join(packages, d, 'LocalCache', 'Roaming', 'Claude'));
-  } catch {
-    /* no Store apps */
-  }
-  return [path.join(process.env.APPDATA ?? path.join(HOME, 'AppData', 'Roaming'), 'Claude'), ...store];
+  const local = process.env.LOCALAPPDATA ?? path.join(HOME, 'AppData', 'Local');
+  const inside = (dir, ...rest) => {
+    try {
+      return fs.readdirSync(dir).filter((d) => /^claude_/i.test(d)).map((d) => path.join(dir, d, ...rest));
+    } catch {
+      return []; // not there
+    }
+  };
+  return [
+    ...inside(path.join(local, 'Claude-Data')),
+    path.join(process.env.APPDATA ?? path.join(HOME, 'AppData', 'Roaming'), 'Claude'),
+    ...inside(path.join(local, 'Packages'), 'LocalCache', 'Roaming', 'Claude'),
+  ];
 }
 const claudeFiles = () => claudeDirs().filter((d) => fs.existsSync(d)).map((d) => path.join(d, 'claude_desktop_config.json'));
-const DSH_DIR = path.join(HOME, '.dsh');
+const DSH_DIR = process.env.DSH_HOME || path.join(HOME, '.dsh');
 const DSH_FILE = path.join(DSH_DIR, 'cordis.patch.yml');
 const SKILL = path.join(ROOT, 'templates', 'SKILL.md');
+const CLAUDE_CODE_FILE = path.join(HOME, '.claude.json');
 const CLAUDE_CODE_SKILLS = path.join(HOME, '.claude', 'skills');
+
+/** Adds 「生图工作室」 to the sidebar of DeepSeek Harness. Only these two profiles have a window. */
+const DSH_PLUGIN = path.join(ROOT, 'dsh-plugin');
+const DSH_PLUGIN_NAME = 'dsh-web-image-bridge';
+const dshProfiles = () => ['desktop', 'web'].filter((p) => exists(DSH_DIR, 'profiles', p, 'package.json'));
+const hasDshPlugin = (profile) => !!readJson(path.join(DSH_DIR, 'profiles', profile, 'package.json'))?.dependencies?.[DSH_PLUGIN_NAME];
+/** Constant arguments, as with shell(). The package manager's output only matters when it fails. */
+function dshPlugin(profile, args) {
+  const r = spawnSync(`dsh plugin --profile ${profile} ${args}`, {
+    cwd: ROOT, shell: true, encoding: 'utf-8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, WIB_PLUGIN: DSH_PLUGIN },
+  });
+  if (r.status !== 0) say(dim(`${r.stdout ?? ''}${r.stderr ?? ''}`.trim()));
+  return r.status === 0;
+}
+/** Returns what the user should know. */
+function addDshPlugin() {
+  const byHand = `在 DeepSeek Harness 里打开「插件」→「添加插件」，填入 ${DSH_PLUGIN}`;
+  const profiles = dshProfiles();
+  if (!profiles.length || !hasCommand('dsh')) return `左侧栏的「生图工作室」需要手动添加：${byHand}`;
+  if (!profiles.every((p) => dshPlugin(p, `add ${WIN ? '"%WIB_PLUGIN%"' : '"$WIB_PLUGIN"'}`))) {
+    throw new Error(`对话里的生图工具已接入，但侧栏插件没有装上（原因见上）。也可以手动添加：${byHand}`);
+  }
+  return '重启后，左侧栏会出现「生图工作室」。';
+}
 
 const CLIENTS = {
   claude: {
     label: 'Claude 桌面版',
     found: () => claudeFiles().length > 0,
-    connected: () => claudeFiles().some(clients.jsonConnected),
-    connect: () => claudeFiles().forEach((f) => clients.jsonConnect(f, process.execPath, SERVER)),
+    // An older folder may still be there: only the current one counts, and it is not known which that is.
+    connected: () => claudeFiles().length > 0 && claudeFiles().every(clients.jsonConnected),
+    connect: () => {
+      for (const f of claudeFiles()) clients.jsonConnect(f, process.execPath, SERVER);
+      return '想在左侧栏打开「生图工作室」：重新打开后，在 Claude 的 Code 页新建会话，对它说「把生图工作室放到侧栏」。';
+    },
     disconnect: () => claudeFiles().map(clients.jsonDisconnect).some(Boolean),
     after: '完全退出 Claude（右下角托盘图标 → 退出）再重新打开',
+    left: '如果 Claude 左侧栏里有「生图工作室」页面，请在 Claude 里取消固定或删除它。',
   },
   'claude-code': {
     label: 'Claude Code（命令行）',
     found: () => hasCommand('claude'),
-    connected: () => clients.SERVER_NAME in (readJson(path.join(HOME, '.claude.json'))?.mcpServers ?? {}),
+    connected: () => clients.jsonConnected(CLAUDE_CODE_FILE),
     connect: () => {
-      if (CLIENTS['claude-code'].connected()) shell(`claude mcp remove --scope user ${clients.SERVER_NAME}`, { stdio: 'ignore' });
-      if (!shell(`claude mcp add --scope user ${clients.SERVER_NAME} -- "${process.execPath}" "${SERVER}"`)) throw new Error('claude mcp add 执行失败');
+      // Keep the user's env and other settings. Removing first can leave a broken setup if add fails.
+      const updated = clients.jsonConnect(CLAUDE_CODE_FILE, process.execPath, SERVER, { existingOnly: true });
+      if (!updated) {
+        const paths = WIN ? '"%WIB_NODE%" "%WIB_SERVER%"' : '"$WIB_NODE" "$WIB_SERVER"';
+        if (!shell(`claude mcp add --scope user ${clients.SERVER_NAME} -- ${paths}`, { WIB_NODE: process.execPath, WIB_SERVER: SERVER })) {
+          throw new Error('claude mcp add 执行失败');
+        }
+      }
       clients.installSkill(CLAUDE_CODE_SKILLS, SKILL);
     },
     disconnect: () => {
-      const skill = clients.removeSkill(CLAUDE_CODE_SKILLS);
-      if (!CLIENTS['claude-code'].connected()) return skill;
-      if (!shell(`claude mcp remove --scope user ${clients.SERVER_NAME}`)) throw new Error('claude mcp remove 执行失败');
-      return true;
+      const connected = CLIENTS['claude-code'].connected();
+      if (connected && !shell(`claude mcp remove --scope user ${clients.SERVER_NAME}`)) throw new Error('claude mcp remove 执行失败');
+      return clients.removeSkill(CLAUDE_CODE_SKILLS) || connected;
     },
     after: '重新打开 Claude Code',
   },
@@ -201,26 +258,31 @@ const CLIENTS = {
     label: 'DeepSeek Harness',
     found: () => fs.existsSync(DSH_DIR),
     connected: () => clients.dshConnected(DSH_FILE),
+    noSidebar: () => dshProfiles().some((p) => !hasDshPlugin(p)),
     connect: () => {
       clients.dshConnect(DSH_FILE, process.execPath, SERVER);
       clients.installSkill(path.join(DSH_DIR, 'skills'), SKILL);
+      return addDshPlugin();
     },
     disconnect: () => {
-      const skill = clients.removeSkill(path.join(DSH_DIR, 'skills'));
-      return clients.dshDisconnect(DSH_FILE) || skill;
+      const plugins = dshProfiles().filter(hasDshPlugin);
+      const stuck = plugins.filter((p) => !dshPlugin(p, `remove ${DSH_PLUGIN_NAME}`));
+      const removed = [clients.removeSkill(path.join(DSH_DIR, 'skills')), clients.dshDisconnect(DSH_FILE)].some(Boolean);
+      if (stuck.length) throw new Error('侧栏插件没有移除。请在 DeepSeek Harness 的「插件」里卸载「生图工作室」');
+      return removed || plugins.length > 0;
     },
     after: '重启 DeepSeek Harness',
   },
 };
 
-function connectOne(id) {
-  const c = CLIENTS[id];
-  try {
-    c.connect();
-    ok(`已接入 ${c.label}。请${c.after}。`);
-  } catch (e) {
-    bad(`接入 ${c.label} 失败：${e.message}`);
+function parseClients(value) {
+  if (value === undefined) return undefined;
+  const ids = [...new Set(value.split(',').map((id) => id.trim()))];
+  if (ids.length === 1 && ids[0] === 'none') return [];
+  if (ids.some((id) => !Object.hasOwn(CLIENTS, id))) {
+    throw new Error(`--connect 只能是 ${Object.keys(CLIENTS).join('、')}（多个用逗号分隔）或 none`);
   }
+  return ids;
 }
 
 function showManualConfig() {
@@ -229,25 +291,29 @@ function showManualConfig() {
 }
 
 async function doConnect(preset) {
-  const found = Object.keys(CLIENTS).filter((id) => CLIENTS[id].found());
-  if (preset !== undefined) {
-    const ids = preset.split(',').map((s) => s.trim()).filter((s) => s && s !== 'none');
-    for (const id of ids) {
-      if (!CLIENTS[id]) bad(`未知的客户端：${id}（可选 ${Object.keys(CLIENTS).join('、')}）`);
-      else if (!found.includes(id)) warn(`没有检测到 ${CLIENTS[id].label}，已跳过`);
-      else connectOne(id);
-    }
-    return;
-  }
-  step('接入 AI 客户端');
-  if (!found.length) {
+  const ids = preset ?? Object.keys(CLIENTS).filter((id) => CLIENTS[id].found());
+  if (!preset) step('接入 AI 客户端');
+  if (!preset && !ids.length) {
     warn('没有检测到 Claude 桌面版、Claude Code 或 DeepSeek Harness。不接入也可以直接用菜单里的「生成图片」。');
-    return showManualConfig();
+    showManualConfig();
   }
-  for (const id of found) {
+  let complete = true;
+  for (const id of ids) {
     const c = CLIENTS[id];
-    if (await yes(c.connected() ? `${c.label} 已接入，重新写入配置？` : `检测到 ${c.label}，要接入吗？`, !c.connected())) connectOne(id);
+    if (!preset) {
+      const todo = !c.connected() ? `检测到 ${c.label}，要接入吗？` : c.noSidebar?.() ? `${c.label} 已接入，但左侧栏里还没有「生图工作室」。现在加上吗？` : '';
+      if (!(await yes(todo || `${c.label} 已接入，重新写入配置？`, !!todo))) continue;
+    }
+    try {
+      if (preset && !c.found()) throw new Error('没有检测到该客户端');
+      const note = c.connect();
+      ok(`已接入 ${c.label}。请${c.after}。`);
+      if (note) say(`  ${note}`);
+    } catch (e) {
+      complete = bad(`接入 ${c.label} 失败：${e.message}`);
+    }
   }
+  return complete;
 }
 
 // ---------------------------------------------------------------------------
@@ -298,8 +364,24 @@ function installDeps() {
 }
 
 function build() {
-  fs.rmSync(path.join(ROOT, 'dist'), { recursive: true, force: true });
-  if (!shell('npm run --silent build')) return bad('编译失败，请把上面的报错发到 GitHub Issues'), false;
+  // Keep the old CLI/MCP available while compiling and if tsc fails partway through.
+  const stage = fs.mkdtempSync(path.join(ROOT, '.wib-build-'));
+  const previous = `${stage}.previous`;
+  try {
+    if (!shell(`npm run --silent build -- --outDir ${path.basename(stage)}`) || !built(stage)) {
+      return bad('编译失败，已保留原编译文件。请把上面的报错发到 GitHub Issues。');
+    }
+    if (fs.existsSync(DIST)) fs.renameSync(DIST, previous);
+    try {
+      fs.renameSync(stage, DIST);
+    } catch (e) {
+      if (fs.existsSync(previous)) fs.renameSync(previous, DIST);
+      throw e;
+    }
+    fs.rmSync(previous, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
   ok('编译完成');
   return true;
 }
@@ -317,12 +399,12 @@ function checkBrowser() {
 const LOGIN_ZH = { logged_in: green('已登录'), logged_out: red('未登录'), captcha_required: yellow('需要人机验证'), unknown: yellow('未知（页面没有正常加载）') };
 const NAME = { chatgpt: 'ChatGPT', gemini: 'Gemini' };
 
-function showLogin() {
+function showStatus() {
   say(dim('正在后台检查登录状态（约 10～40 秒，不会弹出窗口）……'));
-  const login = cliJson(['status', '--check', '--json'])?.login;
-  if (!login) return bad('检查失败，请稍后在菜单里再试一次'), {};
-  for (const p of ['chatgpt', 'gemini']) say(`  ${NAME[p].padEnd(8)} ${LOGIN_ZH[login[p]] ?? login[p]}`);
-  return login;
+  const status = cliJson(['status', '--check', '--json']);
+  if (!status?.login) return bad('检查失败，请稍后在菜单里再试一次');
+  for (const [p, label] of Object.entries(NAME)) say(`  ${label.padEnd(8)} ${LOGIN_ZH[status.login[p]] ?? status.login[p]}`);
+  return status;
 }
 
 async function doLogin(preset) {
@@ -334,18 +416,20 @@ async function doLogin(preset) {
       ['all', '两个都登录（推荐：一个额度用完会自动切换到另一个）'],
       ['none', '暂时不登录'],
     ], 3));
-  if (which === 'none') return;
+  if (which === 'none') return true;
   // The platform the user picked goes first; with both, the default order (ChatGPT first) applies.
-  cli(['config', '--provider', which === 'all' ? 'auto' : which], true);
+  if (!cli(['config', '--provider', which === 'all' ? 'auto' : which]).ok) return bad('优先平台保存失败');
   say(`\n接下来会打开一个浏览器窗口：
   1. 在网页里正常登录 ${which === 'all' ? 'ChatGPT 和 Gemini（两个标签页）' : NAME[which]}
   2. ${bold('登录完成后，把这个浏览器窗口关掉')}，这里会自动继续`);
   if (preset === undefined) await readLine('准备好后按回车打开浏览器 ');
-  if (!cli(['login', '-P', which], 'stdout').ok) return warn('登录窗口没有正常打开，可以稍后在菜单里重试');
-  const login = showLogin();
-  const missing = (which === 'all' ? ['chatgpt', 'gemini'] : [which]).filter((p) => login[p] !== 'logged_in');
-  if (missing.length) warn(`${missing.map((p) => NAME[p]).join('、')} 还没有登录成功，可以在菜单里选「登录账号」重试`);
-  else ok('登录成功');
+  if (!cli(['login', '-P', which]).ok) return bad('登录窗口没有正常打开，可以稍后在菜单里重试');
+  const status = showStatus();
+  if (!status) return false;
+  const missing = (which === 'all' ? Object.keys(NAME) : [which]).filter((p) => status.login[p] !== 'logged_in');
+  if (missing.length) return bad(`${missing.map((p) => NAME[p]).join('、')} 还没有登录成功，可以在菜单里选「登录账号」重试`);
+  ok('登录成功');
+  return true;
 }
 
 async function doPolish(preset) {
@@ -354,11 +438,12 @@ async function doPolish(preset) {
     preset !== undefined
       ? preset === 'on'
       : (await choose(`提示词润色${now === undefined ? '' : `（当前：${now ? '开启' : '关闭'}）`}`, [
-          [true, '开启：你只写一句话，由 ChatGPT / Gemini 先扩写成完整的画面描述再出图（推荐新手）'],
-          [false, '关闭：原样使用你写的提示词'],
+          [true, '开启：在 AI 对话里说一句话，由对话里的 AI 先扩写成完整的画面描述再出图（推荐新手）'],
+          [false, '关闭：AI 原样使用你说的话'],
         ], now === false ? 2 : 1));
-  if (cli(['config', '--polish', on ? 'on' : 'off'], true).ok) ok(`提示词润色已${on ? '开启' : '关闭'}${Object.values(CLIENTS).some((c) => c.connected()) ? '（已接入的客户端重启后生效）' : ''}`);
-  else bad('设置保存失败');
+  if (!cli(['config', '--polish', on ? 'on' : 'off']).ok) return bad('设置保存失败');
+  ok(`提示词润色已${on ? '开启' : '关闭'}，对 AI 对话立即生效。图片工作台总是原样发送你写的提示词`);
+  return true;
 }
 
 async function doInstall(opt = {}) {
@@ -367,29 +452,37 @@ async function doInstall(opt = {}) {
   ok(`Node.js ${process.versions.node}`);
   step('2/5 安装依赖并编译');
   if (!installDeps() || !build() || !checkBrowser()) return false;
+  if (updateNotes().run) noteUpdate({ run: undefined }); // Repairs an update that did not work out.
   step('3/5 提示词润色');
-  if (opt.polish || fresh || settings().promptPolish === undefined) await doPolish(opt.polish);
-  else ok(`保持当前设置：${settings().promptPolish ? '开启' : '关闭'}`);
+  const saved = settings().promptPolish;
+  if (opt.polish || fresh || saved === undefined) {
+    if (!(await doPolish(opt.polish))) return false;
+  } else ok(`保持当前设置：${saved ? '开启' : '关闭'}`);
   step('4/5 登录账号');
   const profiles = path.join(APP_HOME, 'profiles');
   const hasProfile = fs.existsSync(profiles) && fs.readdirSync(profiles).length > 0;
-  if (opt.login) await doLogin(opt.login);
-  else if (hasProfile && Object.values(showLogin()).includes('logged_in')) ok('沿用已有的登录');
-  else await doLogin();
+  let loginOk = true;
+  if (!opt.login && hasProfile && Object.values(showStatus()?.login ?? {}).includes('logged_in')) ok('沿用已有的登录');
+  else loginOk = await doLogin(opt.login);
   step('5/5 接入 AI 客户端');
-  await doConnect(opt.connect);
+  const connected = await doConnect(opt.connect);
   if (WIN && !opt['no-shortcut'] && (await yes('在桌面创建「管理菜单」快捷方式？'))) createShortcut();
-  say(`\n${green(bold('部署完成！'))} 在 Claude 等客户端里说「画一张……」，或在菜单里选「生成图片」。`);
+  if (!loginOk || !connected) return bad('程序已安装，部分步骤未完成。可以从菜单里单独重试。');
+  say(`\n${green(bold('部署完成！'))} 在 Claude 等客户端里说「画一张……」，或在菜单里选「打开生图工作室」。`);
   return true;
+}
+
+function doStudio() {
+  if (!cli(['studio']).ok) return bad('生图工作室没有打开。可以先选「重新安装 / 修复」，再试一次');
+  ok('已在浏览器里打开生图工作室');
 }
 
 async function doGenerate() {
   const prompt = await readLine('想画什么？（直接回车使用示例） ');
   say(dim('正在后台生成，约 30 秒～4 分钟，请不要关闭窗口……'));
   // On failure the CLI prints the reason and the recovery steps on stderr.
-  const r = cli(['gen', '--json', `--prompt=${prompt || '一只戴着墨镜的橘猫在海边冲浪，插画风'}`], 'stdout');
-  if (!r.ok) return;
-  const result = JSON.parse(r.out);
+  const result = cliJson(['gen', '--json', `--prompt=${prompt || '一只戴着墨镜的橘猫在海边冲浪，插画风'}`]);
+  if (!result) return false;
   ok(`${NAME[result.actualProvider] ?? result.actualProvider} 已生成 ${result.savedFiles.length} 张图片：`);
   for (const f of result.savedFiles) say(`  ${f}`);
   if (result.fallbackReason) warn(`自动切换了平台：${result.fallbackReason}`);
@@ -397,10 +490,9 @@ async function doGenerate() {
 }
 
 function doStatus() {
-  if (!installed()) return warn('还没有安装，请先选择「一键安装」');
-  showLogin();
-  const s = cliJson(['status', '--json']);
-  if (!s) return;
+  if (!installed()) return bad('还没有安装，请先选择「一键安装」');
+  const s = showStatus();
+  if (!s) return false;
   say(`  浏览器   ${s.browser.label}`);
   say(`  图片目录 ${s.outputDir}`);
   for (const t of Object.values(s.quotaCooldown ?? {})) warn(t);
@@ -415,42 +507,120 @@ function systemProxy() {
   return server.includes('=') ? server.match(/(?:^|;)https?=([^;]+)/)?.[1] : server || undefined;
 }
 
-/** Replace the program files with the latest ZIP from GitHub (installs without git). */
-function downloadLatest() {
+const updateNotes = () => readJson(UPDATE_FILE) ?? {};
+function noteUpdate(patch) {
+  fs.mkdirSync(path.dirname(UPDATE_FILE), { recursive: true });
+  const tmp = `${UPDATE_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ ...updateNotes(), ...patch }, null, 2), 'utf-8');
+  fs.renameSync(tmp, UPDATE_FILE);
+}
+const isNewer = (a, b) => a.localeCompare(b, 'en', { numeric: true }) > 0;
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+/** The latest ZIP from GitHub, unpacked, for as long as `use` runs (installs without git). */
+function withLatest(use) {
+  if (!WIN) throw new Error(`这个系统上不能自动更新，请到 ${REPO} 下载最新的 ZIP 覆盖本目录，再运行一次安装`);
   const sys = (exe) => path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', exe);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-update-'));
   try {
     const zip = path.join(tmp, 'main.zip');
     const proxy = process.env.PROXY_SERVER || systemProxy();
-    const get = spawnSync(sys('curl.exe'), ['-fL', '--retry', '2', '--connect-timeout', '20', ...(proxy ? ['--proxy', proxy] : []), '-o', zip, ZIP_URL], { stdio: ['ignore', 'inherit', 'inherit'] });
+    const get = spawnSync(sys('curl.exe'), ['-fL', '--retry', '2', '--connect-timeout', '20', '--max-time', '300', ...(proxy ? ['--proxy', proxy] : []), '-o', zip, ZIP_URL], { windowsHide, stdio: ['ignore', 'inherit', 'inherit'] });
+    if (get.status === 22) throw new Error('下载地址打不开，GitHub 上的仓库可能没有公开');
     if (get.status !== 0) throw new Error('下载失败，请检查网络 / 代理');
     const out = path.join(tmp, 'files');
     fs.mkdirSync(out);
-    if (spawnSync(sys('tar.exe'), ['-xf', zip, '-C', out], { stdio: 'ignore' }).status !== 0) throw new Error('解压失败');
+    if (spawnSync(sys('tar.exe'), ['-xf', zip, '-C', out], { windowsHide, stdio: 'ignore' }).status !== 0) throw new Error('解压失败');
     const src = path.join(out, fs.readdirSync(out)[0] ?? '');
     if (readJson(path.join(src, 'package.json'))?.name !== 'web-image-bridge' || !exists(src, 'scripts', 'setup.mjs')) throw new Error('下载的内容不完整');
-    // Source folders are replaced as a whole, so files deleted upstream do not stay behind.
-    for (const d of ['src', 'config', 'scripts', 'templates', 'test']) if (exists(src, d)) fs.rmSync(path.join(ROOT, d), { recursive: true, force: true });
-    fs.cpSync(src, ROOT, { recursive: true });
+    return use(src);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 
-async function doUpdate() {
-  step('更新');
-  if (exists(ROOT, '.git')) {
-    if (!shell('git pull --ff-only')) return bad('git pull 失败：本地有改动，或网络不通');
-  } else if (WIN) {
-    try {
-      downloadLatest();
-    } catch (e) {
-      return bad(`更新失败：${e.message}。也可以到 ${REPO} 重新下载 ZIP，解压后覆盖本目录`);
-    }
-  } else {
-    return warn('请重新下载最新的 ZIP 覆盖本目录，再运行一次安装');
+function replaceProgram(src) {
+  // Source folders are replaced as a whole, so files deleted upstream do not stay behind.
+  for (const d of ['src', 'config', 'scripts', 'templates', 'test']) if (exists(src, d)) fs.rmSync(path.join(ROOT, d), { recursive: true, force: true });
+  fs.cpSync(src, ROOT, { recursive: true });
+}
+
+/** Asks where the update would come from: the branch that a git installation follows, or the ZIP. */
+function latestVersion() {
+  if (!exists(ROOT, '.git')) return withLatest((src) => readJson(path.join(src, 'package.json')).version);
+  // Never a sign-in window: nobody may be looking.
+  const git = (...args) => spawnSync('git', args, {
+    cwd: ROOT, encoding: 'utf-8', windowsHide: true, timeout: 90_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+  });
+  if (git('fetch', '--quiet').status !== 0) throw new Error('git 连不上 GitHub，或者没有权限查看这个仓库');
+  const { status, stdout } = git('show', '@{upstream}:package.json');
+  if (status !== 0) throw new Error('这个 git 分支没有对应的 GitHub 分支');
+  return JSON.parse(stdout.replace(/^\uFEFF/, '')).version;
+}
+
+function doCheckUpdate() {
+  const found = { checkedAt: Date.now(), problem: undefined };
+  try {
+    found.latest = latestVersion();
+    if (!/^\d+(\.\d+)+$/.test(found.latest ?? '')) throw new Error('GitHub 上的版本号看不懂');
+  } catch (e) {
+    delete found.latest;
+    found.problem = e.message;
   }
-  if (installDeps() && build()) ok(`已更新到 ${version()}。已接入的客户端重启后生效。`);
+  noteUpdate(found);
+  if (found.problem) return bad(`没有查到新版本：${found.problem}`);
+  ok(isNewer(found.latest, version()) ? `有新版本 ${found.latest}（现在是 ${version()}）` : `已是最新版（${version()}）`);
+}
+
+/** The menu does not wait for the answer: it shows it the next time. */
+function checkInBackground() {
+  if (/^(0|false|no|off)$/i.test(process.env.WIB_UPDATE_CHECK ?? '') || Date.now() - (updateNotes().checkedAt ?? 0) < CHECK_EVERY_MS) return;
+  spawn(process.execPath, [fileURLToPath(import.meta.url), 'check-update'], { detached: true, windowsHide: true, stdio: 'ignore' }).unref();
+}
+
+async function doUpdate(opt = {}) {
+  step('更新');
+  const { run } = updateNotes();
+  if (run?.status === 'running' && run.pid !== process.pid && pidAlive(run.pid)) return bad('已经有一个更新在进行中，请等它完成');
+  const note = (status, more) => noteUpdate({ run: { pid: process.pid, status, at: Date.now(), ...more } });
+  try {
+    note('running', { step: '正在下载新版本' });
+    if (exists(ROOT, '.git')) {
+      if (!shell('git pull --ff-only')) throw new Error('git pull 没有成功：安装文件夹里有改动过的文件，或网络不通');
+    } else {
+      withLatest(replaceProgram);
+    }
+    note('running', { step: '正在安装依赖，可能需要几分钟' });
+    if (!installDeps()) throw new Error('依赖没有装好，请检查网络 / 代理后再试一次');
+    note('running', { step: '正在编译' });
+    if (!build()) throw new Error('新版本编译失败，还在用原来的程序');
+    refreshSkills();
+  } catch (e) {
+    note('failed', { problem: e.message });
+    return bad(`更新没有完成：${e.message}。也可以到 ${REPO} 重新下载 ZIP，解压后覆盖本目录`);
+  }
+  note('done', { version: version() });
+  ok(`已更新到 ${version()}。已接入的客户端重启后生效。`);
+  if (opt.reopen) cli(['studio']);
+}
+
+/** The guide for the AI belongs to the version. Only where it was installed before. */
+function refreshSkills() {
+  for (const dir of [path.join(DSH_DIR, 'skills'), CLAUDE_CODE_SKILLS]) {
+    if (!exists(dir, clients.SERVER_NAME, 'SKILL.md')) continue;
+    try {
+      clients.installSkill(dir, SKILL);
+    } catch (e) {
+      warn(e.message);
+    }
+  }
 }
 
 function tryRemove(target, label) {
@@ -468,51 +638,57 @@ function tryRemove(target, label) {
 async function doUninstall(opt = {}) {
   step('卸载');
   say('会断开已接入的 AI 客户端，并删除依赖和编译文件。已经生成的图片不会动。');
-  if (!opt.yes && !(await yes('确定卸载吗？', false))) return false;
+  if (!opt.yes && !(await yes('确定卸载吗？', false))) return;
   const wipe =
     opt['remove-data'] ??
     (opt.yes ? false : await yes('同时删除保存的登录状态、设置和日志吗？（以后再用需要重新登录）', false));
-  if (built()) cli(['stop'], true);
+  if (built()) cli(['stop'], 'ignore');
+  let clean = true;
   for (const c of Object.values(CLIENTS)) {
     try {
-      if (c.found() && c.disconnect()) ok(`已从 ${c.label} 移除`);
+      if (c.found() && c.disconnect()) {
+        ok(`已从 ${c.label} 移除`);
+        if (c.left) say(`  ${c.left}`);
+      }
     } catch (e) {
-      bad(`${c.label}：${e.message}`);
+      clean = bad(`${c.label}：${e.message}`);
     }
   }
   if (WIN && removeShortcut()) ok('已删除桌面快捷方式');
-  let clean = true;
   if (wipe) clean = tryRemove(APP_HOME, '登录状态、设置和日志') && clean;
   else if (fs.existsSync(APP_HOME)) say(dim(`登录状态和设置保留在 ${APP_HOME}`));
-  clean = tryRemove(path.join(ROOT, 'dist'), '编译文件') && clean;
+  clean = tryRemove(DIST, '编译文件') && clean;
   clean = tryRemove(path.join(ROOT, 'node_modules'), '依赖') && clean;
   if (clean) say(`\n${green(bold('卸载完成。'))} 最后把这个文件夹删掉即可：${ROOT}`);
-  return true;
+  return clean;
 }
 
 // ---------------------------------------------------------------------------
 // menu
 // ---------------------------------------------------------------------------
 
-function banner() {
-  const s = settings();
-  const inst = installed();
-  const connected = Object.values(CLIENTS).filter((c) => c.connected()).map((c) => c.label);
+function banner(inst) {
   say(`\n${bold('web-image-bridge')} ${dim(`v${version()}`)}  用你自己的 ChatGPT / Gemini 账号生图`);
   say(dim('────────────────────────────────────────────'));
   say(`  安装状态   ${inst ? green('已安装') : yellow('未安装')}`);
   if (!inst) return;
+  const s = settings();
+  const connected = Object.values(CLIENTS).filter((c) => c.connected()).map((c) => c.label);
   say(`  优先平台   ${s.preferredProvider ? NAME[s.preferredProvider] : '自动（ChatGPT 优先）'}`);
   say(`  提示词润色 ${s.promptPolish ? '开启' : '关闭'}`);
   say(`  已接入     ${connected.join('、') || '无'}`);
+  const { latest } = updateNotes();
+  if (latest && isNewer(latest, version())) say(`  ${yellow(`有新版本 ${latest}，选「更新到最新版」就能装上`)}`);
 }
 
 async function menu() {
+  if (installed()) checkInBackground();
   for (;;) {
-    banner();
     const inst = installed();
+    banner(inst);
     const action = await choose('请选择', inst
       ? [
+          ['studio', '打开生图工作室（素材库 / 图片工作台 / 设置）'],
           ['generate', '生成图片'],
           ['login', '登录账号（ChatGPT / Gemini）'],
           ['polish', '提示词润色 开 / 关'],
@@ -536,11 +712,13 @@ async function menu() {
 
 const ACTIONS = {
   install: doInstall,
+  studio: doStudio,
   login: (o) => doLogin(o?.login),
   polish: (o) => doPolish(o?.polish),
   connect: (o) => doConnect(o?.connect),
   generate: doGenerate,
   status: doStatus,
+  'check-update': doCheckUpdate,
   update: doUpdate,
   uninstall: doUninstall,
 };
@@ -559,6 +737,7 @@ async function main() {
       connect: { type: 'string' },
       'no-shortcut': { type: 'boolean' },
       'remove-data': { type: 'boolean' },
+      reopen: { type: 'boolean' },
       yes: { type: 'boolean', short: 'y' },
     },
   });
@@ -567,11 +746,13 @@ async function main() {
   };
   oneOf('login', ['chatgpt', 'gemini', 'all', 'none']);
   oneOf('polish', ['on', 'off']);
+  values.connect = parseClients(values.connect);
   const [command] = positionals;
+  if (positionals.length > 1) throw new Error(`多余参数：${positionals.slice(1).join(' ')}`);
   if (!command) return menu();
   if (!Object.hasOwn(ACTIONS, command)) throw new Error(`未知命令 ${command}（可选 ${Object.keys(ACTIONS).join('、')}）`);
-  if (['login', 'polish', 'connect', 'generate'].includes(command) && !installed()) throw new Error('还没有安装，请先运行一次安装');
-  if ((await ACTIONS[command](values)) === false && command === 'install') process.exitCode = 1;
+  if (['studio', 'login', 'polish', 'connect', 'generate'].includes(command) && !installed()) throw new Error('还没有安装，请先运行一次安装');
+  if ((await ACTIONS[command](values)) === false) process.exitCode = 1;
 }
 
 main()

@@ -1,38 +1,75 @@
 /**
- * Choices the user made in the setup menu (scripts/setup.mjs) or with `config`:
- * ~/.web-image-bridge/settings.json. Shared by CLI and MCP server; environment variables win.
+ * Choices the user made in the setup menu (scripts/setup.mjs), the studio or with `config`:
+ * ~/.web-image-bridge/settings.json. Shared by all entry points; environment variables win.
  */
-import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { isProviderName, PROVIDERS, type ProviderName } from '../providers/types.js';
+import { withFileLock } from './file-lock.js';
+import { InvalidInputError } from './input.js';
+import { readJson, writeJsonAtomic } from './json.js';
 import { APP_HOME } from './logger.js';
 
 export interface Settings {
   /** Platform that auto routing tries first. */
-  preferredProvider?: 'chatgpt' | 'gemini';
-  /** Let the web app expand short prompts before drawing. undefined = never chosen. */
+  preferredProvider?: ProviderName;
+  /** In a chat the assistant expands short prompts before it calls the tool (promptRule). undefined = never chosen. */
   promptPolish?: boolean;
+  /** Platforms that auto routing never uses, not even as the backup. */
+  disabledProviders?: ProviderName[];
+  /** Switch platform when the first one cannot draw right now. undefined = yes. */
+  allowFallback?: boolean;
+  /** Where images go when the caller names no folder. */
+  outputDir?: string;
+  /** How long one platform may take to draw. undefined = selectors.json. */
+  timeoutMs?: number;
 }
+
+/** Same limits as timeout_ms of the MCP tool. */
+export const TIMEOUT_MS = { min: 30_000, max: 900_000 } as const;
 
 export const SETTINGS_FILE = path.join(APP_HOME, 'settings.json');
 
+function knownSettings(v: Record<string, unknown>): Settings {
+  const off = Array.isArray(v.disabledProviders) ? v.disabledProviders : [];
+  const disabledProviders = PROVIDERS.filter((p) => off.includes(p));
+  const { timeoutMs } = v;
+  return {
+    ...(typeof v.preferredProvider === 'string' && isProviderName(v.preferredProvider) ? { preferredProvider: v.preferredProvider } : {}),
+    ...(typeof v.promptPolish === 'boolean' ? { promptPolish: v.promptPolish } : {}),
+    // A damaged file must not leave the user without any platform.
+    ...(disabledProviders.length && disabledProviders.length < PROVIDERS.length ? { disabledProviders } : {}),
+    ...(typeof v.allowFallback === 'boolean' ? { allowFallback: v.allowFallback } : {}),
+    ...(typeof v.outputDir === 'string' && path.isAbsolute(v.outputDir) ? { outputDir: v.outputDir } : {}),
+    ...(typeof timeoutMs === 'number' && timeoutMs >= TIMEOUT_MS.min && timeoutMs <= TIMEOUT_MS.max ? { timeoutMs } : {}),
+  };
+}
+
+function settingsObject(file: string): Record<string, unknown> {
+  try {
+    const value = readJson(file);
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return {};
+  }
+  throw new InvalidInputError('无法读取原设置，已保留文件。请检查 JSON 格式和读取权限。' + file);
+}
+
 export function readSettings(file = SETTINGS_FILE): Settings {
   try {
-    const v = JSON.parse(fs.readFileSync(file, 'utf-8').replace(/^\uFEFF/, '')) as Settings;
-    return {
-      ...(v?.preferredProvider === 'chatgpt' || v?.preferredProvider === 'gemini' ? { preferredProvider: v.preferredProvider } : {}),
-      ...(typeof v?.promptPolish === 'boolean' ? { promptPolish: v.promptPolish } : {}),
-    };
+    return knownSettings(settingsObject(file));
   } catch {
     return {};
   }
 }
 
 /** Merge into the saved settings; an explicit undefined removes the key. */
-export function saveSettings(patch: Settings, file = SETTINGS_FILE): Settings {
-  const next = JSON.parse(JSON.stringify({ ...readSettings(file), ...patch })) as Settings;
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(next, null, 2) + '\n', 'utf-8');
-  return next;
+export function saveSettings(patch: Settings, file = SETTINGS_FILE): Promise<Settings> {
+  return withFileLock(file + '.lock', async () => {
+    const next = { ...settingsObject(file), ...patch };
+    writeJsonAtomic(file, next);
+    return knownSettings(next);
+  }, 8000);
 }
 
 /** PROMPT_POLISH=1/0 > saved setting > undefined (never chosen). */
@@ -42,7 +79,29 @@ export function polishSetting(env: Record<string, string | undefined> = process.
   return saved.promptPolish;
 }
 
-/** Environment for the router: the saved platform choice applies unless DEFAULT_PROVIDER_ORDER is set. */
+/**
+ * What a chat model has to do with the user's words. Stated wherever it can see the setting: told only
+ * that "polishing is off", models conclude that they should write a better prompt themselves.
+ */
+export function promptRule(polish = polishSetting()): string {
+  return polish
+    ? '提示词润色：已开启。先由你把用户的话扩写成一段具体的画面描述，再把成品作为提示词；程序会原样发给网页，网页不会再扩写。' +
+      '扩写时补全主体的外观与动作、场景、构图与镜头、光线、材质细节、艺术风格与色彩；保留用户的所有明确要求，不改变主题；' +
+      '要出现在画面里的文字逐字照写；不添加用户没有提到的文字、品牌标识或水印。' +
+      '改图时只把修改要求说清楚，并写明没有提到的部分（人物长相、服装、构图、文字）保持不变；不要描述自己没看到的画面内容。用户当面要求用原话时不要扩写。'
+    : '提示词润色：已关闭。把用户这次的原话一字不改地作为提示词，不要扩写、翻译，也不要补充画风、细节或负面词；只有用户当面要求润色时才可以改写。';
+}
+
+/** Environment for the router: a saved choice applies unless its variable is set. */
 export function routeEnv(env: Record<string, string | undefined> = process.env, saved = readSettings()): Record<string, string | undefined> {
-  return env.DEFAULT_PROVIDER_ORDER?.trim() ? env : { ...env, DEFAULT_PROVIDER_ORDER: saved.preferredProvider };
+  return {
+    ...env,
+    DEFAULT_PROVIDER_ORDER: env.DEFAULT_PROVIDER_ORDER?.trim() || saved.preferredProvider,
+    DISABLED_PROVIDERS: env.DISABLED_PROVIDERS?.trim() || saved.disabledProviders?.join(','),
+  };
+}
+
+/** WEB_IMAGE_OUTPUT_DIR > saved folder > Pictures/web-image-bridge. */
+export function defaultOutputDir(saved = readSettings()): string {
+  return process.env.WEB_IMAGE_OUTPUT_DIR || process.env.WIB_OUTPUT_DIR || saved.outputDir || path.join(os.homedir(), 'Pictures', 'web-image-bridge');
 }

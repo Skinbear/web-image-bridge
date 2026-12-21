@@ -2,6 +2,7 @@
  * Mount / unmount the MCP server in AI clients. Only our own entry is ever touched, the file is
  * backed up first, and a file we do not understand is left alone (an Error tells the user why).
  */
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -18,13 +19,24 @@ function readText(file) {
   }
 }
 
-/** Replace the file in one step; the previous content is kept next to it. */
-function writeText(file, text) {
+/** Repeated setup must not replace the original backup with our already-installed config. */
+function writeText(file, previous, text) {
+  if (previous === text) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.wib-backup`);
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, text, 'utf-8');
-  fs.renameSync(tmp, file);
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    if (previous !== null) {
+      if (!fs.lstatSync(file).isFile()) throw new Error(`${file} 不是普通文件，没有改动它`);
+      // Rename over an old backup to avoid following links or reusing permissive file modes.
+      fs.copyFileSync(file, tmp, fs.constants.COPYFILE_EXCL);
+      if (readText(tmp) !== previous) throw new Error(`${file} 已被其他程序修改，请重试`);
+      fs.renameSync(tmp, `${file}.wib-backup`);
+    }
+    fs.writeFileSync(tmp, text, { encoding: 'utf-8', flag: 'wx', mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 // ----- JSON clients (Claude Desktop and everything else with an "mcpServers" object) -----
@@ -38,7 +50,12 @@ function parseConfig(file, text) {
     throw new Error(`${file} 不是合法的 JSON，没有改动它（${e.message}）`);
   }
   const plain = (v) => v && typeof v === 'object' && !Array.isArray(v);
-  if (!plain(cfg) || (cfg.mcpServers !== undefined && !plain(cfg.mcpServers))) throw new Error(`${file} 的结构和预期不同，没有改动它`);
+  const entry = cfg?.mcpServers?.[SERVER_NAME];
+  const local = plain(entry) && typeof entry.command === 'string' && (entry.args === undefined || Array.isArray(entry.args)) &&
+    entry.url === undefined && (entry.type === undefined || entry.type === 'stdio');
+  if (!plain(cfg) || (cfg.mcpServers !== undefined && !plain(cfg.mcpServers)) || (entry !== undefined && !local)) {
+    throw new Error(`${file} 的结构和预期不同，没有改动它`);
+  }
   return cfg;
 }
 
@@ -52,11 +69,16 @@ export function jsonConnected(file) {
   }
 }
 
-export function jsonConnect(file, node, server) {
-  const cfg = parseConfig(file, readText(file));
+export function jsonConnect(file, node, server, { existingOnly = false } = {}) {
+  const text = readText(file);
+  const cfg = parseConfig(file, text);
+  const current = cfg.mcpServers?.[SERVER_NAME];
+  if (!current && existingOnly) return false;
+  if (current?.command === node && Array.isArray(current.args) && current.args.length === 1 && current.args[0] === server) return true;
   // Keep settings (env ...) the user added to our entry.
-  const entry = { ...cfg.mcpServers?.[SERVER_NAME], ...jsonEntry(node, server) };
-  writeText(file, JSON.stringify({ ...cfg, mcpServers: { ...cfg.mcpServers, [SERVER_NAME]: entry } }, null, 2) + '\n');
+  const entry = { ...current, ...jsonEntry(node, server) };
+  writeText(file, text, JSON.stringify({ ...cfg, mcpServers: { ...cfg.mcpServers, [SERVER_NAME]: entry } }, null, 2) + '\n');
+  return true;
 }
 
 export function jsonDisconnect(file) {
@@ -65,13 +87,16 @@ export function jsonDisconnect(file) {
   const cfg = parseConfig(file, text);
   if (!cfg.mcpServers || !(SERVER_NAME in cfg.mcpServers)) return false;
   delete cfg.mcpServers[SERVER_NAME];
-  writeText(file, JSON.stringify(cfg, null, 2) + '\n');
+  writeText(file, text, JSON.stringify(cfg, null, 2) + '\n');
   return true;
 }
 
 // ----- DeepSeek Harness: a YAML list, edited as text between two marker comments -----
 
-const yamlQuote = (s) => `'${s.replaceAll("'", "''")}'`;
+function yamlQuote(value) {
+  if (!value || /[\r\n]/.test(value)) throw new Error('DeepSeek Harness 需要非空的单行路径');
+  return `'${value.replaceAll("'", "''")}'`;
+}
 
 export function dshBlock(node, server) {
   return [
@@ -92,51 +117,92 @@ export function dshBlock(node, server) {
   ].join('\n');
 }
 
-const hasMarkers = (t) => t.includes(BEGIN) && t.includes(END) && t.indexOf(BEGIN) < t.indexOf(END);
+const hasDshEntry = (text) =>
+  /(?:^[ \t]*(?:-[ \t]+)?|[{,][ \t]*)['"]?id['"]?:[ \t]*['"]?mcp-web-image-bridge['"]?[ \t]*(?:[#},]|$)/m.test(text) ||
+  /(?:^[ \t]*|[{,][ \t]*)['"]?serverName['"]?:[ \t]*['"]?web-image-bridge['"]?[ \t]*(?:[#},]|$)/m.test(text);
+const patchLines = (text) => text.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith('#'));
+const withNewline = (text, eol) => text && !text.endsWith('\n') ? text + eol : text;
 
-function withoutBlock(text) {
-  const from = text.indexOf(BEGIN);
-  const rest = text.slice(text.indexOf(END) + END.length).replace(/^\r?\n/, '');
-  return text.slice(0, from) + rest;
+/** Only replace the block our installer generates. A broken marker pair could span other plugins. */
+function managedBlock(file, text) {
+  const start = text.indexOf(BEGIN);
+  const end = text.indexOf(END);
+  if (start === -1 && end === -1) return null;
+  const block = text.slice(start, end + END.length).replaceAll('\r\n', '\n');
+  const after = text.slice(end + END.length);
+  const node = /^        command: '(.*)'$/m.exec(block)?.[1];
+  const server = /^          - '(.*)'$/m.exec(block)?.[1];
+  if (start < 0 || end < start || start !== text.lastIndexOf(BEGIN) || end !== text.lastIndexOf(END) ||
+      (start && text[start - 1] !== '\n') || (after && !/^\r?\n/.test(after)) ||
+      !node || !server || block !== dshBlock(node.replaceAll("''", "'"), server.replaceAll("''", "'")).trimEnd()) {
+    throw new Error(`${file} 里的 web-image-bridge 标记不完整或配置已被手动修改，没有改动它`);
+  }
+  return { before: text.slice(0, start), after: after.replace(/^\r?\n/, '') };
 }
 
 export function dshConnected(file) {
-  return /^\s*(-\s+)?id:\s*['"]?mcp-web-image-bridge\b/m.test(readText(file) ?? '');
+  try {
+    return hasDshEntry(readText(file) ?? '');
+  } catch {
+    return false;
+  }
 }
 
 export function dshConnect(file, node, server) {
-  const old = readText(file) ?? '';
-  const base = hasMarkers(old) ? withoutBlock(old) : old;
-  if (!hasMarkers(old) && dshConnected(file)) throw new Error(`${file} 里已有手动添加的 web-image-bridge，没有改动它`);
-  const firstLine = base.split(/\r?\n/).find((l) => l.trim() && !l.trim().startsWith('#'));
-  const empty = !firstLine || base.trim() === '[]';
-  if (!empty && !firstLine.startsWith('-')) throw new Error(`${file} 的结构和预期不同，没有改动它`);
-  const eol = base.includes('\r\n') ? '\r\n' : '\n';
-  const head = base.trim() === '[]' ? '' : base;
-  writeText(file, head + (head && !/\n$/.test(head) ? eol : '') + dshBlock(node, server).replaceAll('\n', eol));
+  const old = readText(file);
+  const text = old ?? '';
+  const managed = managedBlock(file, text);
+  const base = managed ? managed.before + managed.after : text;
+  if (hasDshEntry(base)) throw new Error(`${file} 里已有手动添加的 web-image-bridge，没有改动它`);
+  // The patch is a block list. Refuse maps, document separators and mixed top-level layouts.
+  const lines = patchLines(base);
+  const emptyList = !managed && lines.length === 1 && lines[0].trim() === '[]';
+  const item = /^-(?:[ \t]|$)/;
+  if (lines.length && !emptyList && (!item.test(lines[0]) || lines.some((l) => !/^\s/.test(l) && !item.test(l)))) {
+    throw new Error(`${file} 的结构和预期不同，没有改动它`);
+  }
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const head = managed?.before ?? (emptyList ? base.replace(/^[ \t]*\[\][ \t]*(?:\r?\n|$)/m, '') : base);
+  const block = dshBlock(node, server).replaceAll('\n', eol);
+  writeText(file, old, withNewline(head, eol) + block + (managed?.after ?? ''));
 }
 
 export function dshDisconnect(file) {
   const old = readText(file);
-  if (old === null || !dshConnected(file)) return false;
-  if (!hasMarkers(old)) throw new Error(`${file} 里的 web-image-bridge 是手动添加的，请手动删除`);
-  writeText(file, withoutBlock(old));
+  if (old === null) return false;
+  const managed = managedBlock(file, old);
+  if (!managed) {
+    if (hasDshEntry(old)) throw new Error(`${file} 里的 web-image-bridge 是手动添加的，请手动删除`);
+    return false;
+  }
+  const rest = managed.before + managed.after;
+  const eol = old.includes('\r\n') ? '\r\n' : '\n';
+  // An empty YAML document is null. The harness expects an array even after the last removal.
+  writeText(file, old, patchLines(rest).length ? rest : withNewline(rest, eol) + '[]' + eol);
   return true;
 }
 
 // ----- skill folder -----
 
+function isOurSkill(text) {
+  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text ?? '')?.[1];
+  return /^name:[ \t]*web-image-bridge[ \t]*$/m.test(frontmatter ?? '');
+}
+
 export function installSkill(skillsDir, template) {
-  const dir = path.join(skillsDir, SERVER_NAME);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.copyFileSync(template, path.join(dir, 'SKILL.md'));
+  const file = path.join(skillsDir, SERVER_NAME, 'SKILL.md');
+  const old = readText(file);
+  const next = readText(template);
+  if (!isOurSkill(next)) throw new Error(`${template} 不是有效的 web-image-bridge Skill`);
+  if (old !== null && !isOurSkill(old)) throw new Error(`${file} 是其他 Skill，没有改动它`);
+  writeText(file, old, next);
 }
 
 /** Removes only our SKILL.md, and the folder when nothing else is in it. */
 export function removeSkill(skillsDir) {
   const dir = path.join(skillsDir, SERVER_NAME);
   const file = path.join(dir, 'SKILL.md');
-  if (!/^name:\s*web-image-bridge\s*$/m.test(readText(file) ?? '')) return false;
+  if (!isOurSkill(readText(file))) return false;
   fs.rmSync(file);
   if (!fs.readdirSync(dir).length) fs.rmdirSync(dir);
   return true;

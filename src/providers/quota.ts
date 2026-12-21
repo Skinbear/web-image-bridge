@@ -65,7 +65,7 @@ function durationZh(s: string): string {
 }
 
 /** Seconds -> "1 小时 24 分钟" */
-export function secondsZh(sec: number): string {
+function secondsZh(sec: number): string {
   const min = Math.max(1, Math.ceil(sec / 60));
   const d = Math.floor(min / 1440);
   const h = Math.floor((min % 1440) / 60);
@@ -96,9 +96,10 @@ export function extractRetryHint(text: string): string | undefined {
 }
 
 /** Recovery time of a 429 response: Retry-After header, or the numbers / text in its body. */
-export function retryHintFromHttp(retryAfter: string | null | undefined, body: string): string | undefined {
-  const secs = Number(retryAfter);
-  if (retryAfter && Number.isFinite(secs) && secs > 0) return `约 ${secondsZh(secs)}后`;
+export function retryHintFromHttp(retryAfter: string | null | undefined, body: string, now = Date.now()): string | undefined {
+  const after = retryAfter?.trim() ?? '';
+  const secs = /^\d+(?:\.\d+)?$/.test(after) ? Number(after) : (Date.parse(after) - now) / 1000;
+  if (Number.isFinite(secs) && secs > 0) return `约 ${secondsZh(secs)}后`;
   const m = /"(?:clears_in|resets?_(?:in|after)(?:_seconds)?|retry_after(?:_seconds)?)"\s*:\s*"?(\d+(?:\.\d+)?)/i.exec(body);
   if (m && Number(m[1]) > 0) return `约 ${secondsZh(Number(m[1]))}后`;
   return extractRetryHint(body);
@@ -112,9 +113,10 @@ const matches = (patterns: string[] | undefined, text: string) => (patterns ?? [
 
 /** Decide which text hits really mean "no quota for this request". */
 export function filterQuotaHits(hits: QuotaTextHit[], cfg: QuotaConfig, prompt = ''): QuotaTextHit[] {
-  const asked = prompt.toLowerCase();
+  const normalize = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
+  const asked = normalize(prompt);
   return hits.filter((h) => {
-    if (asked.includes(h.match.toLowerCase())) return false; // the user's own words, echoed by the page
+    if (asked.includes(normalize(h.match))) return false; // the user's own words, echoed by the page
     if (matches(cfg.quotaIgnoreTexts, h.text)) return false;
     return matches(cfg.quotaExceededTexts, h.text) || (matches(cfg.quotaWeakTexts, h.text) && matches(cfg.quotaContextTexts, h.context));
   });
@@ -180,10 +182,16 @@ export async function scanQuotaTexts(page: Page, cfg: QuotaConfig): Promise<Quot
 /** A limit message must stay this long while the site still looks busy (it may be about to deliver). */
 const BUSY_CONFIRM_MS = 5000;
 
+interface HttpLimit {
+  message: string;
+  retryHint?: string;
+  body: Promise<void>;
+}
+
 export class QuotaWatcher {
-  private http?: { message: string; retryHint?: string; body: Promise<void> };
+  private http?: HttpLimit;
   private baseline = new Set<string>();
-  private textSince = 0;
+  private pending?: { text: string; since: number };
   private listener?: (r: Response) => void;
 
   constructor(
@@ -194,6 +202,7 @@ export class QuotaWatcher {
   ) {}
 
   start(): void {
+    if (this.listener) return;
     const patterns = (this.cfg.quotaHttpPatterns ?? []).map((p) => new RegExp(p, 'i'));
     this.listener = (res) => {
       if (res.status() !== 429 || this.http) return;
@@ -204,7 +213,7 @@ export class QuotaWatcher {
         return;
       }
       this.log.warn(`HTTP 429: ${where}`);
-      const hit = { message: `HTTP 429 from ${where}`, retryHint: undefined as string | undefined, body: Promise.resolve() };
+      const hit: HttpLimit = { message: `HTTP 429 from ${where}`, body: Promise.resolve() };
       hit.body = Promise.all([res.headerValue('retry-after').catch(() => null), res.text().catch(() => '')]).then(([after, body]) => {
         hit.retryHint = retryHintFromHttp(after, body.slice(0, 4000));
       });
@@ -227,8 +236,8 @@ export class QuotaWatcher {
   }
 
   /**
-   * Before submitting: a banner about images ends the task right away; any other limit already on
-   * the page (often about chat) only counts if the generation then fails.
+   * Before submitting: a banner about images ends the task right away. Other limits already
+   * on the page (often about chat) cannot explain a later timeout or failed upload.
    */
   async before(): Promise<QuotaHit | null> {
     const hits = await this.texts();
@@ -238,37 +247,35 @@ export class QuotaWatcher {
     return null;
   }
 
-  /** While waiting for the result. */
+  private async freshText(): Promise<QuotaTextHit | undefined> {
+    return (await this.texts()).find((h) => !this.baseline.has(h.text));
+  }
+
+  /** While waiting for the result or explaining a failure. */
   async check(busy = false): Promise<QuotaHit | null> {
-    const http = await this.httpHit();
-    if (http) return http;
-    const fresh = (await this.texts()).find((h) => !this.baseline.has(h.text));
+    if (this.http) return this.httpHit(this.http);
+    const fresh = await this.freshText();
     if (!fresh) {
-      this.textSince = 0;
+      this.pending = undefined;
       return null;
     }
-    this.textSince ||= Date.now();
-    return !busy || Date.now() - this.textSince >= BUSY_CONFIRM_MS ? QuotaWatcher.toHit(fresh) : null;
+    const now = Date.now();
+    if (this.pending?.text !== fresh.text) this.pending = { text: fresh.text, since: now };
+    return !busy || now - this.pending.since >= BUSY_CONFIRM_MS ? QuotaWatcher.toHit(fresh) : null;
   }
 
-  /** After a failure: is a limit the real reason? */
-  async explain(): Promise<QuotaHit | null> {
-    const http = await this.httpHit();
-    if (http) return http;
-    const [hit] = await this.texts();
-    return hit ? QuotaWatcher.toHit(hit) : null;
-  }
-
-  private async httpHit(): Promise<QuotaHit | null> {
-    if (!this.http) return null;
-    await Promise.race([this.http.body, new Promise((r) => setTimeout(r, 1500))]);
-    let retryHint = this.http.retryHint;
+  private async httpHit(http: HttpLimit): Promise<QuotaHit> {
+    let timer: NodeJS.Timeout | undefined;
+    const grace = new Promise<void>((resolve) => { timer = setTimeout(resolve, 1500); });
+    await Promise.race([http.body, grace]);
+    let retryHint = http.retryHint;
     if (!retryHint) {
       // The page usually words the recovery time a moment later.
-      await new Promise((r) => setTimeout(r, 1500));
-      const [t] = await this.texts();
-      if (t) retryHint = QuotaWatcher.toHit(t).retryHint;
+      await grace;
+      const t = await this.freshText();
+      retryHint = http.retryHint ?? (t && QuotaWatcher.toHit(t).retryHint);
     }
-    return { source: 'http', message: this.http.message, retryHint };
+    clearTimeout(timer);
+    return { source: 'http', message: http.message, retryHint };
   }
 }

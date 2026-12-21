@@ -1,52 +1,72 @@
 /** Glue shared by CLI and MCP server: queue + session + router + provider. */
+import fs from 'node:fs';
 import path from 'node:path';
-import type { GenerateOptions, ProviderName, RunHooks } from './providers/base.js';
+import type { Page } from 'playwright-core';
+import type { GenerateOptions, ProviderName, RunHooks } from './providers/types.js';
 import { createProvider } from './providers/index.js';
 import { cooldownLeft, cooldownMs, FileQuotaStore } from './providers/quota-state.js';
 import { candidatesFor, PROVIDER_LABEL, routeGenerate, clockZh, type RoutedResult, type RouteRequest } from './providers/router.js';
-import fs from 'node:fs';
-import { lockKeyFor, runExclusive } from './browser/queue.js';
-import { acquireSharedSession, openSession, profileDirFor, releaseSharedSession, resolveBrowser, type OpenSessionOptions, type Session } from './browser/session.js';
+import { lockKeyFor, runExclusive, runGeneration } from './browser/queue.js';
+import { acquireSharedSession, displayEndpoint, openSession, profileDirFor, releaseSharedSession, resolveBrowser, type OpenSessionOptions, type Session } from './browser/session.js';
 import { liveRunInfo } from './browser/broker.js';
 import { visibilityForTask } from './browser/visibility.js';
 import { cliCommand } from './errors.js';
-import { assertReadableFiles, defaultOutputDir } from './utils/image.js';
-import { polishSetting, routeEnv } from './utils/settings.js';
+import { recordGenerated } from './studio/library.js';
+import { cancellable } from './utils/cancel.js';
+import { imageMarkdown } from './utils/image.js';
+import { ASPECT_RATIO, InvalidInputError, outputPath, referencePaths } from './utils/input.js';
+import { createLogger } from './utils/logger.js';
+import { defaultOutputDir, readSettings, routeEnv, type Settings } from './utils/settings.js';
+
+const log = createLogger('runner');
 
 export interface RunOptions {
-  /** Keep one browser warm across calls (MCP server). CLI uses a one-shot browser. */
+  /** Reuse the CDP connection across MCP calls. CLI disconnects after one task. */
   shared?: boolean;
+  /** Jobs of the same studio batch can share a provider lock. */
+  parallel?: string;
 }
 
-export function normalizeOptions(o: Partial<GenerateOptions> & { prompt: string }): GenerateOptions {
+type GenerationInput = Partial<GenerateOptions> & { prompt: string };
+
+export function normalizeOptions(o: GenerationInput, saved: Settings = {}): GenerateOptions {
+  if (!o.prompt.trim()) throw new InvalidInputError('提示词不能为空。');
+  if (o.aspectRatio !== undefined && !ASPECT_RATIO.test(o.aspectRatio)) {
+    throw new InvalidInputError('画面比例的宽高应为 1 到 99 的整数，例如 16:9。');
+  }
+  if (o.timeoutMs !== undefined && (!Number.isSafeInteger(o.timeoutMs) || o.timeoutMs <= 0)) {
+    throw new InvalidInputError('等待出图的超时时间必须是正整数，单位为毫秒。');
+  }
   return {
-    prompt: o.prompt,
-    outputDir: path.resolve(o.outputDir || defaultOutputDir()),
+    prompt: o.prompt.trim(),
+    outputDir: outputPath(o.outputDir || defaultOutputDir(saved)),
     filename: o.filename || undefined,
-    referenceImages: (o.referenceImages ?? []).map((p) => path.resolve(p)),
-    aspectRatio: o.aspectRatio || undefined,
+    referenceImages: referencePaths(o.referenceImages ?? []),
+    aspectRatio: o.aspectRatio,
     mode: o.mode || undefined,
-    timeoutMs: o.timeoutMs && o.timeoutMs > 0 ? o.timeoutMs : 240_000,
-    polish: o.polish ?? polishSetting() ?? false,
+    reasoning: o.reasoning || undefined,
+    timeoutMs: o.timeoutMs ?? saved.timeoutMs, // otherwise use the selected provider's generateMs
   };
 }
 
 // All processes share one browser per profile (broker/keeper); each task works in its own
-// tab. Generation is serialized per provider (in-process + cross-process lock).
+// tab. Batches and single requests are serialized per provider across processes.
 async function withSession<T>(shared: boolean, opts: OpenSessionOptions, fn: (s: Session) => Promise<T>): Promise<T> {
-  if (shared) {
-    const s = await acquireSharedSession(opts);
-    try {
-      return await fn(s);
-    } finally {
-      releaseSharedSession();
-    }
-  }
-  const s = await openSession(opts);
+  const s = await (shared ? acquireSharedSession(opts) : openSession(opts));
   try {
     return await fn(s);
   } finally {
-    await s.close();
+    if (shared) releaseSharedSession(s);
+    else await s.close();
+  }
+}
+
+async function withPage<T>(session: Session, fn: (page: Page) => Promise<T>): Promise<T> {
+  const page = await session.newPage();
+  try {
+    return await fn(page);
+  } finally {
+    await page.close().catch(() => undefined);
   }
 }
 
@@ -61,36 +81,60 @@ function withTaskLock<T>(fn: (key: string) => Promise<T>): Promise<T> {
   return runExclusive(key, () => fn(key));
 }
 
-/** Route the request over the platforms (router.ts) inside ONE browser session. */
+export interface GeneratedResult extends RoutedResult {
+  /** Shows the images in a chat when pasted as it is. */
+  markdown: string;
+}
+
+/** Route the request over the platforms (router.ts) inside ONE browser session, and add the images to the library. */
 export async function generate(
-  route: RouteRequest,
-  opts: GenerateOptions,
+  request: RouteRequest,
+  input: GenerationInput,
   hooks: RunHooks = {},
   run: RunOptions = {},
-): Promise<RoutedResult> {
-  assertReadableFiles(opts.referenceImages ?? []); // before any browser work
-  const env = routeEnv();
+): Promise<GeneratedResult> {
+  const saved = readSettings();
+  const opts = normalizeOptions(input, saved);
+  const env = routeEnv(process.env, saved);
+  const route: RouteRequest = { ...request, allowFallback: request.allowFallback ?? saved.allowFallback };
   const visibility = visibilityForTask(candidatesFor(route, env));
-  return withTaskLock((key) =>
+  const { signal } = hooks;
+  const result = await withTaskLock((key) =>
     withSession(!!run.shared, { visibility, heldKeys: [key] }, (session) =>
       routeGenerate(route, {
         quota: new FileQuotaStore(),
         env,
         onProgress: hooks.onProgress,
         run: (provider) =>
-          runExclusive(
-            lockKeyFor(provider),
-            async () => {
-              const page = await session.newPage();
-              try {
-                return await createProvider(provider).generate(session.context, page, opts, hooks);
-              } finally {
-                await page.close().catch(() => undefined);
-              }
+          runGeneration(
+            provider,
+            run.parallel,
+            () => {
+              hooks.onProvider?.(provider);
+              // The requested model and reasoning controls belong to the selected site.
+              const options = route.provider && route.provider !== 'auto' && route.provider !== provider
+                ? { ...opts, mode: undefined, reasoning: undefined } : opts;
+              // Leaving withPage closes the page, which ends whatever a cancelled provider still waits for.
+              const made = withPage(session, (page) => cancellable(() => createProvider(provider).generate(session.context, page, options, hooks), signal));
+              made.then(() => hooks.onAttempt?.(provider), (e) => hooks.onAttempt?.(provider, e));
+              return made;
             },
             hooks.onProgress,
+            signal,
           ),
       }),
+    ),
+  );
+  // The images are safe on disk: a problem with the index must not turn success into an error.
+  await recordGenerated(result, opts).catch((e) => log.warn('could not add the images to the library', e));
+  return { ...result, markdown: result.savedFiles.map((f) => imageMarkdown(f, opts.prompt)).join('\n') };
+}
+
+/** Read the site's model picker in a fresh page, without interrupting a generation. */
+export async function listModels(provider: ProviderName): Promise<string[]> {
+  return withTaskLock((key) =>
+    withSession(true, { visibility: visibilityForTask([provider]), heldKeys: [key] }, (session) =>
+      runExclusive(lockKeyFor(provider), () => withPage(session, (page) => createProvider(provider).listModels(page))),
     ),
   );
 }
@@ -100,17 +144,9 @@ export async function checkLogin(providers: ProviderName[], run: RunOptions = {}
     withSession(!!run.shared, { visibility: visibilityForTask(providers), heldKeys: [key] }, async (session) => {
       const out: Record<string, string> = {};
       for (const name of providers) {
-        const result = await runExclusive(lockKeyFor(name), async () => {
-          const page = await session.newPage();
-          try {
-            return await createProvider(name).checkLogin(page);
-          } catch (e) {
-            return `error: ${e instanceof Error ? e.message : String(e)}`;
-          } finally {
-            await page.close().catch(() => undefined);
-          }
+        out[name] = await runExclusive(lockKeyFor(name), () => withPage(session, (page) => createProvider(name).checkLogin(page))).catch((e) => {
+          return `error: ${e instanceof Error ? e.message : String(e)}`;
         });
-        out[name] = result;
       }
       return out;
     }),
@@ -119,12 +155,13 @@ export async function checkLogin(providers: ProviderName[], run: RunOptions = {}
 
 /** Platforms still in quota cooldown, as readable text (empty when none). */
 export function quotaCooldowns(providers: readonly ProviderName[]): Partial<Record<ProviderName, string>> {
-  const store = new FileQuotaStore();
+  const state = new FileQuotaStore().read();
+  const cooldown = cooldownMs();
   const now = Date.now();
   const out: Partial<Record<ProviderName, string>> = {};
   for (const p of providers) {
-    const entry = store.get(p);
-    const left = cooldownLeft(entry, now, cooldownMs());
+    const entry = state[p];
+    const left = cooldownLeft(entry, now, cooldown);
     if (!entry || !left) continue;
     out[p] =
       `${PROVIDER_LABEL[p]} 在 ${clockZh(Date.parse(entry.exceededAt), now)} 达到额度上限` +
@@ -135,46 +172,66 @@ export function quotaCooldowns(providers: readonly ProviderName[]): Partial<Reco
 
 const MIME: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif' };
 
+export interface Preview {
+  /** base64 */
+  data: string;
+  mimeType: string;
+}
+
 /**
- * Small JPEG preview (longest side <= maxSide) of a saved image. Scaled on a canvas inside a
+ * Small JPEG previews (longest side <= maxSide) of saved images. Scaled on a canvas inside a
  * page of the shared browser (no image library, and no screenshot: background tabs may not
- * paint). Returns null when it cannot be made.
+ * paint). null for an image that cannot be read or decoded.
  */
-export async function makePreview(file: string, maxSide = 512, run: RunOptions = {}): Promise<{ data: string; mimeType: string } | null> {
-  const ext = path.extname(file).slice(1).toLowerCase().replace('jpeg', 'jpg');
-  const mime = MIME[ext];
-  if (!mime) return null;
-  const dataUrl = `data:${mime};base64,${fs.readFileSync(file).toString('base64')}`;
+export async function makePreviews(files: readonly string[], maxSide: number, run: RunOptions = {}): Promise<(Preview | null)[]> {
+  const mimeOf = (file: string) => MIME[path.extname(file).slice(1).toLowerCase().replace('jpeg', 'jpg')];
+  if (!files.some(mimeOf)) return files.map(() => null);
   // Every use of the shared browser runs under a lock: the keeper treats "no lock held" as idle.
   return runExclusive('preview', () =>
     // Any mode the browser happens to run in will do.
-    withSession(!!run.shared, { heldKeys: ['preview'] }, async (session) => {
-      const page = await session.newPage();
-      try {
-        const jpeg = await page.evaluate(
-          async ({ src, max }: { src: string; max: number }) => {
-            const img = new Image();
-            img.src = src;
-            await img.decode();
-            const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
-            const canvas = document.createElement('canvas');
-            canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-            canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-            const g = canvas.getContext('2d')!;
-            g.fillStyle = '#fff';
-            g.fillRect(0, 0, canvas.width, canvas.height);
-            g.drawImage(img, 0, 0, canvas.width, canvas.height);
-            return canvas.toDataURL('image/jpeg', 0.72);
-          },
-          { src: dataUrl, max: maxSide },
-        );
-        const data = jpeg.replace(/^data:image\/jpeg;base64,/, '');
-        return data ? { data, mimeType: 'image/jpeg' } : null;
-      } finally {
-        await page.close().catch(() => undefined);
-      }
-    }),
+    withSession(!!run.shared, { heldKeys: ['preview'] }, (session) =>
+      withPage(session, async (page) => {
+        const out: (Preview | null)[] = [];
+        for (const file of files) {
+          const mime = mimeOf(file);
+          out.push(mime ? await scaleImage(page, file, mime, maxSide).catch((e) => {
+            if (page.isClosed()) throw e;
+            log.warn(`no preview of ${file}`, e);
+            return null;
+          }) : null);
+        }
+        return out;
+      }),
+    ),
   );
+}
+
+export async function makePreview(file: string, maxSide = 512, run: RunOptions = {}): Promise<Preview | null> {
+  return (await makePreviews([file], maxSide, run))[0];
+}
+
+async function scaleImage(page: Page, file: string, mime: string, maxSide: number): Promise<Preview | null> {
+  const dataUrl = `data:${mime};base64,${await fs.promises.readFile(file, 'base64')}`;
+  const jpeg = await page.evaluate(
+    async ({ src, max }: { src: string; max: number }) => {
+      const img = new Image();
+      img.src = src;
+      await img.decode();
+      const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      const g = canvas.getContext('2d')!;
+      g.imageSmoothingQuality = 'high';
+      g.fillStyle = '#fff';
+      g.fillRect(0, 0, canvas.width, canvas.height);
+      g.drawImage(img, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL('image/jpeg', 0.8);
+    },
+    { src: dataUrl, max: maxSide },
+  );
+  const data = jpeg.replace(/^data:image\/jpeg;base64,/, '');
+  return data ? { data, mimeType: 'image/jpeg' } : null;
 }
 
 export interface AuthReport {
@@ -220,7 +277,7 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
       id: target.id,
       executablePath: target.executablePath ?? null,
       detectedBy: target.source,
-      ...(target.cdpUrl ? { cdpUrl: target.cdpUrl } : {}),
+      ...(target.cdpUrl ? { cdpUrl: displayEndpoint(target.cdpUrl) } : {}),
     },
     profileDir: target.cdpUrl ? null : profileDirFor(target),
     sharedBrowserRunning: target.cdpUrl ? true : !!(await liveRunInfo(target.id)),

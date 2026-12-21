@@ -12,6 +12,12 @@
       "pollMs": 1000,
       "busyStaleMs": 30000
     },
+    "dismissButtons": [
+      ":is(mat-dialog-container, .cdk-overlay-container) button[aria-label='关闭']",
+      ":is(mat-dialog-container, .cdk-overlay-container) button[aria-label='Close' i]",
+      ":is(mat-dialog-container, .cdk-overlay-container) button:has-text('知道了')",
+      ":is(mat-dialog-container, .cdk-overlay-container) button:has-text('Got it')"
+    ],
     "loggedOutIndicators": [
       "a[href*='accounts.google.com/ServiceLogin']",
       "a[href*='accounts.google.com/v3/signin']",
@@ -150,20 +156,16 @@
         "button:has-text('Upload file')"
       ]
     ],
-    "uploadArea": [
-      "input-area-v2",
-      ".input-area-container"
-    ],
     "uploadPreview": [
-      "uploader-file-preview",
-      "file-preview",
-      ".file-preview-container img",
-      "img[data-test-id='image-preview']"
+      ":is(input-area-v2, .input-area-container) uploader-file-preview",
+      ":is(input-area-v2, .input-area-container) file-preview",
+      ":is(input-area-v2, .input-area-container) .file-preview-container img",
+      ":is(input-area-v2, .input-area-container) img[data-test-id='image-preview']"
     ],
     "uploadPendingIndicators": [
-      "uploader-file-preview mat-progress-spinner",
-      "uploader-file-preview [role='progressbar']",
-      ".file-preview-container mat-progress-spinner",
+      ":is(input-area-v2, .input-area-container) uploader-file-preview mat-progress-spinner",
+      ":is(input-area-v2, .input-area-container) uploader-file-preview [role='progressbar']",
+      ":is(input-area-v2, .input-area-container) .file-preview-container mat-progress-spinner",
       "input-area-v2 mat-progress-spinner",
       "input-area-v2 [role='progressbar']"
     ],
@@ -250,15 +252,34 @@
         "button:has-text('{mode}')"
       ]
     },
+    "modelRows": [
+      "[role='menuitemradio'][data-mode-id]:not([data-mode-id^='upsell']):not([aria-disabled='true']):not(:has([fonticon='lock']))",
+      "[role='menu'] [role='menuitemradio']:not([data-mode-id^='upsell']):not([aria-disabled='true']):not(:has([fonticon='lock']))"
+    ],
+    "modelName": "gem-menu-item-content > div:nth-child(2) > div",
+    "modeAliases": {
+      "自动": ["自动", "Auto"],
+      "氦": ["氦", "Helium"]
+    },
+    "reasoningMenu": [
+      "[role='menuitem'][value='thinking_level']",
+      "[role='menuitem']:has-text('思考等级')",
+      "[role='menuitem']:has-text('Thinking level')"
+    ],
+    "reasoningRows": [
+      "gem-menu-item[role='menuitemradio']:not([data-mode-id]):not([aria-disabled='true'])",
+      "[role='menu'] [role='menuitemradio']:not([data-mode-id]):not([aria-disabled='true'])"
+    ],
+    "reasoningAliases": {
+      "low": ["低", "Low"],
+      "medium": ["中", "Medium"],
+      "high": ["高", "High"]
+    },
     "downloadSteps": [
       [
         "generated-image-overflow-menu button[aria-label='更多选项']",
         "generated-image-overflow-menu button[aria-label*='More options' i]",
-        "generated-image-overflow-menu button",
-        "button[data-test-id='download-generated-image-button']",
-        "download-generated-image-button button",
-        "button[aria-label*='下载完整尺寸']",
-        "button[aria-label*='Download full size' i]"
+        "generated-image-overflow-menu button"
       ],
       [
         "[role='menuitem']:has-text('下载完整尺寸')",
@@ -291,11 +312,16 @@
       "promptReadyMs": 30000,
       "submitMs": 10000,
       "uploadMs": 90000,
-      "generateMs": 300000,
+      "generateMs": 240000,
       "stableMs": 6000,
       "pollMs": 1000,
       "busyStaleMs": 45000
     },
+    "dismissButtons": [
+      "[role='dialog'] button[data-testid='close-button']",
+      "[role='dialog'] button[aria-label='Close' i]",
+      "[role='dialog'] button[aria-label='关闭']"
+    ],
     "loggedOutIndicators": [
       "button[data-testid='login-button']",
       "a[data-testid='login-button']",
@@ -431,9 +457,6 @@
         "[role='menuitem']:has-text('Upload')"
       ]
     ],
-    "uploadArea": [
-      "form"
-    ],
     "uploadPreview": [
       "form img[src^='blob:']",
       "form img[alt]:not([alt=''])",
@@ -522,6 +545,22 @@
         "[data-radix-popper-content-wrapper] :text-is('{mode}')"
       ]
     },
+    "modelListButton": [
+      "[data-model-picker-view-toggle='true']",
+      "[role='menuitem'][aria-label='选择模型']",
+      "[role='menuitem'][aria-label='Choose model' i]"
+    ],
+    "modelRows": [
+      "[data-active='true'] [data-model-picker-list] [role='menuitemradio']:not([aria-disabled='true']):not([data-disabled]):not([data-locked='true'])",
+      "[role='menu'] [role='menuitemradio']:not([inert] *):not([aria-disabled='true']):not([data-disabled]):not([data-locked='true'])"
+    ],
+    "reasoningSlider": [
+      "[data-reasoning-slider='true']",
+      "[role='menuitem'][aria-label='强度']",
+      "[role='menuitem'][aria-label='Effort' i]"
+    ],
+    "reasoningValue": ["[role='slider'][aria-valuenow]"],
+    "reasoningSteps": ["instant", "low", "medium", "high", "max"],
     "modeAliases": {
       "instant": [
         "Instant",
@@ -532,6 +571,7 @@
         "思考"
       ]
     },
-    "aspectRatioPromptTemplate": "\n\n画面比例 / Aspect ratio: {ratio}."
+    "aspectRatioPromptTemplate": "\n\n画面比例 / Aspect ratio: {ratio}.",
+    "freshStartPrompt": "\n\n（只按这条消息和随附的图片来画，不要沿用其他聊天或记忆里的图片、角色、服装、画风和构图。）"
   }
 }

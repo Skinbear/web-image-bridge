@@ -1,0 +1,292 @@
+import './setup.js';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { it, type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import type { BrowserContext, Locator, Page } from 'playwright-core';
+import { ProviderError } from '../src/providers/types.js';
+import { firstVisible, type GenerationWait, type ImageCandidate } from '../src/providers/base.js';
+import { NetworkImageCapture } from '../src/providers/capture.js';
+import { ChatGPTProvider } from '../src/providers/chatgpt.js';
+import { GeminiProvider } from '../src/providers/gemini.js';
+import { createLogger } from '../src/utils/logger.js';
+
+const png = Buffer.alloc(32 * 1024);
+png.set([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]);
+const result: ImageCandidate = { src: 'https://example.test/image=s512', width: 1024, height: 1024, complete: true, index: 0 };
+
+function fakeClock(t: TestContext) {
+  let now = 100_000;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'setTimeout', (resolve: () => void, ms: number) => {
+    now += Math.max(1, ms);
+    queueMicrotask(resolve);
+  });
+}
+
+function waitOptions(timeoutMs: number): GenerationWait {
+  return {
+    timeoutMs,
+    progress: () => {},
+    capture: {
+      start: () => {},
+      size: 1,
+      list: () => [{ url: result.src }],
+    } as unknown as NetworkImageCapture,
+    allowNetworkFallback: true,
+  };
+}
+
+it('ignores image responses whose requests began before capture and removes both listeners', async () => {
+  const page = new EventEmitter();
+  const capture = new NetworkImageCapture(page as unknown as Page, ['example.test'], ['avatar'], createLogger('test'));
+  const send = (url: string, observed: boolean) => {
+    const request = { url: () => url };
+    if (observed) page.emit('request', request);
+    page.emit('response', {
+      request: () => request, url: request.url, status: () => 200, headerValue: async () => 'IMAGE/PNG', body: async () => png,
+    });
+  };
+  capture.start();
+  send(result.src + '/old', false);
+  send(result.src + '/avatar', true);
+  send(result.src, true);
+  await capture.settle();
+  assert.deepEqual(capture.list().map((i) => i.url), [result.src]);
+  assert.equal(capture.get(result.src), png);
+  capture.stop();
+  assert.equal(page.listenerCount('request'), 0);
+  assert.equal(page.listenerCount('response'), 0);
+});
+
+it('uses the first visible match even when a hidden duplicate precedes it', async () => {
+  const hidden = { isVisible: async () => false };
+  const visible = { isVisible: async () => true };
+  const page = {
+    locator: () => ({
+      first: () => hidden,
+      filter: ({ visible: onlyVisible }: { visible: boolean }) => ({ first: () => onlyVisible ? visible : hidden }),
+    }),
+  } as unknown as Page;
+  assert.equal(await firstVisible(page, ['button'], 0), visible);
+});
+
+class TestProvider extends GeminiProvider {
+  constructor() {
+    super();
+    this.cfg = {
+      ...this.cfg, busyIndicators: [], responseContainer: [], uploadStrategy: ['input'], fileInput: ['file'],
+      uploadPreview: ['preview', 'idle'], uploadPendingIndicators: ['pending', 'idle'], uploadBlockers: [],
+      timeouts: { ...this.cfg.timeouts, uploadMs: 22_000 },
+    };
+  }
+
+  override async collectImages() { return []; }
+  wait(wait: GenerationWait, baseline = new Set<string>()) { return this.waitForImages({} as Page, baseline, wait); }
+  read(input: Locator) { return this.readInput(input); }
+  upload(page: Page) { return this.uploadReferences(page, ['a.png', 'b.png']); }
+  controls(page: Page) { return this.downloadControls(page); }
+  ratio(page: Page) { return this.applyAspectRatio(page, '3:4'); }
+  download(context: BrowserContext) {
+    this.cfg.nativeDownload = false;
+    const page = { url: () => 'https://example.test' } as Page;
+    const capture = { get: () => undefined } as unknown as NetworkImageCapture;
+    return this.downloadImage(context, page, result, capture, 1);
+  }
+}
+
+it('the prompt goes out word for word, with the fixed lines of the site after it', () => {
+  class Prompts extends ChatGPTProvider {
+    lines = this.cfg.freshStartPrompt!;
+    build(aspectRatio?: string) { return this.buildPrompt({ prompt: '戴墨镜的橘猫，海边冲浪', outputDir: '', aspectRatio }); }
+  }
+  const p = new Prompts();
+  assert.match(p.lines, /^\n\n（.*不要沿用.*）$/);
+  assert.equal(p.build(), '戴墨镜的橘猫，海边冲浪' + p.lines);
+  assert.match(p.build('16:9'), /^戴墨镜的橘猫，海边冲浪\n\n画面比例[^\n]*16:9\.\n\n（/);
+});
+
+it('a failed ratio selection falls back to the prompt and closes the menu', async (t) => {
+  fakeClock(t);
+  const pressed: string[] = [];
+  const page = {
+    locator: (sel: string) => ({
+      filter() { return this; },
+      first() { return this; },
+      isVisible: async () => true,
+      click: async () => { if (sel.includes('3:4')) throw new Error('detached option'); },
+    }),
+    keyboard: { press: async (key: string) => { pressed.push(key); } },
+  } as unknown as Page;
+  assert.equal(await new TestProvider().ratio(page), false);
+  assert.deepEqual(pressed, ['Escape']);
+});
+
+it('network fallback requires observed generation or 60s even when the timeout expires', async (t) => {
+  fakeClock(t);
+  const provider = new TestProvider();
+  await assert.rejects(provider.wait(waitOptions(59_999)), { code: 'TIMEOUT' });
+  const images = await provider.wait(waitOptions(60_000));
+  assert.equal(images[0].src, result.src);
+  assert.equal(images[0].fromNetwork, true);
+  await assert.rejects(provider.wait(waitOptions(61_000), new Set([result.src])), { code: 'TIMEOUT' });
+  await assert.rejects(provider.wait({ ...waitOptions(61_000), allowNetworkFallback: false }), { code: 'TIMEOUT' });
+});
+
+it('reads a textarea value and distinguishes a detached composer from an empty one', async () => {
+  const provider = new TestProvider();
+  const textarea = { evaluate: async (fn: (el: object) => string) => fn({ value: ' Hello ', innerText: '' }) };
+  assert.equal(await provider.read(textarea as unknown as Locator), 'Hello');
+  const detached = { evaluate: async () => { throw new Error('detached'); } };
+  assert.equal(await provider.read(detached as unknown as Locator), null);
+});
+
+it('requires all reference previews to stay present and spinners to return to baseline', async (t) => {
+  fakeClock(t);
+  let start = 0;
+  let partial = true;
+  const page = {
+    locator: (sel: string) => ({
+      first() { return this; },
+      filter() { return this; },
+      setInputFiles: async () => { start = Date.now(); },
+      count: async () => {
+        if (sel === 'file') return 1;
+        if (sel === 'idle') return 12; // broader selector with more matches than the changing one
+        if (!start) return 1; // one existing preview and one persistent idle spinner
+        if (sel === 'pending') return Date.now() - start === 1000 ? 2 : 1;
+        return partial ? 2 : 3;
+      },
+    }),
+  } as unknown as Page;
+  const provider = new TestProvider();
+  await assert.rejects(provider.upload(page), { code: 'UPLOAD_FAILED' });
+  partial = false;
+  start = 0;
+  await provider.upload(page);
+  assert.ok(Date.now() - start >= 2500);
+});
+
+it('uses the Gemini menu first, but never waits for a menu item after a direct download', async (t) => {
+  fakeClock(t);
+  const provider = new TestProvider();
+  let menu = true;
+  const scope = {
+    locator: (sel: string) => ({
+      filter() { return this; },
+      first() { return this; },
+      isVisible: async () => sel.includes('download-generated-image-button') || (menu && sel.includes('overflow-menu')),
+    }),
+  } as unknown as Page;
+  assert.equal((await provider.controls(scope)).steps.length, 1);
+  menu = false;
+  assert.equal((await provider.controls(scope)).steps.length, 0);
+});
+
+it('releases successful and failed response bodies in the shared browser context', async () => {
+  const disposed: string[] = [];
+  const context = { request: { get: async (url: string) => ({
+    ok: () => url === result.src,
+    body: async () => png,
+    dispose: async () => { disposed.push(url); },
+  }) } } as unknown as BrowserContext;
+  assert.equal(await new TestProvider().download(context), png);
+  assert.deepEqual(disposed, ['https://example.test/image=s0', result.src]);
+});
+
+it('write failure after generation remains DOWNLOAD_FAILED even if a captcha appeared', async () => {
+  class Generated extends TestProvider {
+    override async openFresh() {}
+    override async waitForPromptOrLogin() { return {} as Locator; }
+    override async typePrompt() {}
+    override async submitAndWait() { return [result]; }
+    override async detectCaptcha() { return true; }
+    override async saveDebugArtifacts() { return undefined; }
+  }
+  const page = Object.assign(new EventEmitter(), { evaluate: async () => [], isClosed: () => false });
+  const opts = { prompt: 'test', outputDir: fileURLToPath(import.meta.url) }; // a file cannot be a directory
+  await assert.rejects(new Generated().generate({} as BrowserContext, page as unknown as Page, opts), { code: 'DOWNLOAD_FAILED' });
+  assert.equal(page.listenerCount('response'), 0);
+});
+
+const previous = '0000000a-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+const lazy = '0000000b-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+const fresh = '0000000c-cccc-cccc-cccc-cccccccccccc';
+
+function chatScenario(kind: 'normal' | 'no-new-id' | 'redirect' | 'submit-error') {
+  let url = 'https://chatgpt.com/images/?next=/c/' + fresh;
+  let scans = 0;
+  let inspections = 0;
+  const context = {} as BrowserContext;
+  const page = Object.assign(new EventEmitter(), {
+    context: () => context, isClosed: () => false,
+    url: () => url,
+    locator: () => ({ evaluateAll: async () => ['/c/' + (++scans === 1 ? previous : lazy)] }),
+    goto: async (target: string) => { if (kind !== 'redirect') url = target; },
+  });
+  class Chat extends ChatGPTProvider {
+    override async submit() {
+      if (kind === 'submit-error') throw new ProviderError('SUBMIT_FAILED', 'submit');
+      if (kind !== 'no-new-id') page.emit('request', { url: () => 'https://chatgpt.com/backend-api/conversation/' + fresh });
+    }
+    override async collectImages() { inspections++; return [result]; }
+    run() {
+      this.cfg = { ...this.cfg, conversationLinks: ['nav'], busyIndicators: [], timeouts: { ...this.cfg.timeouts, stableMs: 0 } };
+      return this.submitAndWait(page as unknown as Page, {} as Locator, waitOptions(700));
+    }
+  }
+  return { run: () => new Chat().run(), page, inspections: () => inspections };
+}
+
+it('ChatGPT only inspects the new conversation, never a gallery, stale id or redirect', async (t) => {
+  fakeClock(t);
+  const ok = chatScenario('normal');
+  assert.deepEqual(await ok.run(), [result]);
+  assert.equal(ok.page.url(), 'https://chatgpt.com/c/' + fresh);
+  assert.equal(ok.page.listenerCount('request'), 0);
+
+  for (const [kind, code] of [['no-new-id', 'TIMEOUT'], ['redirect', 'NO_IMAGES'], ['submit-error', 'SUBMIT_FAILED']] as const) {
+    const scenario = chatScenario(kind);
+    const start = Date.now();
+    await assert.rejects(scenario.run(), { code });
+    assert.equal(scenario.inspections(), 0);
+    assert.equal(scenario.page.listenerCount('request'), 0);
+    assert.ok(Date.now() - start < 3000, 'history + 700ms budget, no hard-coded 30s minimum');
+  }
+});
+
+it('ChatGPT claims distinct conversations before overlapping image waits, even with delayed sidebar updates', async (t) => {
+  fakeClock(t);
+  const context = {} as BrowserContext;
+  const second = '0000000d-dddd-dddd-dddd-dddddddddddd';
+  const opened: string[] = [];
+  let release!: () => void;
+  const bothDrawing = new Promise<void>((resolve) => { release = resolve; });
+  function run(id: string) {
+    let url = 'https://chatgpt.com/images/';
+    let sent = false;
+    let scans = 0;
+    const page = Object.assign(new EventEmitter(), {
+      context: () => context, isClosed: () => false, url: () => url,
+      // The first link visible after the second submit belongs to the first job.
+      locator: () => ({ evaluateAll: async () => ['/c/' + (!sent ? previous : ++scans === 1 ? fresh : id)] }),
+      goto: async (target: string) => { url = target; },
+    });
+    class Chat extends ChatGPTProvider {
+      override async submit() { sent = true; }
+      override async waitForImages() {
+        opened.push(url);
+        if (opened.length === 2) release();
+        await bothDrawing;
+        return [result];
+      }
+      draw() {
+        this.cfg = { ...this.cfg, conversationLinks: ['nav'] };
+        return this.submitAndWait(page as unknown as Page, {} as Locator, waitOptions(5000));
+      }
+    }
+    return new Chat().draw();
+  }
+  await Promise.all([run(fresh), run(second)]);
+  assert.deepEqual(opened, [fresh, second].map((id) => 'https://chatgpt.com/c/' + id));
+});

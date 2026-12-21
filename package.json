@@ -1,6 +1,6 @@
 {
   "name": "web-image-bridge",
-  "version": "0.5.0",
+  "version": "0.5.5",
   "description": "Drive Gemini / ChatGPT web image generation through your logged-in local Chromium browser, exposed as CLI + MCP server (stdio) + Agent Skill.",
   "type": "module",
   "main": "dist/mcp-server.js",
@@ -11,16 +11,18 @@
   "files": [
     "dist",
     "config",
+    "dsh-plugin",
     "templates"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node scripts/build.mjs",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "dev:cli": "tsx src/cli.ts",
     "dev:mcp": "tsx src/mcp-server.ts",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx --test test/router.test.ts test/quota.test.ts test/clients.test.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p src/ui/tsconfig.json",
+    "test": "tsx --test test/browser.test.ts test/clients.test.mjs test/io.test.ts test/logout.test.ts test/provider.test.ts test/quota.test.ts test/router.test.ts test/setup-menu.test.mjs test/studio.test.ts",
     "smoke:mcp": "node scripts/mcp-smoke.mjs",
+    "smoke:browser": "node --test test/browser-smoke.mjs test/studio-ui-smoke.mjs",
     "start:mcp": "node dist/mcp-server.js"
   },
   "engines": {
@@ -41,6 +43,8 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "preact": "^11.3.0",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2"
   }

@@ -12,15 +12,23 @@ const LOG_DIR = path.join(APP_HOME, 'logs');
 
 type Level = 'debug' | 'info' | 'warn' | 'error';
 const ORDER: Record<Level, number> = { debug: 10, info: 20, warn: 30, error: 40 };
-const threshold: number = ORDER[(process.env.LOG_LEVEL as Level) || 'info'] ?? ORDER.info;
+const level = process.env.LOG_LEVEL?.toLowerCase() as Level;
+const threshold = Object.hasOwn(ORDER, level) ? ORDER[level] : ORDER.info;
 
 let stream: fs.WriteStream | null = null;
-function getStream(): fs.WriteStream | null {
-  if (stream) return stream;
+let logDay: string | undefined;
+function getStream(day: string): fs.WriteStream | null {
+  if (day === logDay) return stream;
+  stream?.end();
+  logDay = day;
   try {
     fs.mkdirSync(LOG_DIR, { recursive: true });
-    const day = new Date().toISOString().slice(0, 10);
-    stream = fs.createWriteStream(path.join(LOG_DIR, `${day}.log`), { flags: 'a', encoding: 'utf-8' });
+    const file = fs.createWriteStream(path.join(LOG_DIR, `${day}.log`), { flags: 'a', encoding: 'utf-8' });
+    // Opening or appending may fail asynchronously. Keep stderr usable even on a full disk.
+    file.on('error', () => {
+      if (stream === file) stream = null;
+    });
+    stream = file;
   } catch {
     stream = null;
   }
@@ -31,7 +39,7 @@ function fmt(arg: unknown): string {
   if (arg instanceof Error) return arg.stack || arg.message;
   if (typeof arg === 'string') return arg;
   try {
-    return JSON.stringify(arg);
+    return JSON.stringify(arg) ?? String(arg);
   } catch {
     return String(arg);
   }
@@ -39,9 +47,10 @@ function fmt(arg: unknown): string {
 
 function write(level: Level, scope: string, args: unknown[]): void {
   if (ORDER[level] < threshold) return;
-  const line = `${new Date().toISOString()} [${level.toUpperCase()}] [${scope}] ${args.map(fmt).join(' ')}`;
+  const stamp = new Date().toISOString();
+  const line = `${stamp} [${level.toUpperCase()}] [${scope}] ${args.map(fmt).join(' ')}`;
   process.stderr.write(line + '\n');
-  getStream()?.write(line + '\n');
+  getStream(stamp.slice(0, 10))?.write(line + '\n');
 }
 
 export interface Logger {
@@ -60,7 +69,6 @@ export function createLogger(scope: string): Logger {
   };
 }
 
-/** Redirect accidental console.log / console.info to stderr (MCP safety net). */
 /**
  * MCP mode: stdout must carry JSON-RPC only. Redirects console.* AND any direct
  * process.stdout.write (from us or a dependency) to stderr, and returns the one stream that

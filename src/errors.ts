@@ -3,9 +3,11 @@
  * Shared by the MCP server (tool error text) and the CLI (stderr). No stack traces.
  */
 import path from 'node:path';
-import { PROJECT_ROOT, ProviderError } from './providers/base.js';
+import { PROJECT_ROOT } from './providers/config.js';
+import { ProviderError } from './providers/types.js';
 import { clockZh, PROVIDER_LABEL, RouteError, type FailedAttempt } from './providers/router.js';
 import { APP_HOME } from './utils/logger.js';
+import { InvalidInputError } from './utils/input.js';
 
 export interface ErrorReport {
   code: string;
@@ -88,7 +90,7 @@ function describeRouteError(e: RouteError): ErrorReport {
         recovery: [`一次登录全部平台：在终端运行 ${cliCommand('login')} ，在弹出的窗口中手动登录后关闭窗口，再重新生图。`, ...fixes],
       };
     case 'ALL_PROVIDERS_UNAVAILABLE':
-      return { ...base, code: e.code, reason: `${names} 当前都无法生图，原因各不相同（见各平台状态）。`, recovery: fixes };
+      return { ...base, code: e.code, reason: `${names} 当前都无法生图，见各平台状态。`, recovery: [...new Set(fixes)] };
     case 'FALLBACK_FAILED': {
       // The last platform failed for a reason of its own: that is the error to act on.
       const last = describeError(e.cause, e.attempts.at(-1)?.provider);
@@ -101,6 +103,9 @@ export function describeError(e: unknown, providerHint?: string): ErrorReport {
   if (e instanceof RouteError) return describeRouteError(e);
   const message = e instanceof Error ? e.message : String(e);
   const debugDir = (e instanceof ProviderError && e.debugDir) || /\(debug artifacts: ([^)]+)\)/.exec(message)?.[1];
+  if (e instanceof InvalidInputError) {
+    return { code: 'INVALID_INPUT', reason: message.replace(/\s*\(debug artifacts: [^)]+\)/, ''), recovery: ['修正输入后再试。'], ...(debugDir ? { debugDir } : {}) };
+  }
   const detail = message.replace(/\s*\(debug artifacts: [^)]+\)/, '').split('\n')[0].slice(0, 200);
   const p = providerOf(e, providerHint);
   const login = cliCommand(`login -P ${p}`);
@@ -140,6 +145,17 @@ export function describeError(e: unknown, providerHint?: string): ErrorReport {
             `网站改版时运行 ${cliCommand(`inspect -P ${p}`)} 并更新 config/selectors.json。`,
           ],
         };
+      case 'PAGE_NOT_READY':
+        return {
+          ...base,
+          code: e.code,
+          reason: `${p} 网页没有加载完，模型选择按钮一直没有出现。登录和所选模型不一定有问题。`,
+          recovery: [
+            '再试一次。',
+            '仍失败时检查网络或代理，或把模型和推理强度改为「跟随网页」。',
+            `网站改版时运行 ${cliCommand(`inspect -P ${p}`)} 并更新 config/selectors.json。`,
+          ],
+        };
       case 'SUBMIT_FAILED':
         return {
           ...base,
@@ -168,27 +184,36 @@ export function describeError(e: unknown, providerHint?: string): ErrorReport {
           ...base,
           code: e.code,
           reason: `${p} 拒绝了这条提示词（内容政策）。`,
-          recovery: ['改写提示词后再试，或换另一个平台；不要试图绕过平台政策。'],
+          recovery: ['根据平台的提示调整内容，确认符合要求后再试。'],
         };
       case 'NO_IMAGES':
         return {
           ...base,
           code: e.code,
           reason: `${p} 已结束生成，但页面上没有找到图片。`,
-          recovery: ['重试一次，或换用另一个平台。'],
+          recovery: ['先检查网页对话记录和输出目录，确认没有生成图片后再决定是否重试。'],
         };
       case 'DOWNLOAD_FAILED':
         return {
           ...base,
           code: e.code,
           reason: `检测到了 ${p} 生成的图片，但保存到本地失败。`,
-          recovery: ['重试一次；图片也可以在网页的对话记录里手动下载。'],
+          recovery: ['先检查输出目录里已经保存的图片。缺失的图片可从网页对话记录中手动下载，避免重复生成。'],
         };
     }
   }
 
-  if (/Reference image not found/i.test(message)) {
-    return { ...base, code: 'INVALID_INPUT', reason: '参考图文件不存在或不可读。', recovery: ['检查 reference_images 是否为存在的本地绝对路径。'] };
+  if (/shared browser is busy and did not close/i.test(message)) {
+    return { ...base, code: 'BROWSER_BUSY', reason: '共享浏览器未能按时关闭。', recovery: ['请检查后台浏览器是否仍在运行，等待它退出后再试。'] };
+  }
+  if (/shared browser is busy/i.test(message)) {
+    return { ...base, code: 'BROWSER_BUSY', reason: '共享浏览器中仍有任务在运行。', recovery: ['等待任务结束后再试，避免中断正在生成的图片。'] };
+  }
+  if (/Unsupported BROWSER_CHANNEL/i.test(message)) {
+    return { ...base, code: 'INVALID_INPUT', reason: '无法识别指定的浏览器渠道。', recovery: ['将 BROWSER_CHANNEL 设置为 msedge、chrome 或 brave。其他版本请用 BROWSER_PATH 指向可执行文件。'] };
+  }
+  if (/BROWSER_CDP_URL is set/i.test(message)) {
+    return { ...base, code: 'INVALID_INPUT', reason: '已设置 BROWSER_CDP_URL，请直接在指定的浏览器中登录。', recovery: ['如要使用独立的浏览器资料，请先取消该环境变量再运行登录命令。'] };
   }
   if (/exited right after start|probably open in another window/i.test(message)) {
     return {

@@ -1,0 +1,89 @@
+/** History, canvas and generation panel. */
+import { useEffect, useRef, useState } from 'preact/hooks';
+import type { Job } from '../studio/types.js';
+import { ago, CHANNEL, isActive, useReady } from './app.js';
+import { Canvas } from './canvas.js';
+import { Composer } from './composer.js';
+import { Button, Icon, Thumb, useDrop } from './parts.js';
+
+/** The service lists jobs newest first. Keep batches in that order, but pictures in submission order. */
+function historyOf(jobs: Job[]) {
+  const groups = new Map<string, Job[]>();
+  for (const job of jobs) {
+    const key = job.batchId ?? job.id;
+    const group = groups.get(key);
+    if (group) group.unshift(job);
+    else groups.set(key, [job]);
+  }
+  return groups;
+}
+
+function History({ groups, current }: { groups: Map<string, Job[]>; current?: string }) {
+  const { state, show, run, ask } = useReady();
+  const [open, setOpen] = useState(true);
+  // Keep partially completed batches intact when clearing past submissions.
+  const finished = [...groups.values()].filter((jobs) => !jobs.some(isActive)).flat();
+  async function clear() {
+    if (await ask({ title: '清空生成历史？', text: '只清除这里的记录。图片仍在素材库里。', ok: '清空' })) await run('delete_jobs', { ids: finished.map((j) => j.id) });
+  }
+  return (
+    <aside class="history" data-open={open || undefined} aria-label="生成历史">
+      <header>
+        <Button icon={open ? 'left' : 'right'} label={open ? '收起历史' : '展开历史'} look="plain" pressed={open} onClick={() => setOpen(!open)} />
+        <h2>历史</h2>
+        {finished.length > 0 && <Button icon="trash" label="清空历史" look="plain" onClick={() => void clear()} />}
+      </header>
+      {!state.jobs.length && <p class="note">暂无生成历史</p>}
+      <ul>
+        {[...groups].map(([id, jobs]) => {
+          const first = jobs[0];
+          const failed = jobs.filter((j) => j.status === 'failed').length;
+          const channel = first.provider && jobs.every((j) => j.provider === first.provider) && CHANNEL[first.provider];
+          let status = jobs.every((j) => j.status === 'canceled') ? '已取消' : channel;
+          if (failed) status = jobs.length > 1 ? `${failed} 张失败` : '失败';
+          const info = [jobs.length > 1 && `${jobs.length} 张`, status, ago(first.createdAt)].filter(Boolean).join(' · ');
+          return (
+            <li key={id}>
+              <button type="button" aria-current={id === current || undefined} title={first.request.prompt}
+                aria-label={`${first.request.prompt}，${info}${jobs.some(isActive) ? '，生成中' : ''}`} onClick={() => show({ job: first.id, index: 0 })}>
+                <span class="history-images" data-count={jobs.length}>
+                  {jobs.map((job) => job.images.length
+                    ? <Thumb key={job.id} image={state.images[job.images[0]]} />
+                    : <span key={job.id} class="thumb" data-busy={isActive(job) || undefined}><Icon name={isActive(job) ? 'draw' : job.status === 'failed' ? 'alert' : 'close'} /></span>)}
+                </span>
+                <span class="words"><span>{first.request.prompt}</span><small data-bad={!!failed || undefined}>{info}</small></span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </aside>
+  );
+}
+
+export function Workbench() {
+  const app = useReady();
+  const { state, shown } = app;
+  const bench = useRef<HTMLDivElement>(null);
+  const groups = historyOf(state.jobs);
+  const chosen = shown && 'job' in shown ? state.jobs.find((j) => j.id === shown.job) : undefined;
+  // Nothing chosen yet, or the job is no longer listed: the newest one.
+  const job = shown && 'image' in shown ? undefined : chosen ?? state.jobs[0];
+  const current = job?.batchId ?? job?.id;
+  const batch = current ? groups.get(current) : undefined;
+  const detail = chosen && shown && 'job' in shown && shown.detail;
+  const overview = batch && batch.length > 1 && !detail ? batch : undefined;
+  const index = chosen && shown && 'index' in shown ? Math.min(shown.index, Math.max(0, chosen.images.length - 1)) : 0;
+  const image = shown && 'image' in shown ? shown.image : !overview && job ? state.images[job.images[index]] : undefined;
+  const drop = useDrop(async (files) => app.addReferences(await app.upload(files)));
+  // In a narrow sidebar the form sits below the canvas. Bring a new submission into view.
+  useEffect(() => bench.current?.scrollTo({ top: 0 }), [current]);
+  return (
+    <div class="workbench" ref={bench} {...drop}>
+      <History current={current} groups={groups} />
+      <Canvas image={image} job={job} index={index} overview={overview} canGoBack={!!detail && !!batch && batch.length > 1} />
+      <Composer />
+      {drop['data-over'] && <div class="drop-hint">松开鼠标，作为参考图加入</div>}
+    </div>
+  );
+}

@@ -9,150 +9,23 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { BrowserContext, Locator, Page } from 'playwright-core';
 import { APP_HOME, createLogger, type Logger } from '../utils/logger.js';
-import { assertReadableFiles, detectImageExt, ImageSaver } from '../utils/image.js';
+import { ImageSaver, validateImage, type SavedImage } from '../utils/image.js';
+import { anyVisible, firstVisible, sleep } from './locators.js';
+import { ModelPicker } from './picker.js';
+import { InvalidInputError } from '../utils/input.js';
 import { NetworkImageCapture } from './capture.js';
 import { armDownload } from '../browser/downloads.js';
-import { polishPrompt } from './polish.js';
-import { QuotaWatcher, type QuotaConfig, type QuotaHit } from './quota.js';
-
-export type ProviderName = 'gemini' | 'chatgpt';
-
-export interface GenerateOptions {
-  prompt: string;
-  outputDir: string;
-  filename?: string;
-  /** Absolute paths of local reference images (image-to-image / edit). */
-  referenceImages?: string[];
-  /** e.g. "1:1", "16:9", "9:16", "4:3" */
-  aspectRatio?: string;
-  /** ChatGPT: "instant" | "thinking"; Gemini: model / style option label. */
-  mode?: string;
-  /** Default 240000ms. */
-  timeoutMs?: number;
-  /** Ask the web app to expand the prompt before drawing (polish.ts). */
-  polish?: boolean;
-}
-
-export interface GenerateResult {
-  provider: ProviderName;
-  savedFiles: string[];
-  durationMs: number;
-  notes?: string;
-}
-
-export interface RunHooks {
-  onProgress?: (message: string) => void;
-}
-
-export interface ProviderTimeouts {
-  navigationMs: number;
-  promptReadyMs: number;
-  submitMs: number;
-  uploadMs: number;
-  generateMs: number;
-  stableMs: number;
-  pollMs: number;
-  /** Accept images that stayed unchanged this long even if a busy indicator is still visible (stale indicator). */
-  busyStaleMs?: number;
-}
-
-export interface ProviderConfig extends QuotaConfig {
-  url: string;
-  timeouts: ProviderTimeouts;
-  loggedOutIndicators: string[];
-  /** Signed-out signals that are trusted even when a prompt box is visible (sites with a guest mode). */
-  loggedOutStrongIndicators?: string[];
-  /** Human-verification pages (captcha / Cloudflare challenge): visible selectors, URL and title regexes. */
-  captchaIndicators?: string[];
-  captchaUrlPatterns?: string[];
-  captchaTitlePatterns?: string[];
-  promptInput: string[];
-  sendButton: string[];
-  busyIndicators: string[];
-  /** Positive "finished" signals (matched by presence, not visibility — they are often screen-reader-only). */
-  doneIndicators?: string[];
-  uploadStrategy?: ('input' | 'chooser')[];
-  fileInput: string[];
-  uploadSteps: string[][];
-  uploadArea?: string[];
-  uploadPreview?: string[];
-  uploadPendingIndicators: string[];
-  uploadBlockers?: string[];
-  responseContainer: string[];
-  /** ChatGPT: sidebar links to conversations; a new one after submit is followed. */
-  conversationLinks?: string[];
-  generatedImage: string[];
-  /** Images inside any of these ancestors are ignored (e.g. user-uploaded references). */
-  excludeAncestors?: string[];
-  /** Regexes; images whose src matches are ignored (avatars, gallery, icons). */
-  imageSrcExclude?: string[];
-  networkImagePatterns?: string[];
-  networkImageExclude?: string[];
-  nativeDownload?: boolean;
-  downloadContainer?: string[];
-  downloadButton: string[];
-  /** Multi-step native download, e.g. [["overflow menu button"], ["download menu item"]]. Step 0 is scoped to the image container. */
-  downloadSteps?: string[][];
-  fullSizeUrlRewrite: { pattern: string; replace: string }[];
-  errorTexts: string[];
-  modeSwitch?: { openButton: string[]; option: string[] };
-  modeAliases?: Record<string, string[]>;
-  /** Real aspect-ratio menu ({ratio} placeholder in option selectors). Falls back to the prompt template. */
-  aspectRatioControl?: { openButton: string[]; option: string[] };
-  aspectRatioPromptTemplate?: string;
-}
-
-export type ProviderErrorCode =
-  | 'AUTH_REQUIRED'
-  | 'CAPTCHA_REQUIRED'
-  | 'QUOTA_EXCEEDED'
-  | 'PROMPT_NOT_FOUND'
-  | 'SUBMIT_FAILED'
-  | 'UPLOAD_FAILED'
-  | 'TIMEOUT'
-  | 'REFUSED'
-  | 'NO_IMAGES'
-  | 'DOWNLOAD_FAILED';
-
-export type LoginState = 'logged_in' | 'logged_out' | 'captcha_required' | 'unknown';
-
-export class ProviderError extends Error {
-  constructor(
-    public readonly code: ProviderErrorCode,
-    message: string,
-    public debugDir?: string,
-    /** QUOTA_EXCEEDED: recovery time stated by the site, e.g. "约 1 小时 24 分钟后". */
-    public retryHint?: string,
-  ) {
-    super(message);
-    this.name = 'ProviderError';
-  }
-}
-
-// ---------------------------------------------------------------------------
-// config
-// ---------------------------------------------------------------------------
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-export const PROJECT_ROOT = path.resolve(here, '..', '..');
-
-let cachedConfig: Record<string, ProviderConfig> | null = null;
-export function loadSelectors(): Record<string, ProviderConfig> {
-  if (cachedConfig) return cachedConfig;
-  const file = process.env.WIB_SELECTORS || path.join(PROJECT_ROOT, 'config', 'selectors.json');
-  const raw = fs.readFileSync(file, 'utf-8').replace(/^\uFEFF/, '');
-  cachedConfig = JSON.parse(raw);
-  return cachedConfig!;
-}
+import { QuotaWatcher, type QuotaHit } from './quota.js';
+import { selectorsFor, type ProviderConfig } from './config.js';
+import { ProviderError, type GenerateOptions, type GenerateResult, type LoginState, type ProviderErrorCode, type ProviderName, type RunHooks } from './types.js';
 
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
 
-export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+export { anyVisible, firstVisible, sleep } from './locators.js';
 
 export interface ImageCandidate {
   src: string;
@@ -164,46 +37,21 @@ export interface ImageCandidate {
   fromNetwork?: boolean;
 }
 
-/** Returns the first visible locator among candidates, polling until timeout. */
-export async function firstVisible(page: Page | Locator, selectors: string[], timeoutMs: number, pollMs = 300): Promise<Locator | null> {
-  const deadline = Date.now() + timeoutMs;
-  do {
-    for (const sel of selectors) {
-      try {
-        const loc = page.locator(sel).first();
-        if (await loc.isVisible()) return loc;
-      } catch {
-        /* invalid selector or detached: ignore */
-      }
-    }
-    if (timeoutMs <= 0) break;
-    await sleep(pollMs);
-  } while (Date.now() < deadline);
-  return null;
+export interface GenerationWait {
+  timeoutMs: number;
+  progress: (message: string) => void;
+  capture: NetworkImageCapture;
+  allowNetworkFallback: boolean;
 }
 
-export async function anyVisible(page: Page, selectors: string[]): Promise<boolean> {
-  return (await firstVisible(page, selectors, 0)) !== null;
-}
-
-/** Max number of visible matches over the candidate selectors (max, not sum, so overlapping selectors don't double count). */
-export async function countVisible(page: Page, selectors: string[] = []): Promise<number> {
-  let best = 0;
-  for (const sel of selectors) {
-    try {
-      const all = (await page.locator(sel).all()).slice(0, 50);
-      let n = 0;
-      for (const l of all) if (await l.isVisible().catch(() => false)) n++;
-      best = Math.max(best, n);
-    } catch {
-      /* ignore */
-    }
-  }
-  return best;
+/** Compare each selector to its own baseline. A broad selector with many idle matches
+ * must not hide a new spinner or preview reported by a different selector. */
+function visibleCounts(page: Page, selectors: string[] = []): Promise<number[]> {
+  return Promise.all(selectors.map((sel) => page.locator(sel).filter({ visible: true }).count().catch(() => 0)));
 }
 
 function isImage(buf: Buffer | undefined | null): buf is Buffer {
-  return !!buf && buf.length > 2048 && !!detectImageExt(buf);
+  return !!buf && validateImage(buf).ok;
 }
 
 function cssAttrEscape(v: string): string {
@@ -215,26 +63,18 @@ function cssAttrEscape(v: string): string {
 // ---------------------------------------------------------------------------
 
 /** Failures that a limit message on the page can explain. */
-const QUOTA_MAY_EXPLAIN: ReadonlySet<ProviderErrorCode> = new Set(['PROMPT_NOT_FOUND', 'SUBMIT_FAILED', 'UPLOAD_FAILED', 'TIMEOUT', 'NO_IMAGES']);
+const QUOTA_MAY_EXPLAIN: ReadonlySet<ProviderErrorCode> = new Set(['PROMPT_NOT_FOUND', 'PAGE_NOT_READY', 'SUBMIT_FAILED', 'UPLOAD_FAILED', 'TIMEOUT', 'NO_IMAGES']);
 /** Cloudflare's "Just a moment" page usually clears by itself; only a page that stays is reported. */
 const CAPTCHA_GRACE_MS = 8000;
 
 export abstract class BaseProvider {
-  abstract readonly name: ProviderName;
-  protected log!: Logger;
-  protected cfg!: ProviderConfig;
+  protected readonly log: Logger;
+  protected cfg: ProviderConfig;
   private quota?: QuotaWatcher;
 
-  protected init(): void {
-    this.log = createLogger(this.name);
-    const all = loadSelectors();
-    const c = all[this.name];
-    if (!c) throw new Error(`selectors.json has no section "${this.name}"`);
-    this.cfg = c;
-  }
-
-  get url(): string {
-    return this.cfg.url;
+  protected constructor(readonly name: ProviderName, private readonly minImageSide: number) {
+    this.log = createLogger(name);
+    this.cfg = selectorsFor(name);
   }
 
   // ----- public API ---------------------------------------------------------
@@ -246,7 +86,7 @@ export abstract class BaseProvider {
       this.log.info(m);
       hooks.onProgress?.(m);
     };
-    const refs = assertReadableFiles(opts.referenceImages ?? []);
+    const refs = opts.referenceImages ?? [];
     const capture = new NetworkImageCapture(page, this.cfg.networkImagePatterns ?? [], this.cfg.networkImageExclude ?? [], this.log);
     const quota = (this.quota = new QuotaWatcher(page, this.cfg, opts.prompt, this.log));
     quota.start();
@@ -258,9 +98,28 @@ export abstract class BaseProvider {
       const already = await quota.before();
       if (already) throw this.quotaError(already);
 
-      if (opts.mode) {
-        const ok = await this.applyMode(page, opts.mode);
-        notes.push(ok ? `mode "${opts.mode}" selected` : `mode "${opts.mode}" could not be selected (UI not found); used default`);
+      if (opts.mode || opts.reasoning) {
+        const picker = new ModelPicker(page, input, this.cfg);
+        // Nothing has been sent yet, so a page that did not finish loading can be opened again.
+        if (!await picker.ready() && hooks.requireSelection) {
+          this.log.warn('the model picker did not load, opening the page again');
+          await this.openFresh(page);
+          await this.waitForPromptOrLogin(page);
+          if (!await picker.ready()) throw this.pickerMissing();
+        }
+        // Older pages and CLI clients used mode to express a ChatGPT reasoning choice.
+        const legacy = this.name === 'chatgpt' && /^(instant|thinking)$/i.test(opts.mode ?? '');
+        const level = opts.reasoning ?? (legacy ? (opts.mode!.toLowerCase() === 'instant' ? 'instant' : 'medium') : undefined);
+        if (opts.mode && !legacy) {
+          const ok = await picker.selectModel(opts.mode);
+          if (!ok && hooks.requireSelection) throw new InvalidInputError('网页未提供所选模型。请刷新模型列表后重选，或选择「跟随网页」。');
+          notes.push(ok ? `mode "${opts.mode}" selected` : `mode "${opts.mode}" could not be selected (UI not found); used default`);
+        }
+        if (level) {
+          const ok = await picker.selectReasoning(level) || (legacy && !opts.reasoning && await picker.selectModel(opts.mode!));
+          if (!ok && hooks.requireSelection) throw new InvalidInputError('当前网页模型不支持所选推理强度。请更换模型或将推理强度改为「跟随网页」。');
+          notes.push(ok ? `reasoning "${level}" selected` : `reasoning "${level}" unavailable; used default`);
+        }
       }
 
       let ratioApplied = false;
@@ -271,50 +130,55 @@ export abstract class BaseProvider {
 
       if (refs.length) {
         progress(`Uploading ${refs.length} reference image(s)`);
-        const note = await this.uploadReferences(page, refs);
-        if (note) notes.push(note);
+        await this.uploadReferences(page, refs);
       }
 
       const prompt = this.buildPrompt(opts, ratioApplied);
-      if (opts.polish) notes.push('提示词已由网页模型润色');
       progress('Typing prompt');
       await this.typePrompt(page, input, prompt);
 
-      const baseline = new Set((await this.collectImages(page)).map((i) => i.src));
-      capture.start();
-      await this.submit(page, input);
-      progress('Prompt submitted, waiting for images');
-
-      const timeoutMs = opts.timeoutMs ?? this.cfg.timeouts.generateMs ?? 240_000;
-      const images = await this.waitForImages(page, baseline, timeoutMs, progress, capture);
-      progress(`Got ${images.length} image(s), downloading`);
+      const candidates = await this.submitAndWait(page, input, {
+        timeoutMs: opts.timeoutMs ?? this.cfg.timeouts.generateMs,
+        progress,
+        capture,
+        // ChatGPT serves attachments and results from the same endpoint. With references
+        // only accept a network response when it matches a generated DOM image's URL.
+        allowNetworkFallback: !refs.length || !!this.cfg.nativeDownload,
+      });
+      progress(`Got ${candidates.length} image(s), downloading`);
       await capture.settle();
 
-      const saver = new ImageSaver(opts.outputDir, this.name, opts.prompt, opts.filename);
-      const savedFiles: string[] = [];
-      for (const img of images) {
-        const buf = await this.downloadImage(context, page, img, capture, images.length);
-        const file = saver.save(buf);
-        if (file) savedFiles.push(file);
+      let images: SavedImage[];
+      try {
+        const saver = new ImageSaver(opts.outputDir, this.name, opts.prompt, opts.filename);
+        for (const img of candidates) {
+          saver.save(await this.downloadImage(context, page, img, capture, candidates.length));
+        }
+        images = saver.images;
+      } catch (e) {
+        // A generated result already exists. Never retry on another provider, even if a
+        // challenge appeared during download or writing to the destination failed.
+        if (e instanceof ProviderError && e.code === 'DOWNLOAD_FAILED') throw e;
+        throw new ProviderError('DOWNLOAD_FAILED', `${this.name}: ${e instanceof Error ? e.message : String(e)}`);
       }
-      if (!savedFiles.length) throw new ProviderError('DOWNLOAD_FAILED', 'Images were detected but none could be saved');
+      if (!images.length) throw new ProviderError('DOWNLOAD_FAILED', 'Images were detected but none could be saved');
+      const savedFiles = images.map((image) => image.path);
 
       if (process.env.WIB_DEBUG === '1') {
         const dir = await this.saveDebugArtifacts(page, null, capture).catch(() => undefined);
         if (dir) notes.push(`debug: ${dir}`);
       }
-      await page.goto('about:blank').catch(() => undefined);
-      return { provider: this.name, savedFiles, durationMs: Date.now() - started, notes: notes.join('; ') || undefined };
+      return { provider: this.name, savedFiles, images, durationMs: Date.now() - started, notes: notes.join('; ') || undefined };
     } catch (caught) {
-      // Whatever failed, a verification page in front of it is the real cause.
+      // Only reinterpret failures before the result is obtained.
       let e = caught;
       const code = caught instanceof ProviderError ? caught.code : null;
-      if (code !== 'AUTH_REQUIRED' && code !== 'CAPTCHA_REQUIRED' && code !== 'QUOTA_EXCEEDED' && code !== 'REFUSED') {
-        const limit = code && QUOTA_MAY_EXPLAIN.has(code) ? await quota.explain() : null;
+      if (!code || QUOTA_MAY_EXPLAIN.has(code)) {
         if (await this.detectCaptcha(page)) {
           e = new ProviderError('CAPTCHA_REQUIRED', `${this.name}: the site shows a human-verification page (${page.url().slice(0, 100)}).`);
-        } else if (limit) {
-          e = this.quotaError(limit);
+        } else if (code) {
+          const limit = await quota.check();
+          if (limit) e = this.quotaError(limit);
         }
       }
       const debugDir = await this.saveDebugArtifacts(page, e, capture).catch(() => undefined);
@@ -332,6 +196,10 @@ export abstract class BaseProvider {
       quota.stop();
       this.quota = undefined;
     }
+  }
+
+  private pickerMissing(): ProviderError {
+    return new ProviderError('PAGE_NOT_READY', `${this.name}: the model picker did not load`);
   }
 
   private quotaError(hit: QuotaHit): ProviderError {
@@ -372,6 +240,8 @@ export abstract class BaseProvider {
 
   protected async openFresh(page: Page): Promise<void> {
     await page.goto(this.cfg.url, { waitUntil: 'domcontentloaded', timeout: this.cfg.timeouts.navigationMs });
+    const dismiss = await firstVisible(page, this.cfg.dismissButtons ?? [], 0);
+    if (dismiss) await dismiss.click({ timeout: 2000 }).catch(() => undefined);
   }
 
   protected async waitForPromptOrLogin(page: Page): Promise<Locator> {
@@ -381,6 +251,7 @@ export abstract class BaseProvider {
     while (Date.now() < deadline) {
       const input = await firstVisible(page, this.cfg.promptInput, 0);
       if (input) {
+        captchaSince = 0;
         // ChatGPT shows the prompt box to signed-out visitors too, next to its login button.
         if (!(await anyVisible(page, this.cfg.loggedOutStrongIndicators ?? []))) return input;
         guestSince ||= Date.now();
@@ -388,6 +259,7 @@ export abstract class BaseProvider {
         await sleep(500);
         continue;
       }
+      guestSince = 0;
       if (await this.detectCaptcha(page)) {
         captchaSince ||= Date.now();
         if (Date.now() - captchaSince >= CAPTCHA_GRACE_MS) {
@@ -412,36 +284,39 @@ export abstract class BaseProvider {
   }
 
   protected buildPrompt(opts: GenerateOptions, ratioApplied = false): string {
-    let p = opts.polish ? polishPrompt(opts.prompt, !!opts.referenceImages?.length) : opts.prompt.trim();
+    let p = opts.prompt.trim();
     if (opts.aspectRatio && !ratioApplied && this.cfg.aspectRatioPromptTemplate) {
       p += this.cfg.aspectRatioPromptTemplate.replace('{ratio}', opts.aspectRatio);
     }
-    return p;
+    return p + (this.cfg.freshStartPrompt ?? '');
   }
 
-  protected async applyMode(page: Page, mode: string): Promise<boolean> {
-    const ms = this.cfg.modeSwitch;
-    if (!ms) return false;
-    const labels = this.cfg.modeAliases?.[mode.toLowerCase()] ?? [mode];
-    const opener = await firstVisible(page, ms.openButton, 3000);
-    if (!opener) return false;
-    await opener.click();
-    await sleep(400);
-    for (const label of labels) {
-      const opt = await firstVisible(
-        page,
-        ms.option.map((s) => s.replaceAll('{mode}', label)),
-        1500,
-      );
-      if (opt) {
-        await opt.click();
+  private async selectOption(page: Page, opener: Locator, options: string[][], timeoutMs: number): Promise<boolean> {
+    try {
+      await opener.click({ timeout: 2000 });
+      await sleep(400);
+      for (const selectors of options) {
+        const option = await firstVisible(page, selectors, timeoutMs);
+        if (!option) continue;
+        await option.click({ timeout: 2000 });
         await sleep(500);
-        await page.keyboard.press('Escape').catch(() => undefined);
         return true;
       }
+    } catch (e) {
+      this.log.debug('optional menu choice failed', e);
+    } finally {
+      await page.keyboard.press('Escape').catch(() => undefined);
     }
-    await page.keyboard.press('Escape').catch(() => undefined);
     return false;
+  }
+
+  /** Model discovery only opens menus. The runner closes this dedicated page afterwards. */
+  async listModels(page: Page): Promise<string[]> {
+    await this.openFresh(page);
+    const input = await this.waitForPromptOrLogin(page);
+    const picker = new ModelPicker(page, input, this.cfg);
+    if (!await picker.ready()) throw this.pickerMissing();
+    return picker.list();
   }
 
   protected async applyAspectRatio(page: Page, ratio: string, input?: Locator): Promise<boolean> {
@@ -450,33 +325,25 @@ export abstract class BaseProvider {
     // Gemini keeps the option chips in a zero-height row until the composer is focused, and focus
     // right after load may not "take" yet — so focus + look, repeatedly, for a bounded time.
     let opener: Locator | null = null;
-    const deadline = Date.now() + 10_000;
+    let deadline = Date.now() + this.cfg.timeouts.controlsMs;
+    let loaded = false;
     while (!opener && Date.now() < deadline) {
-      if (input) await input.click().catch(() => undefined);
+      if (input) await input.click({ timeout: 1200 }).catch(() => undefined);
       opener = await firstVisible(page, c.openButton, 1200);
-      if (!opener) await sleep(500);
+      if (opener) break;
+      // The controls arrive together: once the others are there, this one is not far behind.
+      if (!loaded && await anyVisible(page, this.cfg.modeSwitch?.openButton ?? [])) {
+        loaded = true;
+        deadline = Math.min(deadline, Date.now() + 5000);
+      }
+      await sleep(500);
     }
     if (!opener) {
       this.log.warn('aspect ratio control not found');
       return false;
     }
-    await opener.click().catch(() => undefined);
-    await sleep(400);
-    const opt = await firstVisible(
-      page,
-      c.option.map((s) => s.replaceAll('{ratio}', ratio)),
-      2000,
-    );
-    if (opt) {
-      await opt.click().catch(() => undefined);
-      await sleep(400);
-      await page.keyboard.press('Escape').catch(() => undefined); // close the menu if it stayed open
-      this.log.info(`aspect ratio ${ratio} selected`);
-      return true;
-    }
-    this.log.warn(`aspect ratio option "${ratio}" not in menu; falling back to prompt text`);
-    await page.keyboard.press('Escape').catch(() => undefined);
-    return false;
+    const options = c.option.map((s) => s.replaceAll('{ratio}', ratio));
+    return this.selectOption(page, opener, [options], 2000);
   }
 
   // ----- upload ----------------------------------------------------------------
@@ -531,11 +398,11 @@ export abstract class BaseProvider {
     return false;
   }
 
-  /** Uploads references and waits until previews are present and no scoped spinner is visible. Returns an optional note. */
-  protected async uploadReferences(page: Page, files: string[]): Promise<string | undefined> {
+  /** Never submit a text-only prompt just because the upload UI took a long time. */
+  protected async uploadReferences(page: Page, files: string[]): Promise<void> {
     const t = this.cfg.timeouts.uploadMs;
-    const previewsBefore = await countVisible(page, this.cfg.uploadPreview);
-    const pendingBefore = await countVisible(page, this.cfg.uploadPendingIndicators);
+    const counts = () => Promise.all([visibleCounts(page, this.cfg.uploadPreview), visibleCounts(page, this.cfg.uploadPendingIndicators)]);
+    const [previewsBefore, pendingBefore] = await counts();
 
     let uploaded = false;
     for (const strategy of this.cfg.uploadStrategy ?? ['chooser', 'input']) {
@@ -553,52 +420,46 @@ export abstract class BaseProvider {
     }
 
     const start = Date.now();
-    let previewSeen = false;
-    await sleep(1500);
+    let readySince = 0;
     while (Date.now() - start < t) {
       if (await anyVisible(page, this.cfg.uploadBlockers ?? [])) {
         throw new ProviderError('UPLOAD_FAILED', `${this.name}: a dialog appeared after upload. Run once with SHOW_BROWSER=1 and confirm it manually.`);
       }
-      const previews = await countVisible(page, this.cfg.uploadPreview);
-      const pending = await countVisible(page, this.cfg.uploadPendingIndicators);
-      previewSeen ||= previews > previewsBefore;
-      // Only a spinner count ABOVE the idle baseline means "still uploading".
-      const idle = pending <= pendingBefore;
-      if (previewSeen && idle) {
-        await sleep(1000);
-        return undefined;
+      const [previews, pending] = await counts();
+      // Custom configs without preview selectors can only check the pending indicators.
+      const complete = previews.length ? previews.some((n, i) => n - previewsBefore[i] >= files.length) : Date.now() - start >= 20_000;
+      if (complete && pending.every((n, i) => n <= pendingBefore[i])) {
+        readySince ||= Date.now();
+        if (Date.now() - readySince >= 1000) return;
+      } else {
+        readySince = 0;
       }
-      if (!previewSeen && idle && Date.now() - start > 20_000) {
-        this.log.warn('upload preview not detected (selectors may be stale); continuing');
-        return 'reference upload could not be confirmed by preview detection';
-      }
-      await sleep(700);
+      await sleep(Math.min(500, t - (Date.now() - start)));
     }
     throw new ProviderError('UPLOAD_FAILED', `${this.name}: reference image upload did not finish within ${t}ms`);
   }
 
   // ----- prompt + submit ---------------------------------------------------------
 
-  protected async readInput(input: Locator): Promise<string> {
-    const t = await input.innerText({ timeout: 1000 }).catch(() => null);
-    if (t !== null) return t.trim();
-    return ((await input.inputValue({ timeout: 1000 }).catch(() => '')) || '').trim();
+  protected async readInput(input: Locator): Promise<string | null> {
+    // innerText on textarea returns the initial text, not the edited value. A detached
+    // composer is unknown, not evidence that submission cleared the prompt.
+    return input.evaluate((el) => ('value' in el ? String(el.value) : (el as HTMLElement).innerText).trim(), undefined, { timeout: 1000 })
+      .catch(() => null);
   }
 
   protected async typePrompt(page: Page, input: Locator, prompt: string): Promise<void> {
     await input.click();
-    try {
-      await input.fill(prompt);
-    } catch {
-      await page.keyboard.insertText(prompt);
-    }
-    const probe = prompt.trim().slice(0, 12);
-    if (!(await this.readInput(input)).includes(probe)) {
+    await input.fill(prompt).catch(() => undefined);
+    const probe = prompt.trim().replace(/\s+/g, ' ').slice(0, 12);
+    const hasPrompt = async () => (await this.readInput(input))?.replace(/\s+/g, ' ').includes(probe);
+    if (!(await hasPrompt())) {
       this.log.warn('fill() did not stick, retrying with insertText');
       await input.click();
-      await page.keyboard.press('Control+A');
+      await page.keyboard.press('ControlOrMeta+A');
       await page.keyboard.press('Backspace');
       await page.keyboard.insertText(prompt);
+      if (!(await hasPrompt())) throw new ProviderError('SUBMIT_FAILED', `${this.name}: prompt could not be entered`);
     }
     await sleep(300);
   }
@@ -628,19 +489,13 @@ export abstract class BaseProvider {
   protected async submit(page: Page, input: Locator): Promise<void> {
     const urlBefore = page.url();
     const responsesBefore = await this.responseCount(page);
-    const btn = await firstVisible(page, this.cfg.sendButton, this.cfg.timeouts.submitMs ?? 10_000);
+    const btn = await firstVisible(page, this.cfg.sendButton, this.cfg.timeouts.submitMs);
     if (btn) {
       await btn.click().catch((e) => this.log.warn('send click failed', e));
-    } else {
-      this.log.warn('send button did not appear, pressing Enter');
-      await input.click().catch(() => undefined);
-      await page.keyboard.press('Enter');
+      if (await this.waitSubmitted(page, input, urlBefore, responsesBefore, 8000)) return;
     }
-    if (await this.waitSubmitted(page, input, urlBefore, responsesBefore, 8000)) return;
-
-    this.log.warn('submission not confirmed, pressing Enter');
-    await input.click().catch(() => undefined);
-    await page.keyboard.press('Enter');
+    this.log.warn(btn ? 'submission not confirmed, pressing Enter' : 'send button did not appear, pressing Enter');
+    await input.press('Enter');
     if (await this.waitSubmitted(page, input, urlBefore, responsesBefore, 8000)) return;
     throw new ProviderError('SUBMIT_FAILED', `${this.name}: prompt was typed but could not be submitted (send button / Enter had no effect)`);
   }
@@ -692,7 +547,7 @@ export abstract class BaseProvider {
 
   /** Is this candidate a finished, full image (not a thumbnail / avatar / blurred preview)? */
   protected isFinalImage(img: ImageCandidate): boolean {
-    return img.complete && img.width >= 256 && img.height >= 256;
+    return img.complete && img.width >= this.minImageSide && img.height >= this.minImageSide;
   }
 
   protected async lastResponseText(page: Page): Promise<string> {
@@ -704,13 +559,24 @@ export abstract class BaseProvider {
     return '';
   }
 
-  protected async waitForImages(
-    page: Page,
-    baseline: Set<string>,
-    timeoutMs: number,
-    progress: (m: string) => void,
-    capture: NetworkImageCapture,
-  ): Promise<ImageCandidate[]> {
+  private async doneCount(page: Page): Promise<number> {
+    const counts = await Promise.all((this.cfg.doneIndicators ?? []).map((sel) => page.locator(sel).count().catch(() => 0)));
+    return Math.max(0, ...counts);
+  }
+
+  protected async submitAndWait(page: Page, input: Locator, wait: GenerationWait): Promise<ImageCandidate[]> {
+    // Capture the baseline *before* submit. A fast result may already be marked done
+    // when the send button's click resolves.
+    const baseline = new Set((await this.collectImages(page)).map((i) => i.src));
+    const doneBefore = await this.doneCount(page);
+    wait.capture.start();
+    await this.submit(page, input);
+    wait.progress('Prompt submitted, waiting for images');
+    return this.waitForImages(page, baseline, wait, doneBefore);
+  }
+
+  protected async waitForImages(page: Page, baseline: Set<string>, wait: GenerationWait, doneBefore = 0): Promise<ImageCandidate[]> {
+    const { timeoutMs, progress, capture, allowNetworkFallback } = wait;
     const { pollMs, stableMs } = this.cfg.timeouts;
     const started = Date.now();
     const deadline = started + timeoutMs;
@@ -722,20 +588,17 @@ export abstract class BaseProvider {
     let netStableSince = Date.now();
     let sawBusy = false;
     const busyStaleMs = this.cfg.timeouts.busyStaleMs ?? 30_000;
-    const doneCount = async () => {
-      let n = 0;
-      for (const sel of this.cfg.doneIndicators ?? []) n = Math.max(n, await page.locator(sel).count().catch(() => 0));
-      return n;
+    const currentImages = async () => (await this.collectImages(page)).filter((i) => !baseline.has(i.src) && this.isFinalImage(i));
+    const fromNetwork = (): ImageCandidate[] => {
+      if (!allowNetworkFallback || (!sawBusy && Date.now() - started < 60_000)) return [];
+      return capture.list().filter((c) => !baseline.has(c.url))
+        .map((c, i) => ({ src: c.url, width: 0, height: 0, complete: true, index: i, fromNetwork: true }));
     };
-    const doneBefore = await doneCount();
-
-    const fromNetwork = (): ImageCandidate[] =>
-      capture.list().map((c, i) => ({ src: c.url, width: 0, height: 0, complete: true, index: i, fromNetwork: true }));
 
     while (Date.now() < deadline) {
       const busy = await anyVisible(page, this.cfg.busyIndicators);
       sawBusy ||= busy;
-      const fresh = (await this.collectImages(page)).filter((i) => !baseline.has(i.src) && this.isFinalImage(i));
+      const fresh = await currentImages();
       const sig = fresh.map((i) => i.src).join('|');
       if (sig !== lastSig) {
         lastSig = sig;
@@ -751,10 +614,10 @@ export abstract class BaseProvider {
 
       const stableFor = Date.now() - stableSince;
       // 1) DOM: new final images, generation finished, set unchanged for stableMs
-      if (fresh.length && !busy && stableFor >= stableMs) return fresh;
-      if (fresh.length && busy && stableFor >= stableMs) {
+      if (fresh.length && stableFor >= stableMs) {
+        if (!busy) return fresh;
         // 1b) the site explicitly says it is done (e.g. Gemini "你的图片已准备就绪")
-        if (this.cfg.doneIndicators?.length && (await doneCount()) > doneBefore) {
+        if (this.cfg.doneIndicators?.length && (await this.doneCount(page)) > doneBefore) {
           this.log.info('done indicator present; ignoring busy indicator');
           return fresh;
         }
@@ -772,16 +635,19 @@ export abstract class BaseProvider {
         //    Only after generation was actually observed (or a long time passed) — otherwise
         //    unrelated images loading right after submit (galleries, history) get picked up.
         const elapsed = Date.now() - started;
-        if (capture.size && (sawBusy || elapsed > 60_000) && idleFor >= stableMs * 2 && Date.now() - netStableSince >= stableMs && Date.now() - started > 15_000) {
-          this.log.warn('DOM image selectors matched nothing; using network-captured images');
-          return fromNetwork();
+        if (capture.size && idleFor >= stableMs * 2 && Date.now() - netStableSince >= stableMs && elapsed > 15_000) {
+          const found = fromNetwork();
+          if (found.length) {
+            this.log.warn('DOM image selectors matched nothing; using network-captured images');
+            return found;
+          }
         }
         // 3) Generation seems to have stopped without images: refusal / error?
-        if (idleFor > 15_000 && Date.now() - started > 20_000) {
+        if (idleFor > 15_000 && elapsed > 20_000) {
           const text = await this.lastResponseText(page);
           const hit = this.cfg.errorTexts.find((t) => text.toLowerCase().includes(t.toLowerCase()));
           if (hit) throw new ProviderError('REFUSED', `${this.name} declined or failed: ${text.slice(0, 600)}`);
-          if (idleFor > 45_000 && text.trim()) {
+          if (idleFor > 45_000 && text.trim() && (!allowNetworkFallback || !capture.size || elapsed >= 60_000)) {
             throw new ProviderError('NO_IMAGES', `${this.name} replied without images: ${text.slice(0, 600)}`);
           }
         }
@@ -793,17 +659,18 @@ export abstract class BaseProvider {
         lastReport = Date.now();
         progress(`Waiting... ${Math.round((Date.now() - started) / 1000)}s elapsed, busy=${busy}, dom=${fresh.length}, net=${capture.size}`);
       }
-      await sleep(pollMs);
+      await sleep(Math.min(pollMs, deadline - Date.now()));
     }
 
-    const partial = (await this.collectImages(page)).filter((i) => !baseline.has(i.src) && this.isFinalImage(i));
+    const partial = await currentImages();
     if (partial.length) {
       this.log.warn('timeout reached, returning images found so far');
       return partial;
     }
-    if (capture.size) {
+    const found = fromNetwork();
+    if (found.length) {
       this.log.warn('timeout reached, returning network-captured images');
-      return fromNetwork();
+      return found;
     }
     throw new ProviderError('TIMEOUT', `${this.name}: no image produced within ${timeoutMs}ms`);
   }
@@ -811,11 +678,24 @@ export abstract class BaseProvider {
   // ----- download ------------------------------------------------------------------
 
   protected rewriteFullSize(src: string): string | null {
-    for (const r of this.cfg.fullSizeUrlRewrite ?? []) {
+    for (const r of this.cfg.fullSizeUrlRewrite) {
       const re = new RegExp(r.pattern);
       if (re.test(src)) return src.replace(re, r.replace);
     }
     return null;
+  }
+
+  /** A direct download button is an alternative to the menu, not its first step.
+   * Trying to find a menu item after clicking it used to discard a successful download. */
+  protected async downloadControls(scope: Page | Locator): Promise<{ trigger: Locator; steps: string[][] }> {
+    const [menu, ...steps] = this.cfg.downloadSteps ?? [];
+    if (menu) {
+      const trigger = await firstVisible(scope, menu, 2000);
+      if (trigger) return { trigger, steps };
+    }
+    const direct = await firstVisible(scope, this.cfg.downloadButton, menu ? 0 : 2000);
+    if (!direct) throw new Error('download button not found');
+    return { trigger: direct, steps: [] };
   }
 
   /**
@@ -833,7 +713,6 @@ export abstract class BaseProvider {
     await imgLoc.hover().catch(() => undefined);
     await sleep(500);
 
-    const steps = this.cfg.downloadSteps?.length ? this.cfg.downloadSteps : [this.cfg.downloadButton];
     let scope: Page | Locator = page;
     const tags = this.cfg.downloadContainer ?? [];
     if (tags.length) {
@@ -842,6 +721,7 @@ export abstract class BaseProvider {
       else if (total > 1) throw new Error('image container not found'); // a page-wide button would be ambiguous
     }
 
+    const { trigger, steps } = await this.downloadControls(scope);
     await capture.settle();
     const before = new Set(capture.list().map((c) => c.url));
     const armed = await armDownload(page, 90_000);
@@ -853,14 +733,12 @@ export abstract class BaseProvider {
     });
 
     try {
-      for (let i = 0; i < steps.length; i++) {
-        const btn = await firstVisible(i === 0 ? scope : page, steps[i], i === 0 ? 2000 : 3000);
-        if (!btn) {
-          await page.keyboard.press('Escape').catch(() => undefined);
-          throw new Error(`step ${i + 1}/${steps.length} not found`);
-        }
-        await btn.click({ timeout: 10_000 });
+      await trigger.click({ timeout: 10_000 });
+      for (const step of steps) {
         await sleep(400);
+        const btn = await firstVisible(page, step, 3000);
+        if (!btn) throw new Error('download menu item not found');
+        await btn.click({ timeout: 10_000 });
       }
       return await this.awaitNativeBytes(capture, before, () => (downloadDone ? { buf: downloaded } : null));
     } finally {
@@ -923,7 +801,7 @@ export abstract class BaseProvider {
         // reset hover / menus before retrying
         await page.keyboard.press('Escape').catch(() => undefined);
         await page.mouse.move(5, 5).catch(() => undefined);
-        await sleep(2000);
+        if (attempt === 1) await sleep(2000);
       }
     }
 
@@ -931,7 +809,13 @@ export abstract class BaseProvider {
       if (!/^https?:/.test(u)) return null;
       try {
         const res = await context.request.get(u, { timeout: 60_000, headers: { Referer: page.url() } });
-        return res.ok() ? await res.body() : null;
+        try {
+          return res.ok() ? await res.body() : null;
+        } finally {
+          // The shared context may survive many tasks. Playwright retains these bodies
+          // in memory until the response (or the entire context) is disposed.
+          await res.dispose().catch(() => undefined);
+        }
       } catch (e) {
         this.log.debug(`request.get failed for ${u.slice(0, 120)}`, e);
         return null;
@@ -939,7 +823,7 @@ export abstract class BaseProvider {
     };
 
     const full = this.rewriteFullSize(img.src);
-    if (full) {
+    if (full && full !== img.src) {
       const b = await get(full);
       if (isImage(b)) {
         this.log.info('saved via full-size URL');
@@ -956,7 +840,7 @@ export abstract class BaseProvider {
 
     try {
       const b64 = await page.evaluate(async (src: string) => {
-        const r = await fetch(src, { credentials: 'include' });
+        const r = await fetch(src, { credentials: 'include', signal: AbortSignal.timeout(60_000) });
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         const bytes = new Uint8Array(await r.arrayBuffer());
         let s = '';

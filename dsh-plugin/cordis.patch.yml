@@ -1,0 +1,4 @@
+# The name must be exactly the package name: DeepSeek Harness then loads client.js in its pages, too.
+- insert:
+    - id: web-image-bridge-studio
+      name: dsh-web-image-bridge

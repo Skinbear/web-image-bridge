@@ -1,0 +1,102 @@
+import './setup.js';
+import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { chromium } from 'playwright-core';
+
+// A simulated keeper and CDP connection. No installed browser, account or network required.
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-logout-'));
+const originalHome = os.homedir;
+os.homedir = () => home;
+const { Channels } = await import('../src/studio/channels.js');
+const { Studio } = await import('../src/studio/studio.js');
+const { READ_OPS, WRITE_OPS } = await import('../src/studio/types.js');
+const { selectorsFor } = await import('../src/providers/config.js');
+const { heldLocks, runExclusive } = await import('../src/browser/queue.js');
+const { writeRunInfo, RUN_DIR } = await import('../src/browser/broker.js');
+const { closeSharedSession, profileDirFor, resolveBrowser } = await import('../src/browser/session.js');
+os.homedir = originalHome;
+assert.equal(RUN_DIR, path.join(home, '.web-image-bridge', 'run'));
+after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+test('logout is a write for one provider, never an external browser or a custom website', async (t) => {
+  const env = process.env;
+  t.after(() => { process.env = env; });
+  process.env = { ...env, BROWSER_CDP_URL: 'http://cdp.invalid' };
+  const studio = new Studio(() => '', path.join(home, 'studio'));
+  assert.ok(WRITE_OPS.includes('logout'));
+  assert.ok(!new Set<string>(READ_OPS).has('logout'));
+  await assert.rejects(studio.call('logout', { provider: 'auto' }), /provider/);
+  await assert.rejects(studio.call('logout', { provider: 'gemini' }), /外部浏览器/);
+  delete process.env.BROWSER_CDP_URL;
+  const file = path.join(home, 'selectors.json');
+  fs.writeFileSync(file, JSON.stringify({ gemini: { ...selectorsFor('gemini'), url: 'https://other.invalid/' } }), 'utf-8');
+  process.env.WIB_SELECTORS = file;
+  await assert.rejects(studio.call('logout', { provider: 'gemini' }), /自定义网站/);
+  assert.equal(studio.busy, false);
+});
+
+test('local logout waits for the channel lock, isolates cookies and persists success only', async (t) => {
+  const env = process.env;
+  t.after(async () => { await closeSharedSession(); process.env = env; });
+  process.env = { ...env, BROWSER_CDP_URL: '', BROWSER_PATH: process.execPath, WIB_SERIAL: '' };
+  const target = resolveBrowser();
+  const profileDir = profileDirFor(target);
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.writeFileSync(path.join(profileDir, 'DevToolsActivePort'), '2345\n/devtools/browser/mock', 'utf-8');
+  writeRunInfo({ browserId: target.id, keeperPid: process.pid, browserPid: process.pid, port: 2345, profileDir, visibility: 'headless', startedAt: '' });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ webSocketDebuggerUrl: 'ws://127.0.0.1:2345/devtools/browser/mock' }));
+
+  const gpt = ['.chatgpt.com', 'chatgpt.com', 'auth.openai.com', '.openai.com'];
+  const gemini = ['.google.com', 'gemini.google.com', 'accounts.google.com'];
+  const others = ['chatgpt.com.invalid', 'notgoogle.com', 'mail.google.com', 'foo.invalid'];
+  let cookies = [...gpt, ...gemini, ...others];
+  const locks: string[][] = [];
+  let fail = false;
+  const context = Object.assign(new EventEmitter(), {
+    async addInitScript() {},
+    async clearCookies({ domain }: { domain: RegExp }) {
+      locks.push(heldLocks().map((l) => l.key));
+      if (fail) throw new Error('mock browser disconnected');
+      cookies = cookies.filter((host) => !domain.test(host));
+    },
+  });
+  t.mock.method(chromium, 'connectOverCDP', async () => Object.assign(new EventEmitter(), {
+    contexts: () => [context], isConnected: () => true, async close() {},
+  }));
+  const file = path.join(home, 'channels.json');
+  const events = new EventEmitter();
+  const channels = new Channels(file, () => { if (!channels.changingSession) events.emit('idle'); });
+  await channels.seen('chatgpt', 'logged_in');
+  await channels.seen('gemini', 'logged_in');
+  const cleared = once(events, 'idle');
+  await runExclusive('chatgpt', async () => {
+    channels.logout('chatgpt');
+    assert.equal(channels.view()[0].busy, 'logout');
+    assert.throws(() => channels.logout('gemini'), /登录状态/);
+    assert.throws(() => channels.login('chatgpt'), /退出登录/);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(locks.length, 0);
+  });
+  await cleared;
+  assert.deepEqual(cookies, [...gemini, ...others]);
+  assert.deepEqual(new Channels(file, () => {}).view().map((c) => c.login), ['logged_out', 'logged_in']);
+
+  fail = true;
+  channels.logout('gemini');
+  await once(events, 'idle');
+  assert.equal(channels.view()[1].login, 'logged_in');
+  assert.match(channels.view()[1].problem!, /无法确认退出登录/);
+  fail = false;
+  process.env.WIB_SERIAL = '1';
+  channels.logout('gemini');
+  await once(events, 'idle');
+  assert.equal(channels.view()[1].login, 'logged_out');
+  assert.equal(channels.view()[1].problem, undefined);
+  assert.deepEqual(cookies, others);
+  assert.deepEqual(locks, [['chatgpt'], ['gemini'], ['all-providers']]);
+  assert.deepEqual(heldLocks(), []);
+});

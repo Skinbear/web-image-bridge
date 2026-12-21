@@ -16,15 +16,19 @@ import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { chromium, type Browser } from 'playwright-core';
 import { createLogger } from '../utils/logger.js';
-import { cdpAlive, keeperErrorFile, removeRunInfo, RUN_DIR, writeRunInfo, type KeeperTarget } from './broker.js';
-import { clearDownloadDir } from './downloads.js';
+import {
+  cdpAlive, idleTimeoutMs, keeperErrorFile, readRunInfo, removeRunInfo, RUN_DIR,
+  unpublishIfIdle, withLaunchLock, writeRunInfo, type KeeperTarget,
+} from './broker.js';
+import { withCdp } from './cdp.js';
+import { pruneDownloads } from './downloads.js';
 import { heldLocks } from './queue.js';
-import { executableFor, profileDirFor, STEALTH_ARGS, type BrowserTarget } from './session.js';
+import { minimizeWindow, profileDirFor, STEALTH_ARGS } from './session.js';
 import { normalUserAgent, parseVisibility, visibilityArgs, type Visibility } from './visibility.js';
 
 const log = createLogger('keeper');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const IDLE_MS = Number(process.env.BROWSER_IDLE_MS || 5 * 60_000);
+const IDLE_MS = idleTimeoutMs();
 
 // ----- headless user agent ---------------------------------------------------------------
 // Headless reports "HeadlessChrome/…". The normal UA can only be set by a launch switch if it is
@@ -50,20 +54,23 @@ async function wrongUserAgent(port: number): Promise<string | null> {
   return want === v['User-Agent'] ? null : want;
 }
 
-async function closeAndWait(child: ChildProcess, port: number): Promise<void> {
-  const gone = new Promise<void>((r) => (child.exitCode !== null ? r() : child.once('exit', () => r())));
+async function closeAndWait(child: ChildProcess, port: number, connected?: Browser): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const gone = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  const timer = setTimeout(() => child.kill(), 10_000);
   try {
-    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 10_000 });
+    const browser = connected ?? await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 10_000, noDefaults: true });
     const s = await browser.newBrowserCDPSession();
     await s.send('Browser.close').catch(() => undefined);
   } catch {
     child.kill();
   }
-  await Promise.race([gone, sleep(10_000).then(() => void child.kill())]);
+  await gone;
+  clearTimeout(timer);
 }
 
 async function main(): Promise<void> {
-  const target = JSON.parse(process.env.WIB_KEEPER_TARGET || '{}') as KeeperTarget & BrowserTarget;
+  const target = JSON.parse(process.env.WIB_KEEPER_TARGET || '{}') as KeeperTarget;
   const visibility: Visibility = parseVisibility(process.env.WIB_KEEPER_VISIBILITY) ?? 'headless';
   const errFile = keeperErrorFile(target.id);
   const fail = (msg: string) => {
@@ -74,12 +81,11 @@ async function main(): Promise<void> {
   };
 
   const profileDir = profileDirFor(target);
-  const exe = executableFor(target);
+  const exe = target.executablePath;
   if (!exe) return fail(`Cannot find the executable for ${target.label}; set BROWSER_PATH.`);
   fs.mkdirSync(profileDir, { recursive: true });
   const portFile = path.join(profileDir, 'DevToolsActivePort');
-  clearDownloadDir();
-  fs.rmSync(portFile, { force: true });
+  pruneDownloads();
 
   const args = [`--user-data-dir=${profileDir}`, '--remote-debugging-port=0', ...STEALTH_ARGS];
   // Edge relaunches itself on the first run of a profile when started from a detached process;
@@ -94,6 +100,7 @@ async function main(): Promise<void> {
   const launch = async (): Promise<{ child: ChildProcess; port: number } | { error: string }> => {
     fs.rmSync(portFile, { force: true });
     const child = spawn(exe, [...args, ...visibilityArgs(visibility, userAgent), ...(visibility === 'offscreen' ? [] : ['about:blank'])], { stdio: 'ignore', windowsHide: false, detached: false });
+    child.once('error', (error) => fail(`Cannot start ${target.label} (BROWSER_PATH): ${error.message}`));
     let exited = false;
     child.on('exit', () => (exited = true));
     log.info(`browser started pid=${child.pid} visibility=${visibility}`);
@@ -154,25 +161,15 @@ async function keep(
   child: ChildProcess,
   browserPid: number,
 ): Promise<void> {
-  const browser: Browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 30_000 });
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 30_000, noDefaults: true });
   const context = browser.contexts()[0];
   if (visibility === 'offscreen') {
     // The anchor window; --window-position already puts it (and every later one) off-screen.
-    const s = await browser.newBrowserCDPSession();
-    await s.send('Target.createTarget', { url: 'about:blank', newWindow: true, background: true });
-    await s.detach();
+    await withCdp(browser.newBrowserCDPSession(), (s) =>
+      s.send('Target.createTarget', { url: 'about:blank', newWindow: true, background: true }));
   }
   if (visibility === 'minimized' && context) {
-    for (const page of context.pages()) {
-      try {
-        const cdp = await context.newCDPSession(page);
-        const { windowId } = (await cdp.send('Browser.getWindowForTarget')) as { windowId: number };
-        await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
-        await cdp.detach();
-      } catch {
-        /* ignore */
-      }
-    }
+    for (const page of context.pages()) await minimizeWindow(context, page);
   }
 
   writeRunInfo({
@@ -206,15 +203,17 @@ async function keep(
     else if (++failures >= 3) return finish('DevTools endpoint unreachable');
     if (busy) lastBusy = Date.now();
     else if (Date.now() - lastBusy > IDLE_MS) {
-      log.info(`idle for ${Math.round(IDLE_MS / 1000)}s, closing browser`);
-      try {
-        const s = await browser.newBrowserCDPSession();
-        await s.send('Browser.close');
-      } catch {
-        child.kill();
-      }
-      await sleep(3000);
-      return finish('idle timeout');
+      // The CDP probe above can take seconds. Recheck task ownership under
+      // the same lock used for a mode change or a client-initiated shutdown.
+      const closed = await withLaunchLock(target.id, async () => {
+        const info = readRunInfo(target.id);
+        if (info?.keeperPid !== process.pid || !unpublishIfIdle(info)) return false;
+        log.info(`idle for ${Math.round(IDLE_MS / 1000)}s, closing browser`);
+        await closeAndWait(child, port, browser);
+        return true;
+      });
+      if (closed) return finish('idle timeout');
+      lastBusy = Date.now();
     }
   }
 }

@@ -13,13 +13,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { readJson, writeJsonAtomic } from '../utils/json.js';
 import { APP_HOME, createLogger } from '../utils/logger.js';
 import { heldLocks } from './queue.js';
+import { pidAlive, withFileLock } from '../utils/file-lock.js';
 import { satisfies, type Visibility } from './visibility.js';
 
 const log = createLogger('broker');
 
 export const RUN_DIR = path.join(APP_HOME, 'run');
+
+export function idleTimeoutMs(): number {
+  const ms = Number(process.env.BROWSER_IDLE_MS || 300_000);
+  return Number.isSafeInteger(ms) && ms >= 0 && ms <= 2_147_483_647 ? ms : 300_000;
+}
 
 export interface RunInfo {
   keeperPid: number;
@@ -41,24 +48,21 @@ export interface KeeperTarget {
 const runFile = (id: string) => path.join(RUN_DIR, `browser-${id}.json`);
 const launchLockFile = (id: string) => path.join(RUN_DIR, `browser-${id}.launch.lock`);
 export const keeperErrorFile = (id: string) => path.join(RUN_DIR, `browser-${id}.error.txt`);
-export const runFilePath = runFile;
-
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export function pidAlive(pid: number | undefined): boolean {
-  if (!pid || !Number.isFinite(pid)) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
-  }
+export function withLaunchLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  return withFileLock(launchLockFile(id), fn);
 }
 
-export async function cdpAlive(port: number): Promise<boolean> {
+export async function cdpAlive(port: number, endpoint?: string): Promise<boolean> {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(2000) });
-    return res.ok;
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(2000), redirect: 'error' });
+    const version = (await res.json()) as { webSocketDebuggerUrl?: string };
+    if (!res.ok || !version.webSocketDebuggerUrl) return false;
+    const url = new URL(version.webSocketDebuggerUrl);
+    return url.origin === `ws://127.0.0.1:${port}` &&
+      url.pathname.startsWith('/devtools/browser/') && (!endpoint || url.pathname === endpoint);
   } catch {
     return false;
   }
@@ -66,66 +70,47 @@ export async function cdpAlive(port: number): Promise<boolean> {
 
 export function readRunInfo(id: string): RunInfo | null {
   try {
-    return JSON.parse(fs.readFileSync(runFile(id), 'utf-8').replace(/^\uFEFF/, '')) as RunInfo;
+    const info = readJson(runFile(id)) as RunInfo;
+    if (info.browserId !== id || info.profileDir !== path.join(APP_HOME, 'profiles', id)) return null;
+    return info;
   } catch {
     return null;
   }
 }
 
 export function writeRunInfo(info: RunInfo): void {
-  fs.mkdirSync(RUN_DIR, { recursive: true });
-  const tmp = runFile(info.browserId) + `.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(info, null, 2), 'utf-8');
-  fs.renameSync(tmp, runFile(info.browserId));
+  writeJsonAtomic(runFile(info.browserId), info);
 }
 
 export function removeRunInfo(id: string, onlyIfKeeper?: number): void {
   const cur = readRunInfo(id);
-  if (onlyIfKeeper !== undefined && cur && cur.keeperPid !== onlyIfKeeper) return;
+  if (onlyIfKeeper !== undefined && cur?.keeperPid !== onlyIfKeeper) return;
   fs.rmSync(runFile(id), { force: true });
 }
 
 /** The running shared browser for this profile, or null. */
 export async function liveRunInfo(id: string): Promise<RunInfo | null> {
   const info = readRunInfo(id);
-  if (info && (await cdpAlive(info.port))) return info;
+  if (!info || !pidAlive(info.keeperPid) || !pidAlive(info.browserPid)) return null;
+  // A stale run file may refer to a port reused by an unrelated browser.
+  try {
+    const [port, endpoint] = fs.readFileSync(path.join(info.profileDir, 'DevToolsActivePort'), 'utf-8').split(/\r?\n/);
+    if (Number(port) === info.port && endpoint && (await cdpAlive(info.port, endpoint))) return info;
+  } catch {
+    // Profile is no longer active.
+  }
   return null;
 }
 
 export const cdpUrlFor = (info: RunInfo) => `http://127.0.0.1:${info.port}`;
 
-/** Cross-process mutex around spawning the keeper (stale after 90 s or when the holder died). */
-async function withLaunchLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
-  fs.mkdirSync(RUN_DIR, { recursive: true });
-  const file = launchLockFile(id);
-  const deadline = Date.now() + 90_000;
-  for (;;) {
-    try {
-      fs.writeFileSync(file, String(process.pid), { flag: 'wx', encoding: 'utf-8' });
-      break;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      let holder = 0;
-      let age = 0;
-      try {
-        holder = Number(fs.readFileSync(file, 'utf-8'));
-        age = Date.now() - fs.statSync(file).mtimeMs;
-      } catch {
-        /* vanished */
-      }
-      if (!pidAlive(holder) || age > 90_000) {
-        fs.rmSync(file, { force: true });
-        continue;
-      }
-      if (Date.now() > deadline) throw new Error('Timed out waiting for another process to start the shared browser');
-      await sleep(300);
-    }
-  }
-  try {
-    return await fn();
-  } finally {
-    fs.rmSync(file, { force: true });
-  }
+/** Call inside the launch lock. A task that starts after unpublication must
+ * wait for that lock, and an earlier task has already published its task lock. */
+export function unpublishIfIdle(info: RunInfo, ownLocks: readonly string[] = []): boolean {
+  removeRunInfo(info.browserId, info.keeperPid);
+  if (!heldLocks().some((l) => l.pid !== process.pid || !ownLocks.includes(l.key))) return true;
+  writeRunInfo(info);
+  return false;
 }
 
 function keeperEntry(): { execArgv: string[]; script: string } {
@@ -144,6 +129,7 @@ function spawnKeeper(env: Record<string, string>): number | undefined {
     windowsHide: true,
     env: { ...process.env, ...env },
   });
+  child.once('error', (error) => log.error('could not start browser keeper', error));
   child.unref();
   return child.pid;
 }
@@ -166,12 +152,8 @@ export async function ensureSharedBrowser(target: KeeperTarget, wanted: Visibili
     const again = await liveRunInfo(target.id);
     if (again) {
       if (satisfies(again.visibility, wanted)) return again;
-      removeRunInfo(target.id);
-      const others = heldLocks().filter((l) => l.pid !== process.pid || !ownLocks.includes(l.key));
-      if (others.length) {
-        writeRunInfo(again);
-        log.warn(`shared browser is ${again.visibility}, wanted ${visibility}; in use by another task, so it is used as it is`);
-        return again;
+      if (!unpublishIfIdle(again, ownLocks)) {
+        throw new Error(`The shared browser is busy in ${again.visibility} mode; requested ${visibility}`);
       }
       log.info(`restarting the idle shared browser: ${again.visibility} -> ${visibility}`);
       await closeBrowser(again);
@@ -196,41 +178,38 @@ export async function ensureSharedBrowser(target: KeeperTarget, wanted: Visibili
   });
 }
 
-/** Gracefully close the shared browser and its keeper. */
-export async function stopSharedBrowser(id: string): Promise<boolean> {
-  const info = readRunInfo(id);
-  if (!info) return false;
-  await closeBrowser(info);
-  removeRunInfo(id);
-  return true;
+/** Only an explicit CLI stop can interrupt a task. */
+export async function stopSharedBrowser(id: string, { force = false } = {}): Promise<boolean> {
+  return withLaunchLock(id, async () => {
+    const info = await liveRunInfo(id);
+    if (!info) return false;
+    if (force) removeRunInfo(id, info.keeperPid);
+    else if (!unpublishIfIdle(info)) throw new Error('The shared browser is busy');
+    await closeBrowser(info);
+    return true;
+  });
 }
 
-/** Browser.close over CDP (cookies are flushed), then make sure browser and keeper are gone. */
+/** Ask the verified browser to flush cookies and exit. Only its keeper owns a
+ * child process handle; never terminate a PID taken from an old JSON file. */
 async function closeBrowser(info: RunInfo): Promise<void> {
-  if (await cdpAlive(info.port)) {
+  try {
+    const { chromium } = await import('playwright-core');
+    const browser = await chromium.connectOverCDP(cdpUrlFor(info), { timeout: 10_000, noDefaults: true });
     try {
-      const { chromium } = await import('playwright-core');
-      const browser = await chromium.connectOverCDP(cdpUrlFor(info), { timeout: 10_000 });
       const s = await browser.newBrowserCDPSession();
-      await s.send('Browser.close').catch(() => undefined);
-    } catch (e) {
-      log.warn('graceful close failed', e);
+      await s.send('Browser.close');
+    } finally {
+      await browser.close().catch(() => undefined);
     }
+  } catch (e) {
+    // Closing the browser can disconnect CDP before the reply arrives.
+    log.debug('CDP close ended', e);
   }
   const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline && (pidAlive(info.browserPid) || (await cdpAlive(info.port)))) await sleep(300);
+  while (Date.now() < deadline && pidAlive(info.browserPid)) await sleep(300);
   if (pidAlive(info.browserPid)) {
-    try {
-      process.kill(info.browserPid);
-    } catch {
-      /* ignore */
-    }
-  }
-  if (pidAlive(info.keeperPid)) {
-    try {
-      process.kill(info.keeperPid);
-    } catch {
-      /* ignore */
-    }
+    if (pidAlive(info.keeperPid)) writeRunInfo(info);
+    throw new Error('The shared browser is busy and did not close within 10 seconds');
   }
 }

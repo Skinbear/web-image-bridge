@@ -20,7 +20,7 @@ type Env = Record<string, string | undefined>;
 
 export function parseVisibility(v: string | undefined): Visibility | undefined {
   const s = (v ?? '').trim().toLowerCase();
-  if (s in RANK) return s as Visibility;
+  if (Object.hasOwn(RANK, s)) return s as Visibility;
   if (['1', 'true', 'yes', 'on', 'show'].includes(s)) return 'visible';
   return undefined;
 }

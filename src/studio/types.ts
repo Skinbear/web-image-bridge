@@ -1,0 +1,236 @@
+/** Data and operations shared by the studio service and its pages (src/ui). No imports. */
+
+export type Channel = 'chatgpt' | 'gemini';
+export type ChannelChoice = 'auto' | Channel;
+export const REASONING = ['instant', 'low', 'medium', 'high', 'max'] as const;
+export type Reasoning = typeof REASONING[number];
+
+// ----- library ---------------------------------------------------------------------------
+
+export interface LibraryItem {
+  id: string;
+  /** Absolute path of the file. */
+  path: string;
+  name: string;
+  source: 'generated' | 'imported';
+  createdAt: number;
+  width: number | null;
+  height: number | null;
+  bytes: number;
+  prompt?: string;
+  provider?: Channel;
+  aspectRatio?: string;
+  /** Library ids of the reference images it was made from. */
+  references?: string[];
+  favorite?: boolean;
+  tags?: string[];
+}
+
+/** An item as a page receives it. */
+export interface ImageView extends LibraryItem {
+  /** Lets an <img> element load this image, which cannot send the access token. */
+  key: string;
+  /** The file was moved or deleted outside the studio. */
+  missing?: boolean;
+}
+
+export interface LibraryQuery {
+  /** Only these items. */
+  ids?: string[];
+  /** Words that must all occur in the name, prompt or tags. */
+  query?: string;
+  filter?: 'all' | 'generated' | 'imported' | 'favorite';
+  provider?: Channel;
+  tag?: string;
+  sort?: 'newest' | 'oldest';
+  offset?: number;
+  limit?: number;
+}
+
+export interface LibraryPage {
+  items: ImageView[];
+  /** Matches of the whole query, not only of this page. */
+  total: number;
+  tags: { name: string; count: number }[];
+}
+
+export interface SavedPrompt {
+  id: string;
+  title?: string;
+  text: string;
+  aspectRatio?: string;
+  createdAt: number;
+}
+
+// ----- jobs ------------------------------------------------------------------------------
+
+export interface GenerateRequest {
+  /** Goes to the web app as it is. */
+  prompt: string;
+  provider?: ChannelChoice;
+  allowFallback?: boolean;
+  aspectRatio?: string;
+  mode?: string;
+  reasoning?: Reasoning;
+  /** Without effect: pages up to 0.5.3 send it. */
+  polish?: boolean;
+  /** Library ids. */
+  references?: string[];
+  /** Independent images: one job each. */
+  count?: number;
+}
+
+export type JobStatus = 'queued' | 'running' | 'done' | 'failed' | 'canceled';
+export type JobStage = 'queued' | 'opening' | 'uploading' | 'typing' | 'drawing' | 'saving';
+
+export interface JobError {
+  code: string;
+  reason: string;
+  platforms?: string[];
+  recovery: string[];
+}
+
+export interface Job {
+  id: string;
+  /** Shared by the independent images of a single multi-image request. */
+  batchId?: string;
+  createdAt: number;
+  startedAt?: number;
+  finishedAt?: number;
+  status: JobStatus;
+  request: Omit<GenerateRequest, 'count'>;
+  stage?: JobStage;
+  /** Platform at work, and in the end the one that made the image. */
+  provider?: Channel;
+  /** Library ids of the results. */
+  images: string[];
+  fallbackReason?: string;
+  error?: JobError;
+}
+
+// ----- channels and settings ---------------------------------------------------------------
+
+export type LoginStatus = 'logged_in' | 'logged_out' | 'captcha_required' | 'unknown';
+
+export interface ChannelView {
+  id: Channel;
+  label: string;
+  site: string;
+  enabled: boolean;
+  /** Last known state; "unknown" before the first check. */
+  login: LoginStatus;
+  checkedAt?: number;
+  /** Quota ran out a moment ago: a readable sentence. */
+  cooldown?: string;
+  /** What is going on with this channel right now. */
+  busy?: 'checking' | 'login' | 'logout';
+  /** The last check or login that did not work out. */
+  problem?: string;
+}
+
+export interface StudioSettings {
+  preferredProvider: ChannelChoice;
+  allowFallback: boolean;
+  promptPolish: boolean;
+  /** null = the default of each platform. */
+  timeoutMs: number | null;
+  outputDir: string;
+  /** The user chose the folder (undefined and false: the default one). */
+  customOutputDir?: boolean;
+  /** Settings that an environment variable overrides, with its name. */
+  fixedBy: Partial<Record<'preferredProvider' | 'promptPolish' | 'outputDir', string>>;
+}
+
+export interface SettingsPatch {
+  preferredProvider?: ChannelChoice;
+  allowFallback?: boolean;
+  promptPolish?: boolean;
+  timeoutMs?: number | null;
+  /** null = back to the default folder. */
+  outputDir?: string | null;
+  enabled?: Partial<Record<Channel, boolean>>;
+}
+
+/** New versions of the program (updates.ts). */
+export interface UpdateView {
+  /** Version on GitHub, when it is newer than the one that runs. */
+  latest?: string;
+  checkedAt?: number;
+  checking?: boolean;
+  /** Why the last check found nothing out. */
+  problem?: string;
+  /** An update is running: what it does right now. */
+  step?: string;
+  /** The last update did not work out: why. */
+  failed?: string;
+  /** Updated to this version a moment ago. */
+  done?: string;
+}
+
+export interface StudioState {
+  /** Changes with everything below; pass it back as `since` to wait for the next change. */
+  rev: string;
+  /** Changes with the library or the saved prompts: reload lists. */
+  libraryRev: string;
+  version: string;
+  /** WIB_SERIAL overrides the default parallel workbench. */
+  serial?: boolean;
+  jobs: Job[];
+  /** Results and reference images of `jobs`, by id. */
+  images: Record<string, ImageView>;
+  channels: ChannelView[];
+  settings: StudioSettings;
+  prompts: SavedPrompt[];
+  browser: string;
+  imageCount: number;
+  update?: UpdateView;
+}
+
+// ----- operations --------------------------------------------------------------------------
+
+export type ImageSize = 'thumb' | 'view' | 'full';
+
+/** name: [parameters, result]. */
+export interface ReadOps {
+  /** `since` + `waitMs`: answer when something changed, or after the wait. */
+  state: [{ since?: string; waitMs?: number }, StudioState];
+  list_images: [LibraryQuery, LibraryPage];
+  /** Opens the channel's site in the background to see whether it is signed in. */
+  check_login: [{ provider?: Channel }, ChannelView[]];
+  list_models: [{ provider: Channel }, string[]];
+  /** Asks GitHub for a newer version. */
+  check_update: [Record<string, never>, UpdateView];
+}
+
+export interface WriteOps {
+  generate: [GenerateRequest, Job[]];
+  cancel_job: [{ id: string }, null];
+  delete_jobs: [{ ids: string[] }, null];
+  import_images: [{ files: { name: string; data: string }[] }, ImageView[]];
+  update_images: [{ ids: string[]; favorite?: boolean; tags?: string[]; addTags?: string[]; name?: string }, ImageView[]];
+  /** Moves the files to the recycle bin unless `keepFiles`. */
+  delete_images: [{ ids: string[]; keepFiles?: boolean }, { deleted: number }];
+  scan_folder: [Record<string, never>, { added: number }];
+  save_prompt: [{ id?: string; title?: string; text: string; aspectRatio?: string }, SavedPrompt];
+  delete_prompts: [{ ids: string[] }, null];
+  save_settings: [SettingsPatch, StudioSettings];
+  clear_cooldown: [{ provider: Channel }, null];
+  /** Opens a visible browser window in which the user signs in. */
+  login: [{ provider: Channel }, null];
+  /** Sign out locally, only in the dedicated profile. */
+  logout: [{ provider: Channel }, null];
+  /** Shows the image in its folder, the output folder, or the studio in the browser. */
+  open: [{ target: 'image' | 'folder' | 'studio'; id?: string }, null];
+  /** Installs the newest version. `state` tells how far it is. `reopen`: then opens the studio in the browser. */
+  update: [{ reopen?: boolean }, null];
+}
+
+export type Ops = ReadOps & WriteOps;
+export type OpName = keyof Ops;
+
+/** MCP: the first list belongs to query_web_image_studio, the second to update_web_image_studio. */
+export const READ_OPS = ['state', 'list_images', 'check_login', 'list_models', 'check_update'] as const satisfies readonly (keyof ReadOps)[];
+export const WRITE_OPS = [
+  'generate', 'cancel_job', 'delete_jobs', 'import_images', 'update_images', 'delete_images', 'scan_folder',
+  'save_prompt', 'delete_prompts', 'save_settings', 'clear_cooldown', 'login', 'logout', 'open', 'update',
+] as const satisfies readonly (keyof WriteOps)[];

@@ -1,0 +1,186 @@
+/**
+ * Generation jobs of the studio. They run in the service process, so closing a page or a client
+ * does not stop them, and every page shows the same list.
+ */
+import { serialMode } from '../browser/queue.js';
+import type { ErrorReport } from '../errors.js';
+import type { RoutedResult, RouteRequest } from '../providers/router.js';
+import type { RunHooks } from '../providers/types.js';
+import { CancelledError } from '../utils/cancel.js';
+import { createLogger } from '../utils/logger.js';
+import { newId } from './library.js';
+import { JsonStore } from './store.js';
+import type { Channel, GenerateRequest, Job, JobError, JobStage } from './types.js';
+
+const log = createLogger('jobs');
+const HISTORY = 200;
+const MAX_PARALLEL = 4;
+
+export interface JobDeps {
+  file: string;
+  /** runner.generate with library ids instead of paths. */
+  generate: (route: RouteRequest, request: Job['request'], hooks: RunHooks, batchId?: string) => Promise<RoutedResult>;
+  /** Library ids of the saved files. */
+  idsOf: (files: string[]) => string[];
+  describe: (e: unknown, provider?: string) => ErrorReport;
+  /** Platform a request would try first. Keep separate batches on the same platform in order. */
+  firstPlatform: (route: RouteRequest) => Channel;
+  onChange: () => void;
+  /** Queued jobs wait while this is true; call start() when it no longer is. */
+  onHold?: () => boolean;
+  onDone?: (job: Job) => void;
+}
+
+/** Progress messages of the providers -> what a page shows. */
+function stageOf(message: string): JobStage | undefined {
+  if (/^Queued/.test(message)) return 'queued';
+  if (/^Opening/.test(message)) return 'opening';
+  if (/^Uploading/.test(message)) return 'uploading';
+  if (/^Typing/.test(message)) return 'typing';
+  if (/^(Prompt submitted|Following|Waiting)/.test(message)) return 'drawing';
+  if (/^Got \d+ image/.test(message)) return 'saving';
+  return undefined;
+}
+
+export class JobQueue {
+  private readonly store: JsonStore<Job[]>;
+  /** Oldest first. The file only follows it: this process is the only writer. */
+  private jobs: Job[];
+  private readonly runningJobs = new Map<string, { platform: Channel; batchId?: string; abort: AbortController }>();
+  private stopping = false;
+
+  constructor(private readonly deps: JobDeps) {
+    this.store = new JsonStore<Job[]>(deps.file, []);
+    this.jobs = structuredClone(this.store.read()) as Job[];
+    for (const job of this.jobs) {
+      if (job.status === 'queued' || job.status === 'running') {
+        // The previous service ended (shutdown, power loss) in the middle of it.
+        this.finish(job, 'failed', { code: 'INTERRUPTED', reason: '工作室服务中途退出，任务没有完成。', recovery: ['图片可能已经在网页里生成，先到网页历史里看看，再决定是否重试。'] });
+      }
+    }
+  }
+
+  get running(): number {
+    return this.runningJobs.size;
+  }
+
+  get active(): number {
+    return this.jobs.filter((j) => j.status === 'queued' || j.status === 'running').length;
+  }
+
+  /** Newest first. */
+  list(limit = 60): Job[] {
+    return this.jobs.slice(-limit).reverse();
+  }
+
+  async submit({ count = 1, ...request }: GenerateRequest): Promise<Job[]> {
+    const batchId = count > 1 ? newId() : undefined;
+    const added = Array.from({ length: count }, (): Job => ({ id: newId(), batchId, createdAt: Date.now(), status: 'queued', stage: 'queued', request, images: [] }));
+    this.jobs.push(...added);
+    await this.changed();
+    this.start();
+    return added;
+  }
+
+  async cancel(id: string): Promise<void> {
+    const job = this.jobs.find((j) => j.id === id);
+    if (job?.status === 'queued') {
+      this.finish(job, 'canceled');
+      await this.changed();
+    }
+    this.runningJobs.get(id)?.abort.abort(new CancelledError());
+  }
+
+  /** Forget finished jobs. Their images stay in the library. */
+  async remove(ids: readonly string[]): Promise<void> {
+    this.jobs = this.jobs.filter((j) => !ids.includes(j.id) || j.status === 'queued' || j.status === 'running');
+    await this.changed();
+  }
+
+  private route(job: Job): RouteRequest {
+    return { provider: job.request.provider, allowFallback: job.request.allowFallback };
+  }
+
+  /** Independent pages in a batch can draw together. Other batches wait for that platform. */
+  start(): void {
+    if (this.stopping || this.deps.onHold?.()) return;
+    const limit = serialMode() ? 1 : MAX_PARALLEL;
+    let started = false;
+    for (const job of this.jobs) {
+      if (this.running >= limit) break;
+      if (job.status !== 'queued') continue;
+      const platform = this.deps.firstPlatform(this.route(job));
+      const { batchId } = job;
+      if ([...this.runningJobs.values()].some((r) => r.platform === platform && (!batchId || r.batchId !== batchId))) continue;
+      const abort = new AbortController();
+      this.runningJobs.set(job.id, { platform, batchId, abort });
+      started = true;
+      void this.run(job, abort.signal).finally(() => {
+        this.runningJobs.delete(job.id);
+        this.start();
+      });
+    }
+    if (started) void this.changed();
+  }
+
+  private async run(job: Job, signal: AbortSignal): Promise<void> {
+    job.status = 'running';
+    job.startedAt = Date.now();
+    try {
+      const result = await this.deps.generate(this.route(job), job.request, {
+        signal,
+        onProvider: (provider) => {
+          job.provider = provider;
+          this.deps.onChange();
+        },
+        onProgress: (message) => {
+          // The provider lock may still report its wait to the first job after
+          // that job was canceled while other members of its batch are waiting.
+          if (signal.aborted) return;
+          const stage = stageOf(message);
+          if (!stage || stage === job.stage) return;
+          job.stage = stage;
+          this.deps.onChange();
+        },
+      }, job.batchId);
+      job.provider = result.actualProvider;
+      job.images = this.deps.idsOf(result.savedFiles);
+      job.fallbackReason = result.fallbackReason;
+      this.finish(job, 'done');
+      this.deps.onDone?.(job);
+    } catch (e) {
+      if (signal.aborted) this.finish(job, 'canceled');
+      else {
+        const { code, reason, platforms, recovery } = this.deps.describe(e, job.provider);
+        if (code !== 'INVALID_INPUT') log.error(`job ${job.id} failed`, e);
+        this.finish(job, 'failed', { code, reason, platforms, recovery });
+      }
+    }
+    await this.changed();
+  }
+
+  private finish(job: Job, status: Job['status'], error?: JobError): void {
+    job.status = status;
+    job.finishedAt = Date.now();
+    delete job.stage;
+    if (error) job.error = error;
+  }
+
+  private async changed(): Promise<void> {
+    this.deps.onChange();
+    if (this.jobs.length > HISTORY) this.jobs = this.jobs.filter((j, i) => i >= this.jobs.length - HISTORY || !j.finishedAt);
+    try {
+      await this.store.update((saved) => {
+        saved.splice(0, saved.length, ...this.jobs);
+      });
+    } catch (e) {
+      log.warn('could not save the job history', e);
+    }
+  }
+
+  /** Stop everything (the service is shutting down). */
+  abortAll(): void {
+    this.stopping = true;
+    for (const r of this.runningJobs.values()) r.abort.abort(new CancelledError());
+  }
+}

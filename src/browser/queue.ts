@@ -1,51 +1,20 @@
 /**
  * Per-provider serial task lock — inside this process AND across processes.
  *
- * Tasks for the same provider run one at a time (parallel CLI runs queue up instead of
- * failing); different providers run in parallel. The cross-process part is a lock file
+ * Studio jobs from one submission share their provider lock. Other tasks for that
+ * provider wait for them all. The cross-process part is a lock file
  * ~/.web-image-bridge/run/locks/<provider>.lock holding {pid}; a lock whose pid is dead is stale.
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { cancellable } from '../utils/cancel.js';
 import { APP_HOME, createLogger } from '../utils/logger.js';
+import { pidAlive, readLock, withFileLock } from '../utils/file-lock.js';
 
 const log = createLogger('queue');
 const LOCK_DIR = path.join(APP_HOME, 'run', 'locks');
 
-const tails = new Map<string, Promise<unknown>>();
-const pending = new Map<string, number>();
-const heldByMe = new Set<string>();
-
-function pidAlive(pid: number): boolean {
-  if (!pid || !Number.isFinite(pid)) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-const lockPath = (key: string) => path.join(LOCK_DIR, `${key}.lock`);
-
-function readLock(file: string): { pid: number; at: string } | null {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf-8'));
-  } catch {
-    return null;
-  }
-}
-
-// Release our locks even on process.exit (CLI converts Ctrl+C into an exit).
-process.on('exit', () => {
-  for (const file of heldByMe) {
-    try {
-      if (readLock(file)?.pid === process.pid) fs.rmSync(file, { force: true });
-    } catch {
-      /* ignore */
-    }
-  }
-});
+const queues = new Map<string, { tail: Promise<void>; size: number }>();
 
 /** Locks currently held by live processes (used by status and by the keeper's idle check). */
 export function heldLocks(): { key: string; pid: number; at: string }[] {
@@ -63,82 +32,92 @@ export function heldLocks(): { key: string; pid: number; at: string }[] {
   return out;
 }
 
-async function acquireFileLock(key: string, onWait?: (msg: string) => void): Promise<() => void> {
-  fs.mkdirSync(LOCK_DIR, { recursive: true });
-  const file = lockPath(key);
-  let lastNotice = 0;
-  for (;;) {
-    try {
-      fs.writeFileSync(file, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }), { flag: 'wx', encoding: 'utf-8' });
-      heldByMe.add(file);
-      return () => {
-        heldByMe.delete(file);
-        if (readLock(file)?.pid === process.pid) fs.rmSync(file, { force: true });
-      };
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      const holder = readLock(file);
-      let age = 0;
-      try {
-        age = Date.now() - fs.statSync(file).mtimeMs;
-      } catch {
-        continue; // vanished between attempts
-      }
-      if (!holder ? age > 5000 : !pidAlive(holder.pid)) {
-        log.warn(`[${key}] removing stale lock (pid ${holder?.pid ?? '?'})`);
-        fs.rmSync(file, { force: true });
-        continue;
-      }
-      if (Date.now() - lastNotice > 10_000) {
-        lastNotice = Date.now();
-        const msg = `Queued: another ${key} task is running (pid ${holder?.pid ?? '?'}), waiting...`;
-        log.info(msg);
-        onWait?.(msg);
-      }
-      await new Promise((r) => setTimeout(r, 1000));
-    }
-  }
-}
-
 /**
  * Lock key for a provider task. Default: one lock per provider (different providers run in
  * parallel in the shared browser). WIB_SERIAL=1: one lock for everything (strictly serial).
  */
 export function lockKeyFor(provider: string): string {
-  return /^(1|true|yes|on)$/i.test(process.env.WIB_SERIAL ?? '') ? 'all-providers' : provider;
+  return serialMode() ? 'all-providers' : provider;
 }
 
-export function queueDepth(key: string): number {
-  return pending.get(key) ?? 0;
+export function serialMode(): boolean {
+  return /^(1|true|yes|on)$/i.test(process.env.WIB_SERIAL ?? '');
 }
 
-export async function runExclusive<T>(key: string, task: () => Promise<T>, onWait?: (msg: string) => void): Promise<T> {
-  const prev = tails.get(key) ?? Promise.resolve();
-  pending.set(key, (pending.get(key) ?? 0) + 1);
-  if ((pending.get(key) ?? 0) > 1) {
-    const msg = `Queued: waiting for ${pending.get(key)! - 1} ${key} task(s) in this process`;
+/** `signal` ends the waiting. A task that has started has to watch it by itself. */
+export async function runExclusive<T>(key: string, task: () => Promise<T>, onWait?: (msg: string) => void, signal?: AbortSignal): Promise<T> {
+  const queue = queues.get(key) ?? { tail: Promise.resolve(), size: 0 };
+  if (queue.size) {
+    const msg = `Queued: waiting for ${queue.size} ${key} task(s) in this process`;
     log.info(msg);
     onWait?.(msg);
   }
 
+  const prev = queue.tail;
   let release!: () => void;
-  const gate = new Promise<void>((r) => (release = r));
-  const tail = prev.catch(() => undefined).then(() => gate);
-  tails.set(key, tail);
+  queue.tail = new Promise<void>((r) => (release = r));
+  queue.size++;
+  queues.set(key, queue);
 
+  let queued = true;
   try {
-    await prev.catch(() => undefined);
-    const unlock = await acquireFileLock(key, onWait);
-    try {
-      return await task();
-    } finally {
-      unlock();
-    }
+    await cancellable(() => prev, signal);
+    queued = false;
+    return await withFileLock(path.join(LOCK_DIR, `${key}.lock`), task, Infinity, (pid) => {
+      const msg = `Queued: another ${key} task is running (pid ${pid ?? '?'}), waiting...`;
+      log.info(msg);
+      onWait?.(msg);
+    }, signal);
   } finally {
-    release();
-    const n = (pending.get(key) ?? 1) - 1;
-    if (n <= 0) pending.delete(key);
-    else pending.set(key, n);
-    if (tails.get(key) === tail) tails.delete(key);
+    const leave = () => {
+      release();
+      if (--queue.size === 0) queues.delete(key);
+    };
+    // Cancelled while queued: the task before this one still runs, so the next one keeps waiting for it.
+    if (queued) void prev.then(leave);
+    else leave();
+  }
+}
+
+// A batch holds the same lock as the CLI, login checks and other batches. Individual
+// jobs can finish, cancel or switch platforms without releasing their siblings' lock.
+const batches = new Map<string, ReturnType<typeof holdProvider>>();
+
+function holdProvider(key: string, onWait?: (msg: string) => void) {
+  const stop = new AbortController();
+  const drained = new Promise<void>((resolve) => stop.signal.addEventListener('abort', () => resolve(), { once: true }));
+  let done!: Promise<void>;
+  const ready = new Promise<void>((resolve, reject) => {
+    done = runExclusive(key, () => {
+      resolve();
+      return drained;
+    }, onWait, stop.signal).catch(reject);
+  });
+  return { users: 0, stop, ready, done };
+}
+
+export async function runGeneration<T>(
+  provider: string,
+  batchId: string | undefined,
+  task: () => Promise<T>,
+  onWait?: (msg: string) => void,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!batchId || serialMode()) return runExclusive(lockKeyFor(provider), task, onWait, signal);
+  signal?.throwIfAborted();
+  const key = provider + ':' + batchId;
+  const batch = batches.get(key) ?? holdProvider(provider, onWait);
+  batches.set(key, batch);
+  batch.users++;
+  try {
+    await cancellable(() => batch.ready, signal);
+    signal?.throwIfAborted();
+    return await task();
+  } finally {
+    if (--batch.users === 0) {
+      batches.delete(key);
+      batch.stop.abort();
+      await batch.done;
+    }
   }
 }

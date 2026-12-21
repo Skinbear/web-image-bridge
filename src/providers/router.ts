@@ -4,6 +4,7 @@
  *   auto      -> DEFAULT_PROVIDER_ORDER (chatgpt, gemini); platforms in quota cooldown go last
  *   explicit  -> that platform first, the other one as fallback
  *   allowFallback=false -> only the first candidate
+ *   DISABLED_PROVIDERS  -> never used unless named explicitly
  *
  * Only "this account cannot do it right now" failures switch platform (not signed in, no quota,
  * human verification). Everything else (timeout, refusal, download ...) is reported as it is: the
@@ -12,15 +13,14 @@
  * No browser code here: the caller supplies `run`, so the rules are unit-tested with mocks.
  */
 import { createLogger } from '../utils/logger.js';
-import { ProviderError, type GenerateResult, type ProviderErrorCode, type ProviderName } from './base.js';
+import { ProviderError, type GenerateResult, type ProviderErrorCode, type ProviderName } from './types.js';
 import { cooldownLeft, cooldownMs, type QuotaEntry, type QuotaStore } from './quota-state.js';
 
 const log = createLogger('router');
 
 export type ProviderChoice = 'auto' | ProviderName;
-export const PROVIDER_CHOICES = ['auto', 'chatgpt', 'gemini'] as const satisfies readonly ProviderChoice[];
-
-export const DEFAULT_ORDER: readonly ProviderName[] = ['chatgpt', 'gemini'];
+const DEFAULT_ORDER = ['chatgpt', 'gemini'] as const satisfies readonly ProviderName[];
+export const PROVIDER_CHOICES = ['auto', ...DEFAULT_ORDER] as const;
 export const PROVIDER_LABEL: Record<ProviderName, string> = { chatgpt: 'ChatGPT', gemini: 'Gemini' };
 
 const SWITCH_ON: ReadonlySet<string> = new Set<ProviderErrorCode>(['AUTH_REQUIRED', 'QUOTA_EXCEEDED', 'CAPTCHA_REQUIRED']);
@@ -76,13 +76,21 @@ export class RouteError extends Error {
   }
 }
 
-/** DEFAULT_PROVIDER_ORDER="gemini,chatgpt"; unknown names are ignored, missing platforms are appended. */
-export function providerOrder(env: Record<string, string | undefined> = process.env): ProviderName[] {
+/** Platform names listed in a variable; unknown ones are ignored. */
+function platformsIn(env: Record<string, string | undefined>, name: string): ProviderName[] {
   const known = DEFAULT_ORDER as readonly string[];
-  const wanted = (env.DEFAULT_PROVIDER_ORDER ?? '').split(/[\s,;|>]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
-  const bad = wanted.filter((p) => !known.includes(p));
-  if (bad.length) log.warn(`DEFAULT_PROVIDER_ORDER: ignoring unknown platform(s) ${bad.join(', ')}`);
-  return [...new Set([...wanted.filter((p) => known.includes(p)), ...known])] as ProviderName[];
+  const listed = (env[name] ?? '').split(/[\s,;|>]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const bad = listed.filter((p) => !known.includes(p));
+  if (bad.length) log.warn(`${name}: ignoring unknown platform(s) ${bad.join(', ')}`);
+  return listed.filter((p) => known.includes(p)) as ProviderName[];
+}
+
+/** DEFAULT_PROVIDER_ORDER="gemini,chatgpt"; missing platforms are appended, DISABLED_PROVIDERS left out (never all of them). */
+export function providerOrder(env: Record<string, string | undefined> = process.env): ProviderName[] {
+  const order = [...new Set([...platformsIn(env, 'DEFAULT_PROVIDER_ORDER'), ...DEFAULT_ORDER])];
+  const disabled = platformsIn(env, 'DISABLED_PROVIDERS');
+  const enabled = order.filter((p) => !disabled.includes(p));
+  return enabled.length ? enabled : order;
 }
 
 /** Platforms this request may use, first choice first (cooldown not considered). */
@@ -124,6 +132,9 @@ export async function routeGenerate(req: RouteRequest, deps: RouterDeps): Promis
     deps.onProgress?.(m);
   };
   const started = now();
+  // One snapshot for both the routing decision and its explanation. Another process
+  // may clear the entry at any time, even between consecutive synchronous reads.
+  const state = deps.quota.read();
   let candidates = candidatesFor(req, env);
 
   // Auto mode: platforms that ran out of quota a moment ago go to the back of the line. They stay
@@ -131,11 +142,11 @@ export async function routeGenerate(req: RouteRequest, deps: RouterDeps): Promis
   const skipped: string[] = [];
   if ((req.provider ?? 'auto') === 'auto' && candidates.length > 1) {
     const cooldown = cooldownMs(env);
-    const left = (p: ProviderName) => cooldownLeft(deps.quota.get(p), started, cooldown);
+    const left = (p: ProviderName) => cooldownLeft(state[p], started, cooldown);
     const ready = candidates.filter((p) => left(p) === 0);
     if (ready.length && ready.length < candidates.length) {
       for (const p of candidates.slice(0, candidates.indexOf(ready[0]))) {
-        const at = clockZh(Date.parse(deps.quota.get(p)!.exceededAt), started);
+        const at = clockZh(Date.parse(state[p]!.exceededAt), started);
         skipped.push(`${PROVIDER_LABEL[p]} 在 ${at} 已达到额度上限，仍在冷却期（剩余约 ${Math.ceil(left(p) / 60_000)} 分钟）`);
       }
       candidates = [...ready, ...candidates.filter((p) => !ready.includes(p))];
@@ -145,7 +156,7 @@ export async function routeGenerate(req: RouteRequest, deps: RouterDeps): Promis
 
   const failed: FailedAttempt[] = [];
   for (const [i, provider] of candidates.entries()) {
-    const previous = deps.quota.get(provider);
+    const previous = state[provider];
     let result: GenerateResult;
     try {
       result = await deps.run(provider);
@@ -154,7 +165,7 @@ export async function routeGenerate(req: RouteRequest, deps: RouterDeps): Promis
       const attempt: FailedAttempt = { provider, code, error, at: now(), previous };
       if (error instanceof ProviderError && code === 'QUOTA_EXCEEDED') {
         attempt.retryHint = error.retryHint;
-        deps.quota.mark(provider, { exceededAt: new Date(attempt.at).toISOString(), ...(error.retryHint ? { retryHint: error.retryHint } : {}) });
+        await deps.quota.mark(provider, { exceededAt: new Date(attempt.at).toISOString(), ...(error.retryHint ? { retryHint: error.retryHint } : {}) });
       }
       failed.push(attempt);
       if (!SWITCH_ON.has(code)) {
@@ -166,7 +177,7 @@ export async function routeGenerate(req: RouteRequest, deps: RouterDeps): Promis
       continue;
     }
 
-    deps.quota.clear(provider);
+    await deps.quota.clear(provider);
     // A platform skipped for cooldown but used in the end is not a reason to mention.
     const reasons = failed.length ? failed.map(reasonZh) : skipped;
     const fallbackReason = reasons.length ? reasons.join('；') : undefined;

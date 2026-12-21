@@ -1,22 +1,30 @@
 /** Image persistence: validation, extension detection, collision-free naming, de-duplication. */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
-export const MIN_IMAGE_BYTES = 2048;
+const MIN_IMAGE_BYTES = 2048;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]);
 
-export function defaultOutputDir(): string {
-  return process.env.WEB_IMAGE_OUTPUT_DIR || process.env.WIB_OUTPUT_DIR || path.join(os.homedir(), 'Pictures', 'web-image-bridge');
+export interface SavedImage {
+  path: string;
+  width: number | null;
+  height: number | null;
+  bytes: number;
 }
 
 export function detectImageExt(buf: Buffer): string | null {
   if (buf.length < 12) return null;
-  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png';
+  if (buf.subarray(0, 8).equals(PNG_SIGNATURE)) return 'png';
   if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg';
   if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'webp';
-  if (buf.toString('ascii', 0, 3) === 'GIF') return 'gif';
-  if (buf.toString('ascii', 4, 12).match(/ftyp(avif|heic|mif1)/)) return 'avif';
+  if (/^GIF8[79]a$/.test(buf.toString('latin1', 0, 6))) return 'gif';
+  const brand = buf.toString('latin1', 4, 12);
+  if (/^ftyp(avi[fs]|heic|heix|mif1)$/.test(brand)) {
+    if (/heic|heix/.test(brand)) return 'heic';
+    if (brand === 'ftypmif1' && !buf.toString('latin1', 16, Math.min(buf.readUInt32BE(0), 96)).includes('avif')) return 'heif';
+    return 'avif';
+  }
   return null;
 }
 
@@ -27,17 +35,30 @@ export function validateImage(buf: Buffer): { ok: true; ext: string } | { ok: fa
   return { ok: true, ext };
 }
 
+/**
+ * Ready-made Markdown that shows a saved image in a chat. Chat models get the address wrong when they
+ * write it themselves: "/D:/x.png" does not exist, and "D:\\_x.png" loses its backslash (an escape).
+ */
+export function imageMarkdown(file: string, alt: string): string {
+  const address = (path.sep === '\\' ? file.replaceAll('\\', '/') : file).replace(/[%#?<>]/g, encodeURIComponent);
+  const text = Array.from(alt.replace(/[[\]\\`*_~<>!|]/g, '').replace(/\s+/g, ' ').trim()).slice(0, 40).join('');
+  return `![${text || path.parse(file).name.replace(/[[\]\\]/g, '')}](<${address}>)`;
+}
+
 export function sanitizeBaseName(name: string): string {
   const cleaned = name
-    .replace(/\.(png|jpe?g|webp|gif|avif|bmp)$/i, '') // extension comes from the actual bytes
+    .replace(/\.(png|jpe?g|webp|gif|avif|bmp|heic|heif)$/i, '') // extension comes from the actual bytes
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
     .replace(/\s+/g, '_')
     .replace(/^\.+/, '')
-    .slice(0, 80);
+    .slice(0, 80)
+    .replace(/[\uD800-\uDBFF]$|\.+$/g, '');
+  // Windows reserves device names even when they have an extension.
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(cleaned)) return '_' + cleaned;
   return cleaned || 'image';
 }
 
-export function slugFromPrompt(prompt: string): string {
+function slugFromPrompt(prompt: string): string {
   const s = prompt.trim().slice(0, 24).replace(/[\s\p{P}]+/gu, '_');
   return sanitizeBaseName(s || 'image');
 }
@@ -48,16 +69,34 @@ function timestamp(): string {
   return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
 }
 
-export function uniquePath(dir: string, base: string, ext: string): string {
-  let candidate = path.join(dir, `${base}.${ext}`);
-  let i = 1;
-  while (fs.existsSync(candidate)) candidate = path.join(dir, `${base}-${i++}.${ext}`);
-  return candidate;
+/** Reserve and write in one operation. Another provider or process may use the same base. */
+export function writeUnique(dir: string, base: string, ext: string, buf: Buffer): string {
+  for (let i = 0; ; i++) {
+    const file = path.resolve(dir, base + (i ? '-' + i : '') + '.' + ext);
+    let fd: number;
+    try {
+      fd = fs.openSync(file, 'wx');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      throw e;
+    }
+    try {
+      try {
+        fs.writeFileSync(fd, buf);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (e) {
+      fs.rmSync(file, { force: true });
+      throw e;
+    }
+    return file;
+  }
 }
 
 export class ImageSaver {
-  private seen = new Set<string>();
-  private count = 0;
+  readonly images: SavedImage[] = [];
+  private readonly seen = new Set<string>();
   private readonly base: string;
 
   constructor(
@@ -76,21 +115,13 @@ export class ImageSaver {
     if (!v.ok) throw new Error(`Invalid image data: ${v.reason}`);
     const hash = crypto.createHash('sha1').update(buf).digest('hex');
     if (this.seen.has(hash)) return null;
+    const name = this.images.length ? this.base + '_' + (this.images.length + 1) : this.base;
+    const file = writeUnique(this.outputDir, name, v.ext, buf);
+    const size = imageSize(buf);
+    this.images.push({ path: file, width: size?.width ?? null, height: size?.height ?? null, bytes: buf.length });
     this.seen.add(hash);
-    this.count++;
-    const name = this.count === 1 ? this.base : `${this.base}_${this.count}`;
-    const file = uniquePath(this.outputDir, name, v.ext);
-    fs.writeFileSync(file, buf);
-    return path.resolve(file);
+    return file;
   }
-}
-
-export function assertReadableFiles(files: string[]): string[] {
-  return files.map((f) => {
-    const abs = path.resolve(f);
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw new Error(`Reference image not found: ${abs}`);
-    return abs;
-  });
 }
 
 /** Pixel size from the image header (png / jpeg / gif / webp); null when unknown. */

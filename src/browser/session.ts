@@ -4,7 +4,7 @@
  * Priority:
  *   1. BROWSER_CDP_URL  -> attach to an already running debug browser
  *      BROWSER_PATH     -> custom executable
- *      BROWSER_CHANNEL  -> playwright channel (msedge / chrome / chrome-beta ...)
+ *      BROWSER_CHANNEL  -> named browser (msedge / chrome / brave)
  *   2. Windows default browser (HKCU ... UrlAssociations\http\UserChoice ProgId)
  *   3. Fallback probe: msedge -> chrome -> brave standard install paths
  *
@@ -21,17 +21,13 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 import { APP_HOME, createLogger } from '../utils/logger.js';
-import { cdpUrlFor, ensureSharedBrowser } from './broker.js';
+import { cdpUrlFor, ensureSharedBrowser, idleTimeoutMs, readRunInfo, type KeeperTarget } from './broker.js';
+import { withCdp } from './cdp.js';
 import { satisfies, VIEWPORT, type Visibility } from './visibility.js';
 
 const log = createLogger('session');
 
-export interface BrowserTarget {
-  /** Used as the profile directory name. */
-  id: string;
-  label: string;
-  channel?: string;
-  executablePath?: string;
+export interface BrowserTarget extends KeeperTarget {
   cdpUrl?: string;
   source: 'env' | 'default-browser' | 'probe';
 }
@@ -48,6 +44,7 @@ export interface Session {
   browser: Browser;
   context: BrowserContext;
   profileDir: string | null;
+  keeperPid?: number;
   /** Mode the browser is really running in (null: BROWSER_CDP_URL). */
   visibility: Visibility | null;
   newPage(): Promise<Page>;
@@ -92,20 +89,20 @@ const LINUX_PATHS: Record<'msedge' | 'chrome' | 'brave', string[]> = {
   brave: ['/usr/bin/brave-browser'],
 };
 
-function candidatePaths(kind: 'msedge' | 'chrome' | 'brave'): string[] {
+type BrowserKind = keyof typeof WIN_PATHS;
+
+function candidatePaths(kind: BrowserKind): string[] {
   if (process.platform === 'win32') return WIN_PATHS[kind];
   if (process.platform === 'darwin') return MAC_PATHS[kind];
   return LINUX_PATHS[kind];
 }
 
-function findExecutable(kind: 'msedge' | 'chrome' | 'brave'): string | undefined {
-  return candidatePaths(kind).find((p) => {
-    try {
-      return fs.statSync(p).isFile();
-    } catch {
-      return false;
-    }
-  });
+function isFile(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
 }
 
 /** Read Windows default http handler ProgId, e.g. "MSEdgeHTM", "ChromeHTML", "BraveHTML". */
@@ -124,39 +121,48 @@ export function readDefaultBrowserProgId(): string | undefined {
   }
 }
 
-function targetFor(kind: 'msedge' | 'chrome' | 'brave', source: BrowserTarget['source']): BrowserTarget | undefined {
-  const exe = findExecutable(kind);
-  if (kind === 'brave') {
-    return exe ? { id: 'brave', label: 'Brave', executablePath: exe, source } : undefined;
+function targetFor(kind: BrowserKind, source: BrowserTarget['source']): BrowserTarget | undefined {
+  const exe = candidatePaths(kind).find(isFile);
+  const label = { msedge: 'Microsoft Edge', chrome: 'Google Chrome', brave: 'Brave' }[kind];
+  return exe ? { id: kind, label, executablePath: exe, channel: kind, source } : undefined;
+}
+
+/** Avoid returning credentials, debugger tokens or private URL paths in logs and reports. */
+export function displayEndpoint(value: string): string {
+  try {
+    const url = new URL(value);
+    if (url.hostname) return url.protocol + '//' + url.host;
+  } catch {
+    // Keep unrecognized proxy syntax private as well.
   }
-  // For Edge/Chrome prefer the explicit path when we found one (works even when
-  // playwright's channel lookup differs), otherwise fall back to the channel name.
-  const label = kind === 'msedge' ? 'Microsoft Edge' : 'Google Chrome';
-  if (exe) return { id: kind, label, executablePath: exe, channel: kind, source };
-  return undefined;
+  return '(configured)';
 }
 
 export function resolveBrowser(): BrowserTarget {
   const env = process.env;
   if (env.BROWSER_CDP_URL) {
-    return { id: 'cdp', label: `CDP ${env.BROWSER_CDP_URL}`, cdpUrl: env.BROWSER_CDP_URL, source: 'env' };
+    return { id: 'cdp', label: `CDP ${displayEndpoint(env.BROWSER_CDP_URL)}`, cdpUrl: env.BROWSER_CDP_URL, source: 'env' };
   }
   if (env.BROWSER_PATH) {
     const p = env.BROWSER_PATH;
-    if (!fs.existsSync(p)) throw new Error(`BROWSER_PATH does not exist: ${p}`);
+    if (!isFile(p)) throw new Error(`BROWSER_PATH must point to a browser executable: ${p}`);
     const base = path.basename(p).toLowerCase();
     const id = base.includes('msedge') ? 'msedge' : base.includes('brave') ? 'brave' : base.includes('chrome') ? 'chrome' : 'custom';
     return { id, label: `Custom (${p})`, executablePath: p, source: 'env' };
   }
   if (env.BROWSER_CHANNEL) {
-    const ch = env.BROWSER_CHANNEL;
-    const id = ch.replace(/[^a-z0-9-]/gi, '_');
-    return { id, label: `channel:${ch}`, channel: ch, source: 'env' };
+    const ch = env.BROWSER_CHANNEL.trim().toLowerCase();
+    if (ch !== 'msedge' && ch !== 'chrome' && ch !== 'brave') {
+      throw new Error(`Unsupported BROWSER_CHANNEL=${ch}. Choose msedge, chrome or brave, or use BROWSER_PATH for other builds.`);
+    }
+    const target = targetFor(ch, 'env');
+    if (!target) throw new Error(`Cannot find the executable for BROWSER_CHANNEL=${ch}; set BROWSER_PATH.`);
+    return target;
   }
 
   const progId = readDefaultBrowserProgId();
   if (progId) {
-    let kind: 'msedge' | 'chrome' | 'brave' | undefined;
+    let kind: BrowserKind | undefined;
     if (/^MSEdge/i.test(progId)) kind = 'msedge';
     else if (/^Chrome/i.test(progId)) kind = 'chrome';
     else if (/^Brave/i.test(progId)) kind = 'brave';
@@ -178,7 +184,7 @@ export function resolveBrowser(): BrowserTarget {
   );
 }
 
-export function profileDirFor(target: BrowserTarget): string {
+export function profileDirFor(target: KeeperTarget): string {
   return path.join(APP_HOME, 'profiles', target.id);
 }
 
@@ -204,12 +210,12 @@ try {
 } catch (e) {}
 `;
 
-async function minimizeWindow(context: BrowserContext, page: Page): Promise<void> {
+export async function minimizeWindow(context: BrowserContext, page: Page): Promise<void> {
   try {
-    const cdp = await context.newCDPSession(page);
-    const { windowId } = (await cdp.send('Browser.getWindowForTarget')) as { windowId: number };
-    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
-    await cdp.detach().catch(() => undefined);
+    await withCdp(context.newCDPSession(page), async (cdp) => {
+      const { windowId } = await cdp.send('Browser.getWindowForTarget');
+      await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+    });
   } catch (e) {
     log.debug('minimize failed (ignored):', e);
   }
@@ -220,9 +226,7 @@ async function targetIdOf(context: BrowserContext, page: Page): Promise<string |
   const cached = targetIds.get(page);
   if (cached) return cached;
   try {
-    const cdp = await context.newCDPSession(page);
-    const { targetInfo } = (await cdp.send('Target.getTargetInfo')) as { targetInfo: { targetId: string } };
-    await cdp.detach().catch(() => undefined);
+    const { targetInfo } = await withCdp(context.newCDPSession(page), (s) => s.send('Target.getTargetInfo'));
     targetIds.set(page, targetInfo.targetId);
     return targetInfo.targetId;
   } catch {
@@ -240,26 +244,22 @@ async function targetIdOf(context: BrowserContext, page: Page): Promise<string |
  * they would steal the focus from whatever the user is typing in.
  */
 async function openTaskPage(browser: Browser, context: BrowserContext, visibility: Visibility | null): Promise<Page> {
-  try {
-    const cdp = await browser.newBrowserCDPSession();
-    const { targetId } = (await cdp.send('Target.createTarget', {
+  return withCdp(browser.newBrowserCDPSession(), async (cdp) => {
+    const { targetId } = await cdp.send('Target.createTarget', {
       url: 'about:blank',
       newWindow: visibility !== 'minimized',
       background: visibility === 'offscreen',
-    })) as { targetId: string };
-    await cdp.detach().catch(() => undefined);
+    });
     const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
+    while (browser.isConnected() && Date.now() < deadline) {
       for (const p of context.pages()) {
         if ((await targetIdOf(context, p)) === targetId) return p;
       }
       await new Promise((r) => setTimeout(r, 100));
     }
-    throw new Error('new window did not show up');
-  } catch (e) {
-    log.debug('Target.createTarget failed, falling back to a tab', e);
-    return context.newPage();
-  }
+    await cdp.send('Target.closeTarget', { targetId }).catch(() => undefined);
+    throw new Error('New browser window did not show up');
+  });
 }
 
 let usedShared = false;
@@ -273,13 +273,17 @@ export async function openSession(opts: OpenSessionOptions = {}): Promise<Sessio
 
   // Either a browser the user runs themselves (BROWSER_CDP_URL) or the shared bridge browser.
   const shared = !target.cdpUrl;
-  if (shared) usedShared = true;
   const run = target.cdpUrl ? null : await ensureSharedBrowser(target, opts.visibility, opts.heldKeys);
   const visibility = run ? (run.visibility as Visibility) : null;
   const cdpUrl = target.cdpUrl ?? cdpUrlFor(run!);
   log.info(`Browser: ${target.label} [source=${target.source}] visibility=${visibility ?? 'yours (BROWSER_CDP_URL)'}`);
-  const browser: Browser = await chromium.connectOverCDP(cdpUrl, { timeout: 30_000 });
-  const context = browser.contexts()[0] ?? (await browser.newContext());
+  const browser = await chromium.connectOverCDP(cdpUrl, { timeout: 30_000, noDefaults: true });
+  const context = browser.contexts()[0];
+  if (!context) {
+    await browser.close().catch(() => undefined);
+    throw new Error('No default browser context available over CDP');
+  }
+  if (shared) usedShared = true;
   if (shared) await context.addInitScript(STEALTH_INIT).catch(() => undefined);
 
   const mine = new Set<Page>();
@@ -288,31 +292,28 @@ export async function openSession(opts: OpenSessionOptions = {}): Promise<Sessio
     browser,
     context,
     profileDir: shared ? profileDirFor(target) : null,
+    keeperPid: run?.keeperPid,
     visibility,
     newPage: async () => {
       const page = await openTaskPage(browser, context, visibility);
       mine.add(page);
       page.once('close', () => mine.delete(page));
-      if (visibility === 'minimized') await minimizeWindow(context, page);
-      if (visibility === 'headless' || visibility === 'offscreen') await page.setViewportSize({ ...VIEWPORT });
-      return page;
+      try {
+        if (visibility === 'minimized') await minimizeWindow(context, page);
+        if (visibility === 'headless' || visibility === 'offscreen') await page.setViewportSize({ ...VIEWPORT });
+        return page;
+      } catch (error) {
+        await page.close().catch(() => undefined);
+        throw error;
+      }
     },
-    // Close only our own windows, then disconnect. The browser itself stays up for other
-    // processes; the keeper closes it after the idle timeout (or `web-image-bridge stop`).
+    // For connectOverCDP(), Playwright's close() disconnects this client. Never
+    // send the CDP Browser.close command here, which would shut down every client.
     close: async () => {
       for (const p of [...mine]) await p.close().catch(() => undefined);
       await browser.close().catch(() => undefined);
     },
   };
-}
-
-/** Executable for a target (channel-only targets are mapped to known install paths). */
-export function executableFor(target: BrowserTarget): string | undefined {
-  if (target.executablePath) return target.executablePath;
-  const ch = target.channel ?? '';
-  if (ch.startsWith('msedge')) return findExecutable('msedge');
-  if (ch.startsWith('chrome')) return findExecutable('chrome');
-  return undefined;
 }
 
 /**
@@ -327,7 +328,7 @@ export async function launchNativeForLogin(urls: string[]): Promise<{ target: Br
   if (target.cdpUrl) {
     throw new Error('BROWSER_CDP_URL is set: sign in directly in that browser instead of using "login".');
   }
-  const exe = executableFor(target);
+  const exe = target.executablePath;
   if (!exe) throw new Error(`Cannot find the executable for ${target.label}; set BROWSER_PATH.`);
   const profileDir = profileDirFor(target);
   fs.mkdirSync(profileDir, { recursive: true });
@@ -351,25 +352,33 @@ export async function launchNativeForLogin(urls: string[]): Promise<{ target: Br
 // Shared long-lived session (MCP server keeps one browser warm between calls)
 // ---------------------------------------------------------------------------
 
-let shared: { session: Promise<Session>; users: number; idleTimer?: NodeJS.Timeout } | null = null;
-const IDLE_MS = Number(process.env.BROWSER_IDLE_MS || 5 * 60_000);
+let shared: { session: Promise<Session>; connected?: Session; users: number; idleTimer?: NodeJS.Timeout } | null = null;
 
 export async function acquireSharedSession(opts: OpenSessionOptions = {}): Promise<Session> {
-  // An idle connection to a browser in the wrong mode is dropped; openSession then restarts it.
+  // The keeper may already have unpublished this browser for shutdown, before
+  // Playwright emits 'disconnected'. Never reuse that connection for a new task.
   if (shared && shared.users === 0) {
-    const cur = shared;
-    const s = await cur.session.catch(() => null);
-    if (shared === cur && cur.users === 0 && s?.visibility && !satisfies(s.visibility, opts.visibility)) await closeSharedSession();
+    const s = shared.connected;
+    if (
+      !s?.browser.isConnected() ||
+      (s.keeperPid && readRunInfo(s.target.id)?.keeperPid !== s.keeperPid) ||
+      (s.visibility && !satisfies(s.visibility, opts.visibility))
+    ) await closeSharedSession();
   }
   if (!shared) {
     const p = openSession(opts);
     shared = { session: p, users: 0 };
     p.then((s) => {
+      if (shared?.session !== p) return;
+      shared.connected = s;
       const reset = () => {
-        if (shared && shared.session === p) shared = null;
+        if (shared?.session === p) {
+          clearTimeout(shared.idleTimer);
+          shared = null;
+        }
       };
-      s.context.on('close', reset);
-      s.browser.on('disconnected', reset);
+      s.context.once('close', reset);
+      s.browser.once('disconnected', reset);
     }).catch(() => {
       if (shared && shared.session === p) shared = null;
     });
@@ -377,18 +386,19 @@ export async function acquireSharedSession(opts: OpenSessionOptions = {}): Promi
   const cur = shared;
   if (cur.idleTimer) clearTimeout(cur.idleTimer);
   cur.users++;
-  try {
-    return await cur.session;
-  } catch (e) {
-    cur.users--;
-    throw e;
+  const session = await cur.session;
+  if (session.visibility && !satisfies(session.visibility, opts.visibility)) {
+    releaseSharedSession(session);
+    throw new Error(`The shared browser is busy in ${session.visibility} mode; requested ${opts.visibility}`);
   }
+  return session;
 }
 
-export function releaseSharedSession(): void {
+export function releaseSharedSession(session: Session): void {
   const cur = shared;
-  if (!cur) return;
-  cur.users = Math.max(0, cur.users - 1);
+  // A disconnected task may finish after a replacement has already been acquired.
+  if (!cur || cur.connected !== session || cur.users === 0) return;
+  cur.users--;
   if (cur.users === 0) {
     cur.idleTimer = setTimeout(() => {
       if (shared === cur && cur.users === 0) {
@@ -396,7 +406,7 @@ export function releaseSharedSession(): void {
         cur.session.then((s) => s.close()).catch(() => undefined);
         log.info('Disconnected from shared browser after idle timeout');
       }
-    }, IDLE_MS);
+    }, idleTimeoutMs());
     cur.idleTimer.unref?.();
   }
 }

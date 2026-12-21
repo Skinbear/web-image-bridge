@@ -1,0 +1,110 @@
+/* One history entry per submission. Its tiles match the order on the canvas. */
+.history-images {
+  flex: none;
+  display: grid;
+  grid-auto-rows: minmax(0, 1fr);
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.history-images:not([data-count="1"]) {
+  grid-template-columns: repeat(2, 1fr);
+  gap: 2px;
+}
+.history-images[data-count="3"] > :first-child { grid-row: span 2; }
+.history-images .thumb { width: 100%; height: 100%; aspect-ratio: auto; border-radius: 0; }
+.history-images .icon { max-width: 90%; }
+
+/* The frame decides the space available, including in fullscreen and narrow sidebars. */
+.generation {
+  position: absolute;
+  inset: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-content: center;
+}
+.generation-tile {
+  position: relative;
+  flex: none;
+  container-type: size;
+  border-radius: 12px;
+  box-shadow: 0 1px 8px var(--line);
+}
+.drawing, .inspect {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border: 0;
+  border-radius: inherit;
+  padding: 0;
+  background: var(--raised);
+}
+.drawing {
+  color: var(--accent);
+  pointer-events: none;
+  background: linear-gradient(145deg, var(--tint), transparent), var(--raised);
+  outline: 1px solid var(--tint);
+  outline-offset: -1px;
+}
+/* Two moving layers behind the glints. Only transform and opacity animate. */
+.drawing::before, .drawing::after {
+  content: "";
+  position: absolute;
+  inset: -30%;
+  animation: drift 7s ease-in-out var(--delay) infinite alternate;
+}
+.drawing::before {
+  background:
+    radial-gradient(ellipse at 25% 32%, color-mix(in srgb, var(--good) 29%, transparent), transparent 42%),
+    radial-gradient(ellipse at 70% 72%, color-mix(in srgb, var(--accent) 45%, transparent), transparent 44%),
+    radial-gradient(ellipse at 80% 18%, color-mix(in srgb, var(--bad) 18%, transparent), transparent 44%);
+}
+.drawing::after {
+  background: linear-gradient(115deg, transparent 34%, color-mix(in srgb, var(--raised) 46%, transparent), transparent 66%);
+  animation: sheen 4.5s ease-in-out var(--delay) infinite;
+}
+.drawing > * { position: relative; z-index: 1; }
+.sparkles {
+  width: clamp(24px, 20cqmin, 64px);
+  fill: currentColor;
+  filter: drop-shadow(0 0 12px var(--raised));
+}
+.sparkles path {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: glint 2.8s ease-in-out var(--delay) infinite;
+}
+.sparkles path:nth-child(2) { animation-delay: calc(var(--delay) - 0.6s); }
+.sparkles path:nth-child(3) { animation-delay: calc(var(--delay) - 1.2s); }
+@keyframes drift {
+  from { transform: translate(-14%, -9%) rotate(-8deg); }
+  to { transform: translate(14%, 9%) rotate(8deg); }
+}
+@keyframes sheen {
+  from { transform: translateX(-84%); }
+  80%, to { transform: translateX(84%); }
+}
+@keyframes glint {
+  50% { transform: scale(0.65) rotate(12deg); opacity: 0.45; }
+}
+.generation-tile .cancel {
+  position: absolute;
+  inset: 8px 8px auto auto;
+  border-radius: 50%;
+  border-color: transparent;
+  background: color-mix(in srgb, var(--raised) 84%, transparent);
+}
+.inspect { align-content: center; gap: 4px; color: var(--ink-2); }
+.inspect[data-bad] { color: var(--bad); }
+.inspect:hover { outline: 2px solid var(--accent); outline-offset: 1px; }
+.inspect .thumb { position: absolute; inset: 0; aspect-ratio: auto; height: 100%; border-radius: 0; }
+
+/* Keep the zoom label visible alongside the button that returns to a batch. */
+@container app (max-width: 720px) {
+  .canvas .tools { gap: 1px; padding-inline: 8px; }
+  .canvas .tools select { padding-inline: 6px; }
+}

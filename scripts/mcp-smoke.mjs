@@ -24,7 +24,15 @@ const check = (name, ok, info = '') => {
   process.stdout.write(`${ok ? 'PASS' : 'FAIL'}  ${name}${info ? `  — ${info}` : ''}\n`);
 };
 
-const child = spawn(process.execPath, [server], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env } });
+const env = { ...process.env };
+if (!withAuth) {
+  // Even a validation regression must not submit a prompt from a protocol test.
+  delete env.BROWSER_CDP_URL;
+  env.BROWSER_PATH = path.join(root, 'test', 'no-browser-for-mcp-smoke');
+  env.LOG_LEVEL = 'error';
+}
+const child = spawn(process.execPath, [server], { stdio: ['pipe', 'pipe', 'pipe'], env });
+let checkedBrowser;
 let stdoutRaw = '';
 let stderrRaw = '';
 const messages = [];
@@ -38,7 +46,6 @@ child.stdout.on('data', (chunk) => {
   while ((i = buf.indexOf('\n')) >= 0) {
     const line = buf.slice(0, i).replace(/\r$/, '');
     buf = buf.slice(i + 1);
-    if (!line.trim()) continue;
     let msg;
     try {
       msg = JSON.parse(line);
@@ -47,7 +54,7 @@ child.stdout.on('data', (chunk) => {
       continue;
     }
     messages.push(msg);
-    if (msg.id !== undefined && waiters.has(msg.id)) {
+    if (msg?.id !== undefined && waiters.has(msg.id)) {
       waiters.get(msg.id)(msg);
       waiters.delete(msg.id);
     }
@@ -55,7 +62,7 @@ child.stdout.on('data', (chunk) => {
 });
 child.stderr.setEncoding('utf-8');
 child.stderr.on('data', (c) => (stderrRaw += c));
-const exited = new Promise((r) => child.on('exit', (code, signal) => r({ code, signal })));
+const exited = new Promise((r) => child.on('close', (code, signal) => r({ code, signal })));
 
 const send = (obj) => child.stdin.write(JSON.stringify(obj) + '\n');
 const request = (id, method, params, timeoutMs = 15_000) =>
@@ -85,25 +92,34 @@ try {
   const list = await request(2, 'tools/list', {});
   const tools = list.result?.tools ?? [];
   const names = tools.map((t) => t.name).sort();
-  check('exactly two tools', JSON.stringify(names) === JSON.stringify(['check_web_image_auth', 'generate_web_image']), names.join(', '));
+  check('exactly the expected tools', JSON.stringify(names) === JSON.stringify(['check_web_image_auth', 'generate_web_image', 'query_web_image_studio', 'update_web_image_studio']), names.join(', '));
 
   const gen = tools.find((t) => t.name === 'generate_web_image');
   const gp = gen?.inputSchema?.properties ?? {};
-  const expected = ['provider', 'allow_fallback', 'prompt', 'output_dir', 'filename', 'reference_images', 'aspect_ratio', 'mode', 'timeout_ms', 'polish_prompt', 'return_preview'];
-  check('generate_web_image has all parameters', expected.every((k) => k in gp), Object.keys(gp).join(', '));
+  const expected = ['provider', 'allow_fallback', 'prompt', 'output_dir', 'filename', 'reference_images', 'aspect_ratio', 'mode', 'timeout_ms', 'return_preview'];
+  check('generate_web_image has exactly the expected parameters', Object.keys(gp).length === expected.length && expected.every((k) => k in gp), Object.keys(gp).join(', '));
   check('generate_web_image requires only prompt', JSON.stringify(gen?.inputSchema?.required ?? []) === JSON.stringify(['prompt']), JSON.stringify(gen?.inputSchema?.required));
   check('provider enum = auto | chatgpt | gemini, default auto', JSON.stringify(gp.provider?.enum) === JSON.stringify(['auto', 'chatgpt', 'gemini']) && gp.provider?.default === 'auto');
-  check('allow_fallback is a boolean, default true', gp.allow_fallback?.type === 'boolean' && gp.allow_fallback?.default === true);
+  check('allow_fallback is an optional boolean: the saved setting applies when it is left out', gp.allow_fallback?.type === 'boolean' && gp.allow_fallback?.default === undefined);
   check('aspect_ratio has a W:H pattern', typeof gp.aspect_ratio?.pattern === 'string');
   check('timeout_ms bounded 30000..900000', gp.timeout_ms?.minimum === 30000 && gp.timeout_ms?.maximum === 900000);
   check('reference_images is a string array', gp.reference_images?.type === 'array' && gp.reference_images?.items?.type === 'string');
   const op = gen?.outputSchema?.properties ?? {};
   check('generate_web_image declares outputSchema with routing fields', ['savedFiles', 'actualProvider', 'attemptedProviders', 'fallbackReason'].every((k) => k in op));
+  check('generate_web_image returns ready-made markdown', 'markdown' in op && /markdown[^。]*原样粘贴/.test(gen?.description ?? ''));
+  check('generate_web_image states how to write the prompt', /提示词润色：已(开启|关闭)。/.test(gen?.description ?? ''));
   check('descriptions are bilingual', /[\u4e00-\u9fff]/.test(gen?.description ?? '') && /[A-Za-z]{4,}/.test(gen?.description ?? ''));
 
   const auth = tools.find((t) => t.name === 'check_web_image_auth');
   check('check_web_image_auth provider enum = gemini | chatgpt | all', JSON.stringify(auth?.inputSchema?.properties?.provider?.enum) === JSON.stringify(['gemini', 'chatgpt', 'all']));
   check('check_web_image_auth has no required params', !(auth?.inputSchema?.required ?? []).length);
+
+  // The page in Claude names these tools; it may only look without asking the user when a tool is marked read-only.
+  const query = tools.find((t) => t.name === 'query_web_image_studio');
+  const update = tools.find((t) => t.name === 'update_web_image_studio');
+  const ops = (tool) => tool?.inputSchema?.properties?.op?.enum ?? [];
+  check('query_web_image_studio only reads', query?.annotations?.readOnlyHint === true && JSON.stringify(ops(query)) === JSON.stringify(['state', 'list_images', 'check_login', 'list_models', 'check_update', 'images']), ops(query).join(', '));
+  check('update_web_image_studio is marked as changing things', update?.annotations?.readOnlyHint === false && ['generate', 'delete_images', 'save_settings', 'login', 'logout', 'update'].every((op) => ops(update).includes(op)), ops(update).join(', '));
 
   // 3. invalid arguments are rejected before any browser work
   const t0 = Date.now();
@@ -118,6 +134,21 @@ try {
     (bad.error?.message ?? bad.result?.content?.[0]?.text ?? '').split('\n')[0].slice(0, 120),
   );
 
+  // Check individual arguments with browser startup disabled.
+  if (!withAuth) {
+    for (const [id, field, args] of [
+      [5, 'prompt', { prompt: '   ' }],
+      [6, 'aspect_ratio', { prompt: 'x', aspect_ratio: '0:3' }],
+      [7, 'reference_images', { prompt: 'x', reference_images: [path.join(root, 'package.json')] }],
+      [8, 'output_dir', { prompt: 'x', output_dir: path.join(root, 'package.json') }],
+    ]) {
+      const reply = await request(id, 'tools/call', { name: 'generate_web_image', arguments: args });
+      const message = reply.error?.message ?? reply.result?.content?.[0]?.text ?? '';
+      const schemaError = (reply.error?.code === -32602 || message.startsWith('MCP error -32602')) && message.includes(field);
+      const ok = schemaError || (reply.result?.isError && message.startsWith('[INVALID_INPUT]'));
+      check('rejects invalid ' + field + ' before starting a browser', !!ok, ok ? '' : JSON.stringify(reply).slice(0, 450));
+    }
+  }
   // 4. optional real auth check
   if (withAuth) {
     const res = await request(4, 'tools/call', { name: 'check_web_image_auth', arguments: { provider: 'all' } }, 150_000);
@@ -129,7 +160,10 @@ try {
       /* error text */
     }
     check('check_web_image_auth returns a report', !!report && !res.result?.isError, report ? report.summary : text.split('\n')[0]);
-    if (report) process.stdout.write(`      status: ${JSON.stringify(report.status)}  browser: ${report.browser?.name}  profile: ${report.profileDir}\n`);
+    if (report) {
+      if (report.profileDir) checkedBrowser = report.browser?.id;
+      process.stdout.write(`      status: ${JSON.stringify(report.status)}  browser: ${report.browser?.name}  profile: ${report.profileDir}\n`);
+    }
   }
 } catch (e) {
   failed = true;
@@ -143,11 +177,11 @@ check('server exits by itself after stdin closes', exit !== null && exit.code ==
 if (exit === null) child.kill();
 
 // 6. stdout hygiene
-const invalid = messages.filter((m) => m.invalid !== undefined || m.jsonrpc !== '2.0');
-check('stdout carries only JSON-RPC 2.0 lines', invalid.length === 0 && buf.trim() === '', invalid.length ? `noise: ${JSON.stringify(invalid[0]).slice(0, 120)}` : `${messages.length} messages, ${stdoutRaw.length} bytes`);
+const invalid = messages.filter((m) => m?.jsonrpc !== '2.0');
+check('stdout carries only JSON-RPC 2.0 lines', invalid.length === 0 && buf === '', invalid.length ? `noise: ${JSON.stringify(invalid[0]).slice(0, 120)}` : `${messages.length} messages, ${Buffer.byteLength(stdoutRaw)} bytes`);
 
-if (withAuth) {
-  const runFile = path.join(os.homedir(), '.web-image-bridge', 'run', 'browser-msedge.json');
+if (checkedBrowser) {
+  const runFile = path.join(os.homedir(), '.web-image-bridge', 'run', 'browser-' + checkedBrowser + '.json');
   await new Promise((r) => setTimeout(r, 1500));
   process.stdout.write(`      shared browser after shutdown: ${fs.existsSync(runFile) ? 'still running (another task holds a lock, or keeper will close it when idle)' : 'closed'}\n`);
 }

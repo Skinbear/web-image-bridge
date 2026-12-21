@@ -1,0 +1,182 @@
+import './setup.js';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { describeError } from '../src/errors.js';
+import { selectorGroups, selectorsFor } from '../src/providers/config.js';
+import { displayEndpoint } from '../src/browser/session.js';
+import { normalizeOptions } from '../src/runner.js';
+import { detectImageExt, imageMarkdown, ImageSaver, imageSize, sanitizeBaseName } from '../src/utils/image.js';
+import { InvalidInputError } from '../src/utils/input.js';
+import { readJson } from '../src/utils/json.js';
+import { readSettings, saveSettings } from '../src/utils/settings.js';
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-io-'));
+after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+function png(byte = 0) {
+  const bytes = Buffer.alloc(4096, byte);
+  Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(bytes);
+  bytes.writeUInt32BE(1024, 16);
+  bytes.writeUInt32BE(768, 20);
+  return bytes;
+}
+
+test('saving never replaces another task’s image and metadata follows successful, distinct writes', () => {
+  const a = new ImageSaver(dir, 'chatgpt', 'test', 'name.jpg');
+  const b = new ImageSaver(dir, 'gemini', 'test', 'name.png');
+  const saved = a.save(png())!;
+  assert.equal(saved, path.join(dir, 'name.png'));
+  assert.equal(b.save(png(1)), path.join(dir, 'name-1.png'));
+  assert.equal(a.save(png()), null);
+  assert.deepEqual(a.images, [{ path: saved, width: 1024, height: 768, bytes: 4096 }]);
+  assert.equal(a.save(png(2)), path.join(dir, 'name_2.png'));
+  assert.deepEqual(fs.readFileSync(saved), png());
+});
+
+test('a failed write can be retried without marking the bytes as saved', () => {
+  const folder = path.join(dir, 'retry');
+  const saver = new ImageSaver(folder, 'gemini', 'test', 'ok');
+  fs.rmdirSync(folder);
+  assert.throws(() => saver.save(png()), /ENOENT/);
+  fs.mkdirSync(folder);
+  assert.equal(saver.save(png()), path.join(folder, 'ok.png'));
+  assert.equal(saver.images.length, 1);
+});
+
+test('reserved names, invalid signatures and incomplete headers', () => {
+  assert.equal(sanitizeBaseName('CON.txt.png'), '_CON.txt');
+  assert.equal(sanitizeBaseName('..LPT1.jpg'), '_LPT1');
+  assert.equal(sanitizeBaseName('test...'), 'test');
+  assert.equal(sanitizeBaseName('a'.repeat(79) + '🌷'), 'a'.repeat(79));
+  assert.equal(detectImageExt(Buffer.from('GIF is merely text')), null);
+  assert.equal(detectImageExt(Buffer.from('0000ftypheic')), 'heic');
+  assert.equal(detectImageExt(Buffer.from('0000ftypavif')), 'avif');
+  assert.equal(imageSize(png().subarray(0, 18)), null);
+});
+
+test('Markdown for a saved image points at the file, whatever is in its name', () => {
+  for (const name of ['a.png', '_my cat (2).png', '100%25 #1.png', '橘猫 & co.png']) {
+    const file = path.join(dir, name);
+    const address = /^!\[一只 猫\]\(<([^<>\n]+)>\)$/.exec(imageMarkdown(file, ' 一只\n[猫] '))?.[1];
+    assert.ok(address && !address.includes('#'), name);
+    // DeepSeek Harness cuts at "#" and then decodes. "/D:/…" would be a different, missing file.
+    assert.equal(path.normalize(decodeURIComponent(address)), file);
+    if (path.sep === '\\') assert.match(address, /^[A-Za-z]:\/[^\\]+$/);
+  }
+  assert.match(imageMarkdown(path.join(dir, 'cover.png'), '**'), /^!\[cover\]/);
+  assert.equal(imageMarkdown(path.join(dir, 'a.png'), '😀'.repeat(60)).split(']')[0], '![' + '😀'.repeat(40));
+});
+
+test('CLI and MCP share input checks before launching the browser', () => {
+  const base = { prompt: ' a cat ', outputDir: dir };
+  const note = path.join(dir, 'text.png');
+  const ref = path.join(dir, 'small.png');
+  fs.writeFileSync(note, 'not an image', 'utf-8');
+  fs.writeFileSync(ref, png().subarray(0, 512));
+  for (const invalid of [
+    { prompt: '  ' }, { aspectRatio: '0:3' }, { aspectRatio: '1:0' }, { aspectRatio: '16/9' },
+    { timeoutMs: Infinity }, { timeoutMs: NaN }, { timeoutMs: 0 }, { timeoutMs: 1.5 },
+    { referenceImages: [ref, note] }, { referenceImages: [dir] }, { referenceImages: [path.join(dir, 'missing')] },
+    { outputDir: note }, { outputDir: path.join(note, 'nested') },
+  ]) {
+    assert.throws(() => normalizeOptions({ ...base, ...invalid }), (e) =>
+      e instanceof InvalidInputError && describeError(e).code === 'INVALID_INPUT');
+  }
+  const opts = normalizeOptions({ ...base, aspectRatio: '16:9', referenceImages: [ref] });
+  assert.equal(opts.timeoutMs, undefined, 'provider generateMs controls the default');
+  assert.equal(opts.prompt, 'a cat');
+  assert.deepEqual(opts.referenceImages, [ref]);
+  assert.equal(normalizeOptions({ ...base, timeoutMs: 123456 }).timeoutMs, 123456);
+});
+
+test('concurrent config changes preserve unrelated keys and refuse to overwrite damaged settings', async () => {
+  const file = path.join(dir, 'settings.json');
+  fs.writeFileSync(file, '\uFEFF{"unknown":42}', 'utf-8');
+  await Promise.all([saveSettings({ promptPolish: true }, file), saveSettings({ preferredProvider: 'gemini' }, file)]);
+  assert.deepEqual(readJson(file), { unknown: 42, promptPolish: true, preferredProvider: 'gemini' });
+  for (const text of ['{', '[]', 'null']) {
+    fs.writeFileSync(file, text, 'utf-8');
+    assert.deepEqual(readSettings(file), {});
+    await assert.rejects(saveSettings({ promptPolish: false }, file), InvalidInputError);
+    assert.equal(fs.readFileSync(file, 'utf-8'), text);
+  }
+});
+
+test('an asynchronous log-file open error never crashes a task or writes to stdout', () => {
+  const script = [
+    "import os from 'node:os'; import fs from 'node:fs'; import path from 'node:path';",
+    'os.homedir = () => process.argv[1];',
+    "const { APP_HOME, createLogger } = await import('./src/utils/logger.ts');",
+    "fs.mkdirSync(path.join(APP_HOME, 'logs', new Date().toISOString().slice(0, 10) + '.log'), { recursive: true });",
+    "createLogger('test').error('still works');",
+  ].join('\n');
+  const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, dir], { encoding: 'utf-8' });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout, '');
+  assert.match(child.stderr, /still works/);
+});
+
+test('reports hide proxy credentials, endpoint paths and debugger tokens', () => {
+  assert.equal(displayEndpoint('wss://user:secret@localhost:9000/private?token=123'), 'wss://localhost:9000');
+  assert.equal(displayEndpoint('http://127.0.0.1:7890'), 'http://127.0.0.1:7890');
+  assert.equal(displayEndpoint('secret'), '(configured)');
+});
+
+test('login preserves a failed native launch exit code and never claims the session was saved', () => {
+  const script = [
+    "import os from 'node:os'; import cp from 'node:child_process';",
+    "import { syncBuiltinESMExports } from 'node:module'; import { EventEmitter } from 'node:events';",
+    'const home = process.argv[1]; os.homedir = () => home;',
+    "process.argv = [process.execPath, 'cli', 'login', '-P', 'gemini'];",
+    'const spawn = cp.spawn;',
+    'cp.spawn = (cmd, args, options) => {',
+    '  if (cmd !== process.env.BROWSER_PATH) return spawn(cmd, args, options);',
+    '  const child = new EventEmitter();',
+    "  setImmediate(() => child.emit('exit', 1));",
+    '  return child;',
+    '};',
+    'syncBuiltinESMExports();',
+    "await import('./src/cli.ts');",
+  ].join('\n');
+  const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, dir], {
+    encoding: 'utf-8', timeout: 10_000, windowsHide: true,
+    env: { ...process.env, BROWSER_CDP_URL: '', BROWSER_PATH: path.resolve('package.json') },
+  });
+  assert.equal(child.status, 1, child.stderr);
+  assert.match(child.stdout, /browser exited early/);
+  assert.doesNotMatch(child.stdout, /Session saved/);
+});
+
+test('inspect covers nested controls and excludes regexes and strategy names', () => {
+  const groups = new Map(selectorGroups(selectorsFor('gemini')));
+  for (const name of ['downloadSteps[0]', 'downloadSteps[1]', 'uploadSteps[0]', 'aspectRatioControl.openButton', 'modeSwitch.openButton']) {
+    assert.ok(groups.has(name), name);
+  }
+  for (const name of ['captchaTitlePatterns', 'quotaExceededTexts', 'uploadStrategy', 'fullSizeUrlRewrite']) assert.ok(!groups.has(name));
+});
+
+test('custom selectors support a single provider and report invalid fields by path', () => {
+  const defaults = selectorsFor('chatgpt');
+  try {
+    const file = path.join(dir, 'custom.json');
+    fs.writeFileSync(file, '\uFEFF' + JSON.stringify({ chatgpt: { ...defaults, timeouts: { ...defaults.timeouts, generateMs: 32100 } } }), 'utf-8');
+    process.env.WIB_SELECTORS = file;
+    assert.equal(selectorsFor('chatgpt').timeouts.generateMs, 32100);
+    assert.throws(() => selectorsFor('gemini'), /gemini/);
+    for (const [key, patch, error] of [
+      ['regex', { quotaExceededTexts: ['['] }, /chatgpt\.quotaExceededTexts\.0/],
+      ['timing', { timeouts: { ...defaults.timeouts, pollMs: 0 } }, /chatgpt\.timeouts\.pollMs/],
+      ['prompt', { promptInput: [] }, /chatgpt\.promptInput/],
+    ] as const) {
+      process.env.WIB_SELECTORS = path.join(dir, key + '.json');
+      fs.writeFileSync(process.env.WIB_SELECTORS, JSON.stringify({ chatgpt: { ...defaults, ...patch } }), 'utf-8');
+      assert.throws(() => selectorsFor('chatgpt'), error);
+    }
+  } finally {
+    delete process.env.WIB_SELECTORS;
+  }
+});

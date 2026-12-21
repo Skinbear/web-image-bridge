@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { describeError, formatErrorReport } from '../src/errors.js';
-import { ProviderError, type GenerateResult, type ProviderErrorCode, type ProviderName } from '../src/providers/base.js';
+import { ProviderError, type GenerateResult, type ProviderErrorCode, type ProviderName } from '../src/providers/types.js';
 import { FileQuotaStore, type QuotaEntry, type QuotaStore } from '../src/providers/quota-state.js';
 import { providerOrder, RouteError, routeGenerate, type RouteRequest } from '../src/providers/router.js';
 
@@ -13,8 +13,8 @@ type Outcome = 'ok' | ProviderErrorCode | { code: ProviderErrorCode; retryHint?:
 
 class MemoryStore implements QuotaStore {
   constructor(readonly state: Partial<Record<ProviderName, QuotaEntry>> = {}) {}
-  get(p: ProviderName) {
-    return this.state[p];
+  read() {
+    return { ...this.state };
   }
   mark(p: ProviderName, e: QuotaEntry) {
     this.state[p] = e;
@@ -34,7 +34,10 @@ function setup(outcomes: Record<ProviderName, Outcome>, state: Partial<Record<Pr
   const run = async (p: ProviderName): Promise<GenerateResult> => {
     calls.push(p);
     const o = outcomes[p];
-    if (o === 'ok') return { provider: p, savedFiles: [`C:\\out\\${p}.png`], durationMs: 1 };
+    if (o === 'ok') {
+      const file = path.join(os.tmpdir(), p + '.png');
+      return { provider: p, savedFiles: [file], images: [{ path: file, width: 512, height: 512, bytes: 4096 }], durationMs: 1 };
+    }
     if (o instanceof Error) throw o;
     const { code, retryHint } = typeof o === 'string' ? { code: o, retryHint: undefined } : o;
     throw new ProviderError(code, `${p}: ${code}`, undefined, retryHint);
@@ -217,21 +220,36 @@ describe('quota cooldown', () => {
     assert.equal(r.actualProvider, 'chatgpt');
   });
 
-  it('the state file survives a round trip and garbage', () => {
+  it('uses one snapshot even if another process clears a cooldown while routing', async () => {
+    const store = new MemoryStore({ chatgpt: minutesAgo(1) });
+    let reads = 0;
+    store.read = () => (++reads === 1 ? { ...store.state } : {});
+    const result = await routeGenerate({}, {
+      quota: store, now: () => NOW,
+      run: async (provider) => ({ provider, savedFiles: [], images: [], durationMs: 0 }),
+    });
+    assert.equal(result.actualProvider, 'gemini');
+    assert.match(result.fallbackReason ?? '', /冷却期/);
+    assert.equal(reads, 1);
+  });
+
+  it('the state file survives concurrent updates, a BOM and garbage', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-quota-'));
     try {
       const file = path.join(dir, 'quota-state.json');
       const store = new FileQuotaStore(file);
-      assert.equal(store.get('chatgpt'), undefined);
-      store.mark('chatgpt', minutesAgo(1));
-      store.mark('gemini', minutesAgo(2));
-      store.clear('chatgpt');
-      assert.equal(new FileQuotaStore(file).get('chatgpt'), undefined);
-      assert.deepEqual(new FileQuotaStore(file).get('gemini'), minutesAgo(2));
+      assert.deepEqual(store.read(), {});
+      await Promise.all([store.mark('chatgpt', minutesAgo(1)), new FileQuotaStore(file).mark('gemini', minutesAgo(2))]);
+      assert.deepEqual(store.read(), { chatgpt: minutesAgo(1), gemini: minutesAgo(2) });
+      await store.clear('chatgpt');
+      assert.deepEqual(new FileQuotaStore(file).read(), { gemini: minutesAgo(2) });
+      fs.writeFileSync(file, '\uFEFF' + JSON.stringify({ chatgpt: { exceededAt: 1 }, gemini: { ...minutesAgo(2), retryHint: {} } }), 'utf-8');
+      assert.deepEqual(store.read(), { gemini: minutesAgo(2) });
       fs.writeFileSync(file, '{broken', 'utf-8');
-      assert.equal(store.get('gemini'), undefined);
-      store.mark('gemini', minutesAgo(0));
-      assert.ok(store.get('gemini'));
+      assert.deepEqual(store.read(), {});
+      await store.mark('gemini', minutesAgo(0));
+      assert.ok(store.read().gemini);
+      assert.deepEqual(fs.readdirSync(dir), ['quota-state.json']);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

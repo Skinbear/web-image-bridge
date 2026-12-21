@@ -1,0 +1,309 @@
+/** The middle of the workbench: a batch in progress or a single picture to inspect. */
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import type { ImageView, Job, JobStage } from '../studio/types.js';
+import { ago, CHANNEL, hints, isActive, useApp, useReady } from './app.js';
+import { Button, Empty, Icon, Thumb, useImage } from './parts.js';
+
+type Zoom = 'fit' | number;
+const STEPS = [0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4];
+const GROUNDS = [['checker', '棋盘格'], ['white', '白色'], ['black', '黑色']] as const;
+const VIEW_KEY = 'web-image-studio:canvas';
+
+interface View {
+  ground: string;
+  thirds: boolean;
+}
+function useView(): [View, (v: Partial<View>) => void] {
+  const [view, setView] = useState<View>(() => {
+    try {
+      return { ground: 'checker', thirds: false, ...JSON.parse(localStorage.getItem(VIEW_KEY) ?? '{}') };
+    } catch {
+      return { ground: 'checker', thirds: false };
+    }
+  });
+  return [view, (change) => {
+    const next = { ...view, ...change };
+    setView(next);
+    try {
+      localStorage.setItem(VIEW_KEY, JSON.stringify(next));
+    } catch {
+      /* only for this visit */
+    }
+  }];
+}
+
+/** Zoom, move and judge one picture. */
+function Picture({ image, zoom, onZoom, onScale, view }: {
+  image: ImageView; zoom: Zoom; onZoom: (z: Zoom) => void; onScale: (scale: number) => void; view: View;
+}) {
+  const url = useImage(image, 'full');
+  const small = useImage(image, 'thumb');
+  const stage = useRef<HTMLDivElement>(null);
+  const picture = useRef<HTMLDivElement>(null);
+  const [room, setRoom] = useState({ w: 0, h: 0 });
+  const [loaded, setLoaded] = useState<{ url: string; w: number; h: number } | null>(null);
+  const [broken, setBroken] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    // The frame around the scrolling stage: scroll bars must not change the measure.
+    const frame = stage.current!.parentElement!;
+    const observer = new ResizeObserver(() => setRoom({ w: frame.clientWidth - 32, h: frame.clientHeight - 32 }));
+    observer.observe(frame);
+    return () => observer.disconnect();
+  }, []);
+
+  const size = image.width && image.height ? { w: image.width, h: image.height } : loaded?.url === url ? loaded : null;
+  const fit = size ? Math.max(0.01, Math.min(1, room.w / size.w, room.h / size.h)) : 1;
+  const scale = zoom === 'fit' ? fit : zoom;
+  // Report the scale only. An effect that also handed the zoom back would undo a zoom that came in
+  // before it ran, and the two would then overwrite each other for ever: the page freezes.
+  useEffect(() => onScale(scale), [scale]);
+  // A quick turn of the wheel sends several events before the next drawing: each one builds on the last.
+  const target = useRef(scale);
+  target.current = scale;
+
+  /** Which point of the picture is at (x, y) of the window. */
+  const pointAt = (x: number, y: number) => {
+    const p = picture.current!.getBoundingClientRect();
+    return { x, y, fx: (x - p.left) / p.width, fy: (y - p.top) / p.height };
+  };
+  const middle = () => {
+    const s = stage.current!.getBoundingClientRect();
+    return { x: s.left + s.width / 2, y: s.top + s.height / 2 };
+  };
+  // Zooming keeps the point under the pointer, or in the middle, where it is.
+  const pointer = useRef<ReturnType<typeof pointAt> | null>(null);
+  const seen = useRef({ fx: 0.5, fy: 0.5 });
+  useLayoutEffect(() => {
+    if (!picture.current) return;
+    const a = pointer.current ?? { ...middle(), ...seen.current };
+    pointer.current = null;
+    const p = picture.current.getBoundingClientRect();
+    stage.current!.scrollBy(p.left + a.fx * p.width - a.x, p.top + a.fy * p.height - a.y);
+  }, [scale]);
+  function wheel(e: WheelEvent) {
+    if ((!e.ctrlKey && !e.metaKey) || !picture.current) return;
+    e.preventDefault();
+    target.current = Math.min(4, Math.max(Math.min(0.1, fit), target.current * Math.exp(-e.deltaY / 400)));
+    pointer.current = pointAt(e.clientX, e.clientY);
+    onZoom(target.current);
+  }
+  function drag(e: PointerEvent) {
+    const el = stage.current!;
+    if (e.button || e.pointerType === 'touch' || (el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight)) return;
+    e.preventDefault();
+    const start = { x: e.clientX + el.scrollLeft, y: e.clientY + el.scrollTop };
+    const move = (m: PointerEvent) => el.scrollTo(start.x - m.clientX, start.y - m.clientY);
+    el.setPointerCapture(e.pointerId);
+    el.addEventListener('pointermove', move);
+    el.addEventListener('lostpointercapture', () => el.removeEventListener('pointermove', move), { once: true });
+  }
+
+  const lost = image.missing || url === null || (url && broken === url);
+  return (
+    <div class="stage" ref={stage} data-free={zoom !== 'fit' || undefined} onWheel={wheel} onPointerDown={drag} onScroll={() => picture.current && (seen.current = pointAt(middle().x, middle().y))} onDblClick={() => onZoom(zoom === 'fit' ? 1 : 'fit')}>
+      {lost
+        ? <Empty icon="alert" title={image.missing ? '找不到这张图片的文件' : '这张图片暂时无法显示'}><p>{image.missing ? '它可能已被移动、改名或删除。' : '稍后再点一次试试。'}</p></Empty>
+        : (
+          <div class="picture" ref={picture} data-wait={!loaded || loaded.url !== url || undefined} style={size ? { width: `${size.w * scale}px`, height: `${size.h * scale}px` } : undefined}>
+            {small && loaded?.url !== url && <img class="before" src={small} alt="" />}
+            {url && <img src={url} alt={image.prompt ?? image.name} draggable={false} onError={() => setBroken(url)}
+              onLoad={(e) => setLoaded({ url, w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })} />}
+            {view.thirds && <span class="thirds" />}
+          </div>
+        )}
+    </div>
+  );
+}
+
+function ImageActions({ image, job }: { image: ImageView; job?: Job }) {
+  const app = useApp();
+  const { prompt } = image;
+  return (
+    <div class="image-bar">
+      <div class="about">
+        <strong title={image.name}>{image.name}</strong>
+        <small>{[image.width && image.height ? `${image.width} × ${image.height}` : '', image.provider ? CHANNEL[image.provider] : '导入', ago(image.createdAt)].filter(Boolean).join(' · ')}</small>
+      </div>
+      <Button icon="star" filled={image.favorite} pressed={!!image.favorite} label={image.favorite ? '取消收藏' : '收藏'} look="plain" onClick={() => void app.update([image], { favorite: !image.favorite }, image.favorite ? '已取消收藏' : '已加入收藏')} />
+      <Button icon="reference" label="设为参考图" look="plain" onClick={() => app.addReferences([image])} />
+      {prompt && <Button icon="again" label="沿用这张图的提示词和参数" look="plain" onClick={() => void app.reuse(job?.request ?? { ...image, prompt })} />}
+      {prompt && <Button icon="copy" label="复制提示词" look="plain" onClick={() => void app.copy(prompt)} />}
+      {app.host.download && !image.missing && <a class="button plain round" href={app.host.download(image)} download title="下载" aria-label="下载"><Icon name="download" /></a>}
+      <Button icon="folder" label="打开所在文件夹" look="plain" onClick={() => void app.run('open', { target: 'image', id: image.id })} />
+      <Button icon="trash" label="删除" look="plain" onClick={() => void app.remove([image])} />
+    </div>
+  );
+}
+
+const STAGES: Record<JobStage, string> = {
+  queued: '排队中', opening: '打开网页', uploading: '上传参考图', typing: '填写提示词', drawing: '正在生成', saving: '保存图片',
+};
+
+/** Try each column count so e.g. two portraits can sit side by side and two landscapes can stack. */
+function tileSize(width: number, height: number, count: number, ratio: number, gap: number) {
+  let w = 0;
+  for (let columns = 1; columns <= count; columns++) {
+    const rows = Math.ceil(count / columns);
+    w = Math.max(w, Math.min((width + gap) / columns - gap, ((height + gap) / rows - gap) * ratio));
+  }
+  // Leave room for the cancel button, even for extreme custom ratios.
+  return { width: `${Math.max(60, Math.floor(w))}px`, height: `${Math.max(60, Math.floor(w / ratio))}px` };
+}
+
+function Generation({ jobs, thirds }: { jobs: Job[]; thirds: boolean }) {
+  const { state, run, show } = useReady();
+  const grid = useRef<HTMLDivElement>(null);
+  const [room, setRoom] = useState({ w: 0, h: 0 });
+  useLayoutEffect(() => {
+    const box = grid.current!;
+    const measure = () => setRoom({ w: box.clientWidth, h: box.clientHeight });
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, []);
+  const [x, y] = (jobs[0].request.aspectRatio ?? '1:1').split(':').map(Number);
+  const gap = 12;
+  const size = tileSize(room.w, room.h, jobs.length, x / y, gap);
+  return (
+    <div ref={grid} class="generation" style={{ gap: `${gap}px` }}>
+      {jobs.map((job, i) => {
+        const label = `第 ${i + 1} 张`;
+        const image = state.images[job.images[0]];
+        const failed = job.status === 'failed';
+        const reason = failed ? '生成失败' : job.status === 'canceled' ? '已取消' : '图片已移除';
+        return (
+          <div class="generation-tile" key={job.id} style={{ ...size, '--delay': `${-i * 1.3}s` }}>
+            {isActive(job) ? <>
+              <div class="drawing" role="status" aria-label={`${label}，${STAGES[job.stage ?? 'drawing']}`}>
+                {job.status === 'queued' ? <Icon name="clock" size={28} /> : (
+                  <svg class="sparkles" viewBox="0 0 48 48" aria-hidden="true">
+                    <path d="M20 8Q22 25 38 27Q22 29 20 46Q18 29 2 27Q18 25 20 8Z" />
+                    <path d="M36 1Q37 10 46 11Q37 12 36 21Q35 12 26 11Q35 10 36 1Z" />
+                    <path d="M39 32Q40 37 45 38Q40 39 39 44Q38 39 33 38Q38 37 39 32Z" />
+                  </svg>
+                )}
+              </div>
+              <Button class="cancel" label={jobs.length === 1 ? '取消任务' : `取消${label}`} icon="close" onClick={() => void run('cancel_job', { id: job.id })} />
+            </> : (
+              <button type="button" class="inspect" data-bad={failed || undefined} aria-label={image ? `查看${label}` : `${label}，${reason}，查看详情`}
+                onClick={() => show({ job: job.id, index: 0, detail: true })}>
+                {image ? <Thumb image={image} contain /> : <><Icon name={failed ? 'alert' : 'close'} />{reason}</>}
+              </button>
+            )}
+            {thirds && (image || isActive(job)) && <span class="thirds" />}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function Failure({ job }: { job: Job }) {
+  const app = useReady();
+  const { error } = job;
+  const busy = app.state.channels.some((c) => c.busy);
+  const signIn = /AUTH|CAPTCHA|UNAVAILABLE/.test(error?.code ?? '') ? app.state.channels.filter((c) => c.enabled && ['logged_out', 'captcha_required'].includes(c.login)) : [];
+  return (
+    <div class="card job" data-bad={job.status === 'failed' || undefined}>
+      <h2>{job.status === 'canceled' ? '任务已取消' : '没有生成图片'}</h2>
+      {error && <p>{error.reason}</p>}
+      {error?.platforms && <ul>{error.platforms.map((p) => <li key={p}>{p}</li>)}</ul>}
+      {error && hints(error.recovery).map((r) => <p class="note" key={r}>{r}</p>)}
+      <p class="quote">{job.request.prompt}</p>
+      <div class="row">
+        {signIn.map((c) => <Button key={c.id} icon="login" look="primary" disabled={busy} onClick={() => void app.login(c.id)}>{c.login === 'captcha_required' ? `去 ${c.label} 完成验证` : `登录 ${c.label}`}</Button>)}
+        <Button icon="again" onClick={() => void app.generate(job.request)}>再试一次</Button>
+        <Button icon="edit" onClick={() => void app.reuse(job.request)}>修改后再试</Button>
+      </div>
+    </div>
+  );
+}
+
+export function Canvas({ image, job, index, overview, canGoBack }: {
+  image?: ImageView; job?: Job; index: number; overview?: Job[]; canGoBack: boolean;
+}) {
+  const app = useReady();
+  const [view, setView] = useView();
+  const [zoom, setZoom] = useState<Zoom>('fit');
+  const [scale, setScale] = useState(1);
+  const frame = useRef<HTMLElement>(null);
+  const [large, setLarge] = useState(false);
+  useEffect(() => setZoom('fit'), [image?.id]);
+  useEffect(() => {
+    const changed = () => setLarge(document.fullscreenElement !== null);
+    document.addEventListener('fullscreenchange', changed);
+    return () => document.removeEventListener('fullscreenchange', changed);
+  }, []);
+  function toggleLarge() {
+    if (document.fullscreenElement) void document.exitFullscreen();
+    // Where the page may not use the whole screen, it uses its own area.
+    else if (!large && document.fullscreenEnabled) frame.current!.requestFullscreen().catch(() => setLarge(true));
+    else setLarge(!large);
+  }
+  const larger = STEPS.find((s) => s > scale + 0.005);
+  const smaller = STEPS.findLast((s) => s < scale - 0.005);
+  const percent = `${Math.round(scale * 100)}%`;
+
+  return (
+    <section class="canvas" ref={frame} data-large={large || undefined} aria-label="画布" onKeyDown={(e) => e.key === 'Escape' && setLarge(false)}>
+      <div class="tools">
+        {canGoBack && job && <Button icon="library" label="返回本批图片" look="plain" onClick={() => app.show({ job: job.id, index: 0 })} />}
+        <div class="grounds" role="group" aria-label="背景">
+          {GROUNDS.map(([g, label]) => <button type="button" key={g} class="ground" data-ground={g} title={`背景：${label}`} aria-label={`背景：${label}`} aria-pressed={view.ground === g} onClick={() => setView({ ground: g })} />)}
+          <label class="ground" title="背景：自选颜色" data-pressed={view.ground.startsWith('#') || undefined}>
+            <input type="color" aria-label="自选背景颜色" value={view.ground.startsWith('#') ? view.ground : '#7a8290'} onInput={(e) => setView({ ground: e.currentTarget.value })} />
+          </label>
+        </div>
+        <Button icon="thirds" label="九宫格构图线" look="plain" pressed={view.thirds} onClick={() => setView({ thirds: !view.thirds })} />
+        <span class="gap" />
+        {image && <>
+          <Button icon="minus" label="缩小" look="plain" disabled={!smaller} onClick={() => setZoom(smaller!)} />
+          <select aria-label="缩放" value={zoom === 'fit' ? 'fit' : 'now'} onChange={(e) => setZoom(e.currentTarget.value === 'fit' ? 'fit' : Number(e.currentTarget.value))}>
+            <option value="fit">适应窗口</option>
+            {zoom !== 'fit' && <option value="now">{percent}</option>}
+            {[0.25, 0.5, 1, 2, 4].map((s) => <option key={s} value={s}>{s * 100}%</option>)}
+          </select>
+          <Button icon="plus" label="放大" look="plain" disabled={!larger} onClick={() => setZoom(larger!)} />
+        </>}
+        <Button icon={large ? 'shrink' : 'expand'} label={large ? '退出全屏' : '全屏'} look="plain" onClick={toggleLarge} />
+      </div>
+      <div class="frame" data-ground={view.ground.startsWith('#') ? 'color' : view.ground} style={{ '--ground': view.ground }}>
+        {image ? <Picture key={image.id} image={image} zoom={zoom} view={view} onZoom={setZoom} onScale={setScale} />
+          : overview ? <Generation jobs={overview} thirds={view.thirds} />
+          : job && isActive(job) ? <Generation jobs={[job]} thirds={view.thirds} />
+            : job && job.status !== 'done' ? <Failure job={job} />
+              : job ? <Empty icon="image" title="图片已不在素材库里"><p>它可能已被删除。</p></Empty>
+                : <Welcome />}
+      </div>
+      {!overview && job && job.images.length > 1 && (
+        <div class="strip">
+          {job.images.map((id, i) => <button type="button" key={id} aria-label={`第 ${i + 1} 张`} aria-pressed={i === index} onClick={() => app.show({ job: job.id, index: i, detail: true })}><Thumb image={app.state.images[id]} /></button>)}
+        </div>
+      )}
+      {job?.fallbackReason && image && <p class="note bar">{job.fallbackReason}，这张图由 {job.provider ? CHANNEL[job.provider] : '另一个渠道'} 完成。</p>}
+      {image && <ImageActions image={image} job={job} />}
+    </section>
+  );
+}
+
+function Welcome() {
+  const { state, login, run } = useReady();
+  const usable = state.channels.filter((c) => c.enabled);
+  const ready = usable.some((c) => c.login === 'logged_in');
+  const checking = usable.some((c) => c.busy);
+  return (
+    <Empty icon="image" title={ready ? '还没有选中图片' : '先登录一个渠道'}>
+      {ready
+        ? <p>从左侧选择一张图片，或在右侧开始新的生成。</p>
+        : <>
+          <p>工作室用你自己的 ChatGPT 或 Gemini 网页账号生图。登录一次就会记住。</p>
+          <div class="row">
+            {usable.map((c) => <Button key={c.id} icon="login" disabled={checking} onClick={() => void login(c.id)}>登录 {c.label}</Button>)}
+          </div>
+          <Button look="plain" disabled={checking} onClick={() => void run('check_login', {})}>{checking ? '正在检查登录状态…' : '以前登录过？检查登录状态'}</Button>
+        </>}
+    </Empty>
+  );
+}

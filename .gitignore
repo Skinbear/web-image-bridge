@@ -10,6 +10,7 @@ output/
 .env
 .env.*
 *.wib-backup
+.wib-build-*/
 .web-image-bridge/
 profiles/
 debug/

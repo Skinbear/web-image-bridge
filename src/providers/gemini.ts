@@ -15,28 +15,10 @@
  * - original resolution comes from the per-image "下载完整尺寸的图片" button (nativeDownload: true,
  *   scoped to <single-image>: overflow "更多选项" -> download item; verified 1512x2688 vs 756x1344 displayed), with =s0 URL rewrite and captured responses as fallback
  */
-import type { Page } from 'playwright-core';
-import { BaseProvider, type ImageCandidate } from './base.js';
+import { BaseProvider } from './base.js';
 
 export class GeminiProvider extends BaseProvider {
-  readonly name = 'gemini' as const;
-
   constructor() {
-    super();
-    this.init();
-  }
-
-  /** Gemini renders a low-res placeholder first; the final <img> is ~1024px. */
-  protected override isFinalImage(img: ImageCandidate): boolean {
-    return img.complete && img.width >= 384 && img.height >= 384;
-  }
-
-  /** /image may land on the generic app with a "new chat" state; nothing extra needed, but dismiss promo banners. */
-  protected override async openFresh(page: Page): Promise<void> {
-    await super.openFresh(page);
-    for (const sel of ["button[aria-label='关闭']", "button[aria-label='Close' i]", "button:has-text('知道了')", "button:has-text('Got it')"]) {
-      const b = page.locator(`mat-dialog-container ${sel}, .cdk-overlay-container ${sel}`).first();
-      if (await b.isVisible().catch(() => false)) await b.click().catch(() => undefined);
-    }
+    super('gemini', 384); // Skip the low-resolution placeholder.
   }
 }

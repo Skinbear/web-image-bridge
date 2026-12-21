@@ -1,13 +1,16 @@
 import './setup.js';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import type { Page } from 'playwright-core';
 import { describe, it } from 'node:test';
 import { normalUserAgent, satisfies, visibilityArgs, visibilityForProvider, visibilityForTask } from '../src/browser/visibility.js';
-import { loadSelectors } from '../src/providers/base.js';
-import { extractRetryHint, filterQuotaHits, retryHintFromHttp, type QuotaTextHit } from '../src/providers/quota.js';
+import { selectorsFor } from '../src/providers/config.js';
+import { extractRetryHint, filterQuotaHits, QuotaWatcher, retryHintFromHttp, type QuotaTextHit } from '../src/providers/quota.js';
+import { createLogger } from '../src/utils/logger.js';
 
 /** What scanQuotaTexts() would report for a page whose only text is `text`. */
 function isQuota(provider: 'chatgpt' | 'gemini', text: string, prompt = 'a cat'): boolean {
-  const cfg = loadSelectors()[provider];
+  const cfg = selectorsFor(provider);
   const hits: QuotaTextHit[] = [...(cfg.quotaExceededTexts ?? []), ...(cfg.quotaWeakTexts ?? [])].flatMap((p) => {
     const m = new RegExp(p, 'i').exec(text);
     return m ? [{ match: m[0], text, context: text }] : [];
@@ -57,6 +60,48 @@ describe('quota wording (config/selectors.json)', () => {
   it("the user's own prompt, echoed by the page, is not quota", () => {
     const prompt = '一张写着“已达到上限”的路牌';
     assert.ok(!isQuota('chatgpt', prompt, prompt));
+    assert.ok(!isQuota('chatgpt', 'Too many requests', 'a sign with TOO  MANY\nREQUESTS'));
+  });
+});
+
+describe('quota watcher', () => {
+  function watcher(initial: string) {
+    const page = Object.assign(new EventEmitter(), {
+      text: initial,
+      isClosed: () => false,
+      evaluate: async () => [{ match: page.text, text: page.text, context: page.text }],
+    });
+    const quota = new QuotaWatcher(page as unknown as Page, selectorsFor('chatgpt'), 'flower', createLogger('quota-test'));
+    return { quota, page };
+  }
+
+  it('a pre-existing chat limit cannot turn a later timeout into a fallback', async () => {
+    const { quota, page } = watcher('You have reached your limit.');
+    assert.equal(await quota.before(), null);
+    assert.equal(await quota.check(), null);
+    page.text = 'You have reached your image creation limit. Try again in 30 minutes.';
+    assert.equal(await quota.check(true), null);
+    assert.equal((await quota.check())?.retryHint, '约 30 分钟后');
+    assert.equal((await watcher(page.text).quota.before())?.source, 'text');
+  });
+
+  it('only generation POSTs trigger HTTP quota and the listener is removed', async () => {
+    const { quota, page } = watcher('');
+    quota.start();
+    quota.start();
+    assert.equal(page.listenerCount('response'), 1);
+    const respond = (method: string, endpoint: string) => page.emit('response', {
+      status: () => 429, request: () => ({ method: () => method }),
+      url: () => 'https://chatgpt.com/backend-api/' + endpoint,
+      headerValue: async () => '120', text: async () => '',
+    });
+    respond('GET', 'conversation');
+    respond('POST', 'poll');
+    assert.equal(await quota.check(), null);
+    respond('POST', 'conversation');
+    assert.equal((await quota.check())?.retryHint, '约 2 分钟后');
+    quota.stop();
+    assert.equal(page.listenerCount('response'), 0);
   });
 });
 
@@ -79,6 +124,7 @@ describe('recovery time', () => {
 
   it('from a 429 response', () => {
     assert.equal(retryHintFromHttp('90', ''), '约 2 分钟后');
+    assert.equal(retryHintFromHttp('Sun, 20 Dec 2026 12:10:00 GMT', '', Date.parse('2026-12-20T12:00:00Z')), '约 10 分钟后');
     assert.equal(retryHintFromHttp(null, '{"detail":{"code":"cap","clears_in":5040}}'), '约 1 小时 24 分钟后');
     assert.equal(retryHintFromHttp(null, '{"detail":"Too many requests, try again in 10 minutes"}'), '约 10 分钟后');
     assert.equal(retryHintFromHttp(null, ''), undefined);
