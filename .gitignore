@@ -1,0 +1,18 @@
+node_modules/
+dist/
+*.log
+*.tmp
+*.tgz
+wib-test/
+output/
+
+# personal data: never commit
+.env
+.env.*
+*.wib-backup
+.web-image-bridge/
+profiles/
+debug/
+quota-state.json
+/settings.json
+.claude/

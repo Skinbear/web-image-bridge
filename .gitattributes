@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# Stored byte for byte: cmd.exe needs CRLF, also in the ZIP download.
+*.bat -text

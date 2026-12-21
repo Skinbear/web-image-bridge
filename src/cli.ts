@@ -1,0 +1,301 @@
+#!/usr/bin/env node
+/**
+ * web-image-bridge CLI
+ *   login   [--provider gemini|chatgpt|all]
+ *   status  [--check]
+ *   gen     --prompt "..." [--provider auto|chatgpt|gemini] [--no-fallback] [--out DIR] [--filename NAME]
+ *           [--ref a.png --ref b.png] [--ar 16:9] [--mode thinking] [--timeout 240000] [--json]
+ *   config  [--provider auto|chatgpt|gemini] [--polish on|off]   show / change saved settings
+ *   inspect --provider gemini|chatgpt [--url URL]
+ *   stop                         close the shared browser
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import { launchNativeForLogin, openSession, profileDirFor, readDefaultBrowserProgId, resolveBrowser } from './browser/session.js';
+import { visibilityForProvider } from './browser/visibility.js';
+import { liveRunInfo, stopSharedBrowser } from './browser/broker.js';
+import { heldLocks, lockKeyFor, runExclusive } from './browser/queue.js';
+import { anyVisible, loadSelectors, simplifiedDom, type ProviderName } from './providers/base.js';
+import { isProviderName, PROVIDERS } from './providers/index.js';
+import { PROVIDER_CHOICES, providerOrder, type ProviderChoice } from './providers/router.js';
+import { checkLogin, generate, normalizeOptions, quotaCooldowns } from './runner.js';
+import { cliCommand, describeError, formatErrorReport } from './errors.js';
+import { APP_HOME, createLogger } from './utils/logger.js';
+import { defaultOutputDir } from './utils/image.js';
+import { polishSetting, readSettings, routeEnv, saveSettings, SETTINGS_FILE, type Settings } from './utils/settings.js';
+
+const log = createLogger('cli');
+
+const HELP = `web-image-bridge — drive Gemini / ChatGPT web image generation with your logged-in browser
+
+Usage:
+  web-image-bridge login   [--provider gemini|chatgpt|all]     Open a visible browser to sign in; close the window when done
+  web-image-bridge status  [--check]                            Show browser/profile info; --check probes login state
+  web-image-bridge gen     -p "prompt" [options]
+      -P, --provider NAME    auto|chatgpt|gemini (default auto: ChatGPT first; switches to the other
+                             platform when one is signed out, out of quota or asks for verification)
+          --no-fallback      only try the first / given platform
+      -o, --out DIR          output directory (default: ${defaultOutputDir()})
+      -f, --filename NAME    base file name (no extension)
+      -r, --ref PATH         reference image, repeatable (image-to-image / edit)
+          --ar RATIO         aspect ratio, e.g. 1:1, 16:9, 9:16, 4:3
+      -m, --mode MODE        chatgpt: instant|thinking ; gemini: model/option label
+      -t, --timeout MS       default 240000
+          --polish           let the web app expand a short prompt before drawing (--no-polish: send it as is)
+          --json             print result as JSON
+  web-image-bridge config  [-P auto|chatgpt|gemini] [--polish on|off]   Show or change the saved defaults
+  web-image-bridge inspect -P gemini|chatgpt [--url URL]       Dump screenshot + simplified DOM + selector hits
+  web-image-bridge stop                                         Close the shared browser now (interrupts running tasks)
+
+All commands share ONE browser (started on demand, closed after BROWSER_IDLE_MS idle), so several
+"gen" commands can run at once: different providers run in parallel, the same provider queues.
+
+The browser runs headless (no window). BROWSER_VISIBILITY / CHATGPT_VISIBILITY / GEMINI_VISIBILITY =
+headless|offscreen|minimized|visible change that; SHOW_BROWSER=1 shows it for debugging.
+
+Env: PROMPT_POLISH, DEFAULT_PROVIDER_ORDER, QUOTA_COOLDOWN_MINUTES, BROWSER_CDP_URL, BROWSER_PATH, BROWSER_CHANNEL, PROXY_SERVER,
+     BROWSER_IDLE_MS, WEB_IMAGE_OUTPUT_DIR, WIB_DEBUG, LOG_LEVEL
+`;
+
+function out(s: string): void {
+  process.stdout.write(s + '\n');
+}
+
+function parseProviders(v: string | undefined, allowAll: boolean): ProviderName[] {
+  if (!v || (allowAll && v === 'all')) return allowAll ? [...PROVIDERS] : fail('--provider is required (gemini|chatgpt)');
+  if (!isProviderName(v)) fail(`Unknown provider "${v}" (expected ${PROVIDERS.join('|')}${allowAll ? '|all' : ''})`);
+  return [v];
+}
+
+function fail(msg: string): never {
+  process.stderr.write(`Error: ${msg}\n`);
+  process.exit(2);
+}
+
+async function cmdLogin(argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, options: { provider: { type: 'string', short: 'P' } }, allowPositionals: false });
+  const providers = parseProviders(values.provider ?? 'all', true);
+  const cfg = loadSelectors();
+  const urls = providers.map((p) => cfg[p].url);
+  // The shared (automation-connected) browser holds the profile; it must be closed first.
+  const target0 = resolveBrowser();
+  if (!target0.cdpUrl && (await liveRunInfo(target0.id))) {
+    const busy = heldLocks();
+    if (busy.length) fail(`The shared browser is busy (${busy.map((b) => `${b.key} pid ${b.pid}`).join(', ')}). Wait for those tasks, then retry.`);
+    out('Closing the idle shared browser first...');
+    await stopSharedBrowser(target0.id);
+  }
+  // Plain browser process (not automation-controlled) so Google accepts the sign-in.
+  const started = Date.now();
+  const { target, profileDir, exited } = await launchNativeForLogin(urls);
+  out(`Browser: ${target.label}`);
+  out(`Profile: ${profileDir}`);
+  out('\nSign in to each opened tab. When you are done, CLOSE THE BROWSER WINDOW (all windows) to save the session.');
+  await exited;
+  if (Date.now() - started < 4000) {
+    out(
+      '\nWarning: the browser exited immediately. The profile is probably already open in another web-image-bridge browser\n' +
+        '(previous login window, or the shared browser). Run "web-image-bridge stop", close leftover windows, and retry.',
+    );
+    process.exitCode = 1;
+    return;
+  }
+  out(`Session saved. Verify with: ${cliCommand('status --check')}`);
+}
+
+async function cmdStatus(argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, options: { check: { type: 'boolean' }, json: { type: 'boolean' } } });
+  const target = resolveBrowser();
+  const info: Record<string, unknown> = {
+    node: process.version,
+    defaultBrowserProgId: readDefaultBrowserProgId() ?? null,
+    browser: target,
+    profileDir: target.cdpUrl ? null : profileDirFor(target),
+    profileExists: target.cdpUrl ? null : fs.existsSync(profileDirFor(target)),
+    proxy: process.env.PROXY_SERVER || '(system)',
+    sharedBrowser: target.cdpUrl ? '(BROWSER_CDP_URL)' : ((await liveRunInfo(target.id)) ?? 'not running'),
+    visibility: Object.fromEntries(PROVIDERS.map((p) => [p, visibilityForProvider(p)])),
+    providerOrder: providerOrder(routeEnv()),
+    promptPolish: polishSetting() ?? false,
+    quotaCooldown: quotaCooldowns(PROVIDERS),
+    runningTasks: heldLocks(),
+    outputDir: defaultOutputDir(),
+    appHome: APP_HOME,
+  };
+  if (values.check) {
+    const login = await checkLogin([...PROVIDERS]);
+    info.login = login;
+    const fix = Object.entries(login)
+      .filter(([, st]) => st === 'logged_out' || st === 'captcha_required')
+      .map(([p]) => cliCommand(`login -P ${p}`));
+    if (fix.length) info.fix = fix.join('  |  ');
+    if (!target.cdpUrl) info.sharedBrowser = (await liveRunInfo(target.id)) ?? 'not running';
+  }
+  if (values.json) return out(JSON.stringify(info, null, 2));
+  for (const [k, v] of Object.entries(info)) out(`${k.padEnd(22)} ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`);
+}
+
+async function cmdGen(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      provider: { type: 'string', short: 'P' },
+      prompt: { type: 'string', short: 'p' },
+      out: { type: 'string', short: 'o' },
+      filename: { type: 'string', short: 'f' },
+      ref: { type: 'string', short: 'r', multiple: true },
+      ar: { type: 'string' },
+      mode: { type: 'string', short: 'm' },
+      timeout: { type: 'string', short: 't' },
+      'no-fallback': { type: 'boolean' },
+      polish: { type: 'boolean' },
+      'no-polish': { type: 'boolean' },
+      json: { type: 'boolean' },
+    },
+  });
+  const provider = (values.provider ?? 'auto').toLowerCase() as ProviderChoice;
+  if (!PROVIDER_CHOICES.includes(provider)) fail(`Unknown provider "${values.provider}" (expected ${PROVIDER_CHOICES.join('|')})`);
+  const prompt = values.prompt ?? positionals.join(' ');
+  if (!prompt.trim()) fail('--prompt is required');
+  const opts = normalizeOptions({
+    prompt,
+    outputDir: values.out,
+    filename: values.filename,
+    referenceImages: values.ref,
+    aspectRatio: values.ar,
+    mode: values.mode,
+    timeoutMs: values.timeout ? Number(values.timeout) : undefined,
+    polish: values['no-polish'] ? false : values.polish,
+  });
+  const result = await generate({ provider, allowFallback: !values['no-fallback'] }, opts);
+  if (values.json) return out(JSON.stringify(result, null, 2));
+  out(`✔ ${result.actualProvider}: ${result.savedFiles.length} image(s) in ${(result.durationMs / 1000).toFixed(1)}s`);
+  result.savedFiles.forEach((f) => out(`  ${f}`));
+  if (result.notes) out(`  note: ${result.notes}`);
+}
+
+function cmdConfig(argv: string[]): void {
+  const { values } = parseArgs({ args: argv, options: { provider: { type: 'string', short: 'P' }, polish: { type: 'string' }, json: { type: 'boolean' } } });
+  const patch: Settings = {};
+  if (values.provider !== undefined) {
+    const p = values.provider.toLowerCase();
+    if (p !== 'auto' && !isProviderName(p)) fail(`Unknown provider "${values.provider}" (expected auto|chatgpt|gemini)`);
+    patch.preferredProvider = p === 'auto' ? undefined : (p as ProviderName);
+  }
+  if (values.polish !== undefined) {
+    if (!/^(on|off)$/i.test(values.polish)) fail('--polish expects on or off');
+    patch.promptPolish = values.polish.toLowerCase() === 'on';
+  }
+  const s = Object.keys(patch).length ? saveSettings(patch) : readSettings();
+  if (values.json) return out(JSON.stringify(s, null, 2));
+  out(`provider  ${s.preferredProvider ? `${s.preferredProvider} first` : 'auto (chatgpt first)'}`);
+  out(`polish    ${s.promptPolish ? 'on' : 'off'}`);
+  out(`file      ${SETTINGS_FILE}`);
+}
+
+async function cmdInspect(argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, options: { provider: { type: 'string', short: 'P' }, url: { type: 'string' } } });
+  const [name] = parseProviders(values.provider, false);
+  const cfg = loadSelectors()[name];
+  // Under the provider lock: never inspect while a task of the same provider is running.
+  const key = lockKeyFor(name);
+  await runExclusive(key, () => inspectLocked(name, cfg, key, values.url), (m) => out(m));
+}
+
+async function inspectLocked(name: ProviderName, cfg: ReturnType<typeof loadSelectors>[string], key: string, url?: string): Promise<void> {
+  const session = await openSession({ visibility: 'visible', heldKeys: [key] });
+  try {
+    const page = await session.newPage();
+    await page.goto(url || cfg.url, { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(5000);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const dir = path.join(APP_HOME, 'debug', `${stamp}-inspect-${name}`);
+    fs.mkdirSync(dir, { recursive: true });
+    await page.screenshot({ path: path.join(dir, 'page.png') });
+    fs.writeFileSync(path.join(dir, 'dom.html'), await simplifiedDom(page), 'utf-8');
+
+    // Only real selector lists (errorTexts / regex lists / strategies are not selectors).
+    const NOT_SELECTORS = new Set([
+      'errorTexts', 'captchaUrlPatterns', 'captchaTitlePatterns', 'quotaExceededTexts', 'quotaWeakTexts', 'quotaContextTexts', 'quotaIgnoreTexts', 'quotaHttpPatterns',
+      'imageSrcExclude', 'networkImagePatterns', 'networkImageExclude', 'uploadStrategy', 'downloadContainer', 'fullSizeUrlRewrite',
+    ]);
+    const groups: [string, string[]][] = [];
+    for (const [key, val] of Object.entries(cfg)) {
+      if (NOT_SELECTORS.has(key) || !Array.isArray(val)) continue;
+      if (val.every((x) => typeof x === 'string')) groups.push([key, val as string[]]);
+      else if (key === 'uploadSteps') (val as string[][]).forEach((step, i) => groups.push([`uploadSteps[${i}]`, step]));
+    }
+    if (cfg.modeSwitch) groups.push(['modeSwitch.openButton', cfg.modeSwitch.openButton]);
+    const report: Record<string, Record<string, string>> = {};
+    for (const [key, lists] of groups) {
+      report[key] = {};
+      for (const sel of lists) {
+        const loc = page.locator(sel);
+        const n = await loc.count().catch(() => -1);
+        let vis = 0;
+        if (n > 0) for (const l of (await loc.all()).slice(0, 20)) if (await l.isVisible().catch(() => false)) vis++;
+        report[key][sel] = n < 0 ? 'invalid' : `${n}/${vis}v`;
+      }
+    }
+    fs.writeFileSync(path.join(dir, 'selectors-report.json'), JSON.stringify(report, null, 2), 'utf-8');
+    out(`URL: ${page.url()}`);
+    out(`Logged-out indicator visible: ${await anyVisible(page, cfg.loggedOutIndicators)}`);
+    for (const [key, hits] of Object.entries(report)) {
+      const matched = Object.entries(hits).filter(([, n]) => n !== 'invalid' && !n.startsWith('0/'));
+      out(`${key.padEnd(24)} ${matched.length ? matched.map(([s, n]) => `${n} ${s}`).join(' | ') : '(no match)'}`);
+    }
+    out(`\nArtifacts: ${dir}`);
+  } finally {
+    await session.close();
+  }
+}
+
+async function main(): Promise<void> {
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (rest.includes('--help') || rest.includes('-h')) return out(HELP);
+  switch (cmd) {
+    case 'login':
+      return cmdLogin(rest);
+    case 'status':
+      return cmdStatus(rest);
+    case 'gen':
+    case 'generate':
+      return cmdGen(rest);
+    case 'config':
+      return cmdConfig(rest);
+    case 'inspect':
+      return cmdInspect(rest);
+    case 'stop': {
+      const t = resolveBrowser();
+      if (t.cdpUrl) return out('BROWSER_CDP_URL is set: that browser is yours, not stopped.');
+      const running = await liveRunInfo(t.id);
+      if (!running) return out('Shared browser is not running.');
+      const busy = heldLocks();
+      if (busy.length) out(`Note: interrupting running tasks: ${busy.map((b) => `${b.key} (pid ${b.pid})`).join(', ')}`);
+      await stopSharedBrowser(t.id);
+      return out('Shared browser stopped.');
+    }
+    case undefined:
+    case '-h':
+    case '--help':
+    case 'help':
+      return out(HELP);
+    default:
+      fail(`Unknown command "${cmd}"\n\n${HELP}`);
+  }
+}
+
+// Ctrl+C -> normal exit so the provider lock files are released by the exit handler.
+process.on('SIGINT', () => process.exit(130));
+
+main().then(
+  () => process.exit(0),
+  (e) => {
+    if (String((e as NodeJS.ErrnoException)?.code).startsWith('ERR_PARSE_ARGS')) fail(`${(e as Error).message}\n\nSee: web-image-bridge --help`);
+    const provider = process.argv.find((a, i) => /^(-P|--provider)$/.test(process.argv[i - 1] ?? '') && /^(gemini|chatgpt)$/.test(a));
+    process.stderr.write(`\n${formatErrorReport(describeError(e, provider))}\n`);
+    process.exit(1);
+  },
+);

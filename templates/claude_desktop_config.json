@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "web-image-bridge": {
+      "command": "node",
+      "args": ["D:\\web-image-bridge\\dist\\mcp-server.js"]
+    }
+  }
+}

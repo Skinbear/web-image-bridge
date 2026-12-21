@@ -1,0 +1,47 @@
+{
+  "name": "web-image-bridge",
+  "version": "0.5.0",
+  "description": "Drive Gemini / ChatGPT web image generation through your logged-in local Chromium browser, exposed as CLI + MCP server (stdio) + Agent Skill.",
+  "type": "module",
+  "main": "dist/mcp-server.js",
+  "bin": {
+    "web-image-bridge": "dist/cli.js",
+    "web-image-bridge-mcp": "dist/mcp-server.js"
+  },
+  "files": [
+    "dist",
+    "config",
+    "templates"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
+    "dev:cli": "tsx src/cli.ts",
+    "dev:mcp": "tsx src/mcp-server.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsx --test test/router.test.ts test/quota.test.ts test/clients.test.mjs",
+    "smoke:mcp": "node scripts/mcp-smoke.mjs",
+    "start:mcp": "node dist/mcp-server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "mcp",
+    "playwright",
+    "gemini",
+    "chatgpt",
+    "image-generation"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "playwright-core": "^1.66.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
+  }
+}

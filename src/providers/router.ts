@@ -1,0 +1,186 @@
+/**
+ * Smart routing: which platform makes the image, and what happens when it cannot.
+ *
+ *   auto      -> DEFAULT_PROVIDER_ORDER (chatgpt, gemini); platforms in quota cooldown go last
+ *   explicit  -> that platform first, the other one as fallback
+ *   allowFallback=false -> only the first candidate
+ *
+ * Only "this account cannot do it right now" failures switch platform (not signed in, no quota,
+ * human verification). Everything else (timeout, refusal, download ...) is reported as it is: the
+ * image may already exist, and a refused prompt must not be shopped around.
+ *
+ * No browser code here: the caller supplies `run`, so the rules are unit-tested with mocks.
+ */
+import { createLogger } from '../utils/logger.js';
+import { ProviderError, type GenerateResult, type ProviderErrorCode, type ProviderName } from './base.js';
+import { cooldownLeft, cooldownMs, type QuotaEntry, type QuotaStore } from './quota-state.js';
+
+const log = createLogger('router');
+
+export type ProviderChoice = 'auto' | ProviderName;
+export const PROVIDER_CHOICES = ['auto', 'chatgpt', 'gemini'] as const satisfies readonly ProviderChoice[];
+
+export const DEFAULT_ORDER: readonly ProviderName[] = ['chatgpt', 'gemini'];
+export const PROVIDER_LABEL: Record<ProviderName, string> = { chatgpt: 'ChatGPT', gemini: 'Gemini' };
+
+const SWITCH_ON: ReadonlySet<string> = new Set<ProviderErrorCode>(['AUTH_REQUIRED', 'QUOTA_EXCEEDED', 'CAPTCHA_REQUIRED']);
+
+export interface RouteRequest {
+  /** Default "auto". */
+  provider?: ProviderChoice;
+  /** Default true. */
+  allowFallback?: boolean;
+}
+
+export interface RouterDeps {
+  /** Generate with one platform. Called one platform at a time, always in the same browser session. */
+  run: (provider: ProviderName) => Promise<GenerateResult>;
+  quota: QuotaStore;
+  onProgress?: (message: string) => void;
+  now?: () => number;
+  env?: Record<string, string | undefined>;
+}
+
+/** One failed platform. */
+export interface FailedAttempt {
+  provider: ProviderName;
+  code: string;
+  error: unknown;
+  at: number;
+  /** Recovery time stated by the site (QUOTA_EXCEEDED). */
+  retryHint?: string;
+  /** Earlier exhaustion that was still remembered when this attempt started. */
+  previous?: QuotaEntry;
+}
+
+export interface RoutedResult extends GenerateResult {
+  /** Platform that made the image (same as `provider`). */
+  actualProvider: ProviderName;
+  /** Platforms really tried, in order. */
+  attemptedProviders: ProviderName[];
+  /** Set when the image did not come from the first choice. */
+  fallbackReason?: string;
+}
+
+export type RouteErrorCode = 'ALL_QUOTAS_EXCEEDED' | 'ALL_AUTH_REQUIRED' | 'ALL_PROVIDERS_UNAVAILABLE';
+
+/** More than one platform failed. `cause` is set when the last one failed for a reason of its own (timeout ...). */
+export class RouteError extends Error {
+  constructor(
+    public readonly code: RouteErrorCode | 'FALLBACK_FAILED',
+    public readonly attempts: FailedAttempt[],
+    cause?: unknown,
+  ) {
+    super(attempts.map((a) => `${a.provider}: ${a.code}`).join('; '), cause === undefined ? undefined : { cause });
+    this.name = 'RouteError';
+  }
+}
+
+/** DEFAULT_PROVIDER_ORDER="gemini,chatgpt"; unknown names are ignored, missing platforms are appended. */
+export function providerOrder(env: Record<string, string | undefined> = process.env): ProviderName[] {
+  const known = DEFAULT_ORDER as readonly string[];
+  const wanted = (env.DEFAULT_PROVIDER_ORDER ?? '').split(/[\s,;|>]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const bad = wanted.filter((p) => !known.includes(p));
+  if (bad.length) log.warn(`DEFAULT_PROVIDER_ORDER: ignoring unknown platform(s) ${bad.join(', ')}`);
+  return [...new Set([...wanted.filter((p) => known.includes(p)), ...known])] as ProviderName[];
+}
+
+/** Platforms this request may use, first choice first (cooldown not considered). */
+export function candidatesFor(req: RouteRequest, env: Record<string, string | undefined> = process.env): ProviderName[] {
+  const order = providerOrder(env);
+  const choice = req.provider ?? 'auto';
+  const list = choice === 'auto' ? order : [choice, ...order.filter((p) => p !== choice)];
+  return req.allowFallback === false ? list.slice(0, 1) : list;
+}
+
+/** "20:31" (local time), with the date when it is not today. */
+export function clockZh(at: number, now: number): string {
+  const d = new Date(at);
+  const two = (n: number) => String(n).padStart(2, '0');
+  const time = `${two(d.getHours())}:${two(d.getMinutes())}`;
+  return new Date(now).toDateString() === d.toDateString() ? time : `${d.getMonth() + 1} 月 ${d.getDate()} 日 ${time}`;
+}
+
+function reasonZh(a: FailedAttempt): string {
+  const who = PROVIDER_LABEL[a.provider];
+  if (a.code === 'QUOTA_EXCEEDED') return `${who} 当前额度已耗尽${a.retryHint ? `（页面提示${a.retryHint}恢复）` : ''}`;
+  if (a.code === 'AUTH_REQUIRED') return `${who} 未登录或登录已失效`;
+  if (a.code === 'CAPTCHA_REQUIRED') return `${who} 出现人机验证`;
+  return `${who} 失败（${a.code}）`;
+}
+
+function giveUp(attempts: FailedAttempt[]): RouteError {
+  const all = (code: string) => attempts.every((a) => a.code === code);
+  if (all('QUOTA_EXCEEDED')) return new RouteError('ALL_QUOTAS_EXCEEDED', attempts);
+  if (all('AUTH_REQUIRED')) return new RouteError('ALL_AUTH_REQUIRED', attempts);
+  return new RouteError('ALL_PROVIDERS_UNAVAILABLE', attempts);
+}
+
+export async function routeGenerate(req: RouteRequest, deps: RouterDeps): Promise<RoutedResult> {
+  const env = deps.env ?? process.env;
+  const now = deps.now ?? Date.now;
+  const say = (m: string) => {
+    log.info(m);
+    deps.onProgress?.(m);
+  };
+  const started = now();
+  let candidates = candidatesFor(req, env);
+
+  // Auto mode: platforms that ran out of quota a moment ago go to the back of the line. They stay
+  // in it, so when nothing else works (or all are cooling down) they are simply tried for real.
+  const skipped: string[] = [];
+  if ((req.provider ?? 'auto') === 'auto' && candidates.length > 1) {
+    const cooldown = cooldownMs(env);
+    const left = (p: ProviderName) => cooldownLeft(deps.quota.get(p), started, cooldown);
+    const ready = candidates.filter((p) => left(p) === 0);
+    if (ready.length && ready.length < candidates.length) {
+      for (const p of candidates.slice(0, candidates.indexOf(ready[0]))) {
+        const at = clockZh(Date.parse(deps.quota.get(p)!.exceededAt), started);
+        skipped.push(`${PROVIDER_LABEL[p]} 在 ${at} 已达到额度上限，仍在冷却期（剩余约 ${Math.ceil(left(p) / 60_000)} 分钟）`);
+      }
+      candidates = [...ready, ...candidates.filter((p) => !ready.includes(p))];
+      if (skipped.length) say(`${skipped.join('；')}，先用 ${PROVIDER_LABEL[candidates[0]]}`);
+    }
+  }
+
+  const failed: FailedAttempt[] = [];
+  for (const [i, provider] of candidates.entries()) {
+    const previous = deps.quota.get(provider);
+    let result: GenerateResult;
+    try {
+      result = await deps.run(provider);
+    } catch (error) {
+      const code = error instanceof ProviderError ? error.code : 'INTERNAL_ERROR';
+      const attempt: FailedAttempt = { provider, code, error, at: now(), previous };
+      if (error instanceof ProviderError && code === 'QUOTA_EXCEEDED') {
+        attempt.retryHint = error.retryHint;
+        deps.quota.mark(provider, { exceededAt: new Date(attempt.at).toISOString(), ...(error.retryHint ? { retryHint: error.retryHint } : {}) });
+      }
+      failed.push(attempt);
+      if (!SWITCH_ON.has(code)) {
+        if (failed.length === 1) throw error;
+        throw new RouteError('FALLBACK_FAILED', failed, error);
+      }
+      const next = candidates[i + 1];
+      if (next) say(`${reasonZh(attempt)}，切换到 ${PROVIDER_LABEL[next]}`);
+      continue;
+    }
+
+    deps.quota.clear(provider);
+    // A platform skipped for cooldown but used in the end is not a reason to mention.
+    const reasons = failed.length ? failed.map(reasonZh) : skipped;
+    const fallbackReason = reasons.length ? reasons.join('；') : undefined;
+    const notes = [fallbackReason && `${fallbackReason}，已自动切换为 ${PROVIDER_LABEL[provider]} 完成生图`, result.notes].filter(Boolean).join('; ');
+    return {
+      ...result,
+      durationMs: now() - started,
+      notes: notes || undefined,
+      actualProvider: provider,
+      attemptedProviders: [...failed.map((f) => f.provider), provider],
+      ...(fallbackReason ? { fallbackReason } : {}),
+    };
+  }
+
+  if (failed.length === 1) throw failed[0].error;
+  throw giveUp(failed);
+}

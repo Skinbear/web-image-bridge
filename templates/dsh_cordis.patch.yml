@@ -1,0 +1,30 @@
+# DeepSeek Harness — 挂载 web-image-bridge MCP Server（@deepseek-ai/dsh-mcp-client, transport: stdio）
+#
+# 双击 install.bat → 「接入 AI 客户端」会自动完成这一步；本文件供手动配置参考，请先把路径改成你的。
+# 手动用法：把下面从 "- insert:" 开始的整段追加到 %USERPROFILE%\.dsh\cordis.patch.yml 的末尾
+# （该文件本身是一个顶层 YAML 数组，每个 "- insert:" 是一项；缩进保持两个空格），保存后重启 DeepSeek Harness。
+# 挂载后工具名为：
+#   mcp__web-image-bridge__generate_web_image
+#   mcp__web-image-bridge__check_web_image_auth
+#
+# 说明：
+# - command 用 node.exe 的绝对路径（`where node` 查出），避免 harness 进程 PATH 不同导致 ENOENT。
+# - 生图一次 30 秒～4 分钟，dsh 默认 toolCallTimeoutMs 只有 60 秒，必须调大，否则调用会超时失败。
+# - env 只需写想覆盖的变量；PATH / USERPROFILE 等由 harness 继承。
+
+- insert:
+    - id: mcp-web-image-bridge
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: web-image-bridge
+        transport: stdio
+        command: C:\Program Files\nodejs\node.exe
+        args:
+          - D:\web-image-bridge\dist\mcp-server.js
+        # 默认无头后台运行、自动选平台；需要时再取消注释：
+        # env:
+        #   WEB_IMAGE_OUTPUT_DIR: D:\pictures
+        #   CHATGPT_VISIBILITY: offscreen
+        #   PROXY_SERVER: http://127.0.0.1:7890
+        toolCallTimeoutMs: 600000
+        startupTimeoutMs: 30000

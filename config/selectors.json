@@ -1,0 +1,537 @@
+{
+  "$comment": "Every selector field is an ordered list of candidates; the first one that matches a visible element wins. Keep both English and Chinese UI variants. Run `web-image-bridge inspect --provider <name>` to re-verify after a site redesign. Calibrated against inspect + first real generation snapshots of 2026-12-20 (zh-CN UI). generatedImage: the FIRST selector that yields images wins (no union), so put the most specific selector first. Quota fields (quotaExceededTexts, quotaWeakTexts, quotaContextTexts, quotaIgnoreTexts, quotaHttpPatterns) are case-insensitive regexes; see src/providers/quota.ts for how they combine.",
+  "gemini": {
+    "url": "https://gemini.google.com/image",
+    "timeouts": {
+      "navigationMs": 60000,
+      "promptReadyMs": 30000,
+      "submitMs": 10000,
+      "uploadMs": 90000,
+      "generateMs": 240000,
+      "stableMs": 4000,
+      "pollMs": 1000,
+      "busyStaleMs": 30000
+    },
+    "loggedOutIndicators": [
+      "a[href*='accounts.google.com/ServiceLogin']",
+      "a[href*='accounts.google.com/v3/signin']",
+      "button:has-text('Sign in')",
+      "a:has-text('Sign in')",
+      "a:has-text('登录')",
+      "button:has-text('登录')"
+    ],
+    "loggedOutStrongIndicators": [
+      "a[href*='accounts.google.com/ServiceLogin']"
+    ],
+    "captchaIndicators": [
+      "iframe[src*='recaptcha']",
+      "iframe[title*='reCAPTCHA']",
+      "#captcha-form",
+      "form[action*='sorry']",
+      "text=/unusual traffic|异常流量|不是自动程序|not a robot/i"
+    ],
+    "captchaUrlPatterns": [
+      "google\\.[a-z.]+/sorry/",
+      "/recaptcha/"
+    ],
+    "captchaTitlePatterns": [
+      "unusual traffic",
+      "异常流量"
+    ],
+    "quotaExceededTexts": [
+      "达到[^。\\n]{0,24}(上限|限额|限制)",
+      "(图像|图片|生图)[^。\\n]{0,4}(生成|创建|制作)?[^。\\n]{0,4}(次数|数量|额度|配额)?的?(上限|限额)",
+      "(额度|次数|配额|用量)[^。\\n]{0,10}(用完|用尽|用光|耗尽|不足|已满)",
+      "(用完|用尽|用光|耗尽|超出|超过)[^。\\n]{0,16}(额度|次数|配额|限额|上限)",
+      "(上限|限额|配额|额度)[^。\\n]{0,24}(重置|恢复)",
+      "(无法|不能|没法)(再)?(为[您你])?(再)?(生成|创建|制作)更多(图片|图像)",
+      "(今天|今日)[^。\\n]{0,10}(无法|不能)(再)?(生成|创建|制作)(图片|图像)",
+      "(reached|hit|exceeded|used up|used all( of)?)\\s+(the|your|our)?[^.\\n]{0,60}\\b(limit|maximum|quota)\\b",
+      "limit (will )?resets?\\b",
+      "\\b(run|ran|are) out of [^.\\n]{0,20}(images?|generations?|credits?)\\b",
+      "(can't|cannot|can not|unable to) (generate|create|make) (any )?more images",
+      "daily limit[^.\\n]{0,30}(reached|reset|exceeded|tomorrow)"
+    ],
+    "quotaWeakTexts": [
+      "稍后再试",
+      "稍后重试",
+      "明天再试",
+      "try again (later|tomorrow|in|after|at)",
+      "come back (later|tomorrow)"
+    ],
+    "quotaContextTexts": [
+      "limit",
+      "quota",
+      "maximum",
+      "too many",
+      "\\breset",
+      "上限",
+      "限额",
+      "额度",
+      "配额",
+      "次数",
+      "频繁",
+      "过多",
+      "更多(图片|图像)"
+    ],
+    "quotaIgnoreTexts": [
+      "(接近|即将|快要|临近)[^。\\n]{0,10}(达到|上限|限额)",
+      "(approaching|close to|nearing|almost at)[^.\\n]{0,30}limit",
+      "上限(后|时|之前)[^。\\n]{0,20}(改用|切换|使用)",
+      "(responses|replies|chats?|messages?) will (now )?(use|be handled|switch)",
+      "(use|using|switch(ed)? to) (another|a different|a smaller) model",
+      "(改用|切换到|切换为|将使用|由)[^。\\n]{0,16}模型"
+    ],
+    "quotaExcludeAncestors": [
+      "user-query",
+      ".user-query-container",
+      "bard-sidenav",
+      "conversations-list",
+      "[contenteditable='true']"
+    ],
+    "quotaHttpPatterns": [
+      "gemini\\.google\\.com/.*/StreamGenerate"
+    ],
+    "promptInput": [
+      "rich-textarea div.ql-editor[contenteditable='true']",
+      "div.ql-editor[contenteditable='true'][role='textbox']",
+      "[contenteditable='true'][aria-label*='提示']",
+      "[contenteditable='true'][aria-label*='prompt' i]",
+      "[contenteditable='true'][data-placeholder*='描述你的图片']",
+      "[contenteditable='true'][data-placeholder*='Describe your image' i]",
+      "div[contenteditable='true'][role='textbox']"
+    ],
+    "sendButton": [
+      "button.send-button:not([disabled]):not([aria-disabled='true'])",
+      "button[aria-label='发送']:not([disabled]):not([aria-disabled='true'])",
+      "button[aria-label*='发送']:not([disabled]):not([aria-disabled='true'])",
+      "button[aria-label*='Send message' i]:not([disabled]):not([aria-disabled='true'])",
+      "button[aria-label='Send' i]:not([disabled]):not([aria-disabled='true'])"
+    ],
+    "busyIndicators": [
+      "button[aria-label*='停止']",
+      "button[aria-label*='Stop' i]",
+      "button.send-button.stop",
+      "mat-icon[fonticon='stop']",
+      "text=/Generating image|Creating image|正在生成图|正在创建图|正在制作图/i"
+    ],
+    "doneIndicators": [
+      "generated-image [role='status']:has-text('已准备就绪')",
+      "generated-image [role='status']:has-text('is ready')",
+      "generated-image [role='status']:has-text('ready')"
+    ],
+    "uploadStrategy": [
+      "chooser",
+      "input"
+    ],
+    "fileInput": [
+      "input-area-v2 input[type='file']",
+      "input[type='file'][accept*='image']",
+      "input[type='file']"
+    ],
+    "uploadSteps": [
+      [
+        "input-area-v2 button[aria-label='添加文件']",
+        "button[aria-label='添加文件']",
+        "button[aria-label*='Add files' i]",
+        "button[aria-label*='upload file menu' i]",
+        "button[aria-label*='打开文件上传菜单']",
+        "button.menu-placeholder-button",
+        "uploader button"
+      ],
+      [
+        "button[data-test-id='local-images-files-uploader-button']",
+        "button[data-test-id*='local'][data-test-id*='uploader']",
+        "[role='menuitem'][aria-label*='上传文件']",
+        "[role='menuitem']:has-text('上传文件')",
+        "button:has-text('上传文件')",
+        "[role='menuitem'][aria-label*='Upload file' i]",
+        "[role='menuitem']:has-text('Upload file')",
+        "button:has-text('Upload file')"
+      ]
+    ],
+    "uploadArea": [
+      "input-area-v2",
+      ".input-area-container"
+    ],
+    "uploadPreview": [
+      "uploader-file-preview",
+      "file-preview",
+      ".file-preview-container img",
+      "img[data-test-id='image-preview']"
+    ],
+    "uploadPendingIndicators": [
+      "uploader-file-preview mat-progress-spinner",
+      "uploader-file-preview [role='progressbar']",
+      ".file-preview-container mat-progress-spinner",
+      "input-area-v2 mat-progress-spinner",
+      "input-area-v2 [role='progressbar']"
+    ],
+    "uploadBlockers": [
+      "mat-dialog-container:has-text('上传')",
+      "mat-dialog-container:has-text('upload')"
+    ],
+    "responseContainer": [
+      "model-response",
+      "message-content"
+    ],
+    "generatedImage": [
+      "model-response generated-image img",
+      "model-response single-image img",
+      "model-response img.image",
+      "model-response img[src*='googleusercontent']",
+      "generated-image img",
+      "single-image img"
+    ],
+    "excludeAncestors": [
+      "user-query",
+      ".user-query-container",
+      "uploader-file-preview",
+      "input-area-v2",
+      "bard-sidenav",
+      "conversations-list"
+    ],
+    "imageSrcExclude": [
+      "googleusercontent\\.com/a/",
+      "gstatic\\.com",
+      "^data:image/svg"
+    ],
+    "networkImagePatterns": [
+      "googleusercontent\\.com/(gg|rd-gg|gg-dl|rd-gg-dl)[^/]*/"
+    ],
+    "networkImageExclude": [
+      "googleusercontent\\.com/a/"
+    ],
+    "nativeDownload": true,
+    "downloadContainer": [
+      "single-image",
+      "generated-image"
+    ],
+    "downloadButton": [
+      "button[data-test-id='download-generated-image-button']",
+      "download-generated-image-button button",
+      "button[aria-label*='下载完整尺寸']",
+      "button[aria-label*='Download full size' i]",
+      "button[aria-label*='下载']",
+      "button[aria-label*='Download' i]"
+    ],
+    "fullSizeUrlRewrite": [
+      {
+        "pattern": "=s\\d+(-[a-z0-9]+)*$",
+        "replace": "=s0"
+      },
+      {
+        "pattern": "=w\\d+-h\\d+(-[a-z0-9]+)*$",
+        "replace": "=s0"
+      }
+    ],
+    "errorTexts": [
+      "I can't create",
+      "I can't generate",
+      "can't help with that",
+      "我无法",
+      "无法生成",
+      "我没法",
+      "我做不到",
+      "Something went wrong",
+      "出了点问题",
+      "出了点错"
+    ],
+    "modeSwitch": {
+      "openButton": [
+        "button[data-test-id='bard-mode-menu-button']",
+        "bard-mode-switcher button",
+        "button[aria-label*='打开模式选择器']",
+        "button[aria-label*='mode picker' i]"
+      ],
+      "option": [
+        "[role='menuitemradio']:has-text('{mode}')",
+        "[role='menuitem']:has-text('{mode}')",
+        "button:has-text('{mode}')"
+      ]
+    },
+    "downloadSteps": [
+      [
+        "generated-image-overflow-menu button[aria-label='更多选项']",
+        "generated-image-overflow-menu button[aria-label*='More options' i]",
+        "generated-image-overflow-menu button",
+        "button[data-test-id='download-generated-image-button']",
+        "download-generated-image-button button",
+        "button[aria-label*='下载完整尺寸']",
+        "button[aria-label*='Download full size' i]"
+      ],
+      [
+        "[role='menuitem']:has-text('下载完整尺寸')",
+        "[role='menuitem']:has-text('Download full size')",
+        "[role='menuitem'][data-test-id*='download']",
+        "[role='menuitem']:has-text('下载')",
+        "[role='menuitem']:has-text('Download')"
+      ]
+    ],
+    "aspectRatioControl": {
+      "openButton": [
+        "input-companion-chip button[aria-label='宽高比']",
+        "button[aria-label='宽高比']",
+        "button[aria-label*='Aspect ratio' i]"
+      ],
+      "option": [
+        "[role='menuitemradio'][aria-label='{ratio}']",
+        "[role='menuitemradio']:text-is('{ratio}')",
+        "[role='menuitemradio']:has-text('{ratio}')",
+        "[role='menuitem']:has-text('{ratio}')",
+        "[role='option']:has-text('{ratio}')"
+      ]
+    },
+    "aspectRatioPromptTemplate": "\n\n画面比例 / Aspect ratio: {ratio}."
+  },
+  "chatgpt": {
+    "url": "https://chatgpt.com/images/",
+    "timeouts": {
+      "navigationMs": 60000,
+      "promptReadyMs": 30000,
+      "submitMs": 10000,
+      "uploadMs": 90000,
+      "generateMs": 300000,
+      "stableMs": 6000,
+      "pollMs": 1000,
+      "busyStaleMs": 45000
+    },
+    "loggedOutIndicators": [
+      "button[data-testid='login-button']",
+      "a[data-testid='login-button']",
+      "button:has-text('Log in')",
+      "button:has-text('登录')"
+    ],
+    "loggedOutStrongIndicators": [
+      "button[data-testid='login-button']",
+      "a[data-testid='login-button']"
+    ],
+    "captchaIndicators": [
+      "iframe[src*='challenges.cloudflare.com']",
+      "#challenge-running",
+      "#challenge-stage",
+      "#challenge-form",
+      "iframe[src*='arkoselabs']",
+      "iframe[title*='verification' i]",
+      "text=/Verify you are human|确认您是真人|验证您是真人|请完成以下操作/i"
+    ],
+    "captchaUrlPatterns": [
+      "/cdn-cgi/challenge-platform/",
+      "challenges\\.cloudflare\\.com"
+    ],
+    "captchaTitlePatterns": [
+      "^Just a moment",
+      "^请稍候",
+      "Attention Required"
+    ],
+    "quotaExceededTexts": [
+      "达到[^。\\n]{0,24}(上限|限额|限制)",
+      "(图像|图片|生图)[^。\\n]{0,4}(生成|创建|制作)?[^。\\n]{0,4}(次数|数量|额度|配额)?的?(上限|限额)",
+      "(额度|次数|配额|用量)[^。\\n]{0,10}(用完|用尽|用光|耗尽|不足|已满)",
+      "(用完|用尽|用光|耗尽|超出|超过)[^。\\n]{0,16}(额度|次数|配额|限额|上限)",
+      "(上限|限额|配额|额度)[^。\\n]{0,24}(重置|恢复)",
+      "(请求|操作)(过于频繁|过多|太频繁)",
+      "(reached|hit|exceeded|used up|used all( of)?)\\s+(the|your|our)?[^.\\n]{0,60}\\b(limit|maximum|quota)\\b",
+      "limit (will )?resets?\\b",
+      "\\b(run|ran|are) out of [^.\\n]{0,20}(images?|generations?|credits?)\\b",
+      "image (creation|generation)s?( requests?)? limit",
+      "too many requests"
+    ],
+    "quotaWeakTexts": [
+      "稍后再试",
+      "稍后重试",
+      "后(再试|重试)",
+      "try again (later|tomorrow|in|after|at)"
+    ],
+    "quotaContextTexts": [
+      "limit",
+      "quota",
+      "maximum",
+      "too many",
+      "\\breset",
+      "上限",
+      "限额",
+      "额度",
+      "配额",
+      "次数",
+      "频繁",
+      "过多",
+      "更多(图片|图像)"
+    ],
+    "quotaIgnoreTexts": [
+      "(接近|即将|快要|临近)[^。\\n]{0,10}(达到|上限|限额)",
+      "(approaching|close to|nearing|almost at)[^.\\n]{0,30}limit",
+      "上限(后|时|之前)[^。\\n]{0,20}(改用|切换|使用)",
+      "(responses|replies|chats?|messages?) will (now )?(use|be handled|switch)",
+      "(use|using|switch(ed)? to) (another|a different|a smaller) model",
+      "(改用|切换到|切换为|将使用|由)[^。\\n]{0,16}模型"
+    ],
+    "quotaExcludeAncestors": [
+      "nav",
+      "header",
+      "[data-message-author-role='user']",
+      "[contenteditable='true']"
+    ],
+    "quotaHttpPatterns": [
+      "chatgpt\\.com/backend-(api|anon)/(f/)?conversation/?(\\?|$)",
+      "chatgpt\\.com/backend-(api|anon)/(f/)?images?/"
+    ],
+    "promptInput": [
+      "form div.ProseMirror[contenteditable='true']",
+      "div.ProseMirror[contenteditable='true']",
+      "[contenteditable='true'][aria-label*='描述新图像']",
+      "[contenteditable='true'][aria-label*='Describe a new image' i]",
+      "#prompt-textarea[contenteditable='true']",
+      "textarea#prompt-textarea",
+      "form div[contenteditable='true'][role='textbox']"
+    ],
+    "sendButton": [
+      "button[data-testid='send-button']:not([disabled])",
+      "#composer-submit-button:not([disabled])",
+      "form button[aria-label*='发送']:not([disabled])",
+      "form button[aria-label*='Send' i]:not([disabled])",
+      "form button[type='submit']:not([disabled])"
+    ],
+    "busyIndicators": [
+      "[data-testid='generated-image-gallery'] [aria-busy='true']",
+      "[aria-busy='true'][aria-label*='正在生成图像']",
+      "[aria-busy='true'][aria-label*='Generating image' i]",
+      "[data-testid='image-gen-loading-game-board']",
+      "button[aria-label='打开正在生成的图像']",
+      "button[aria-label*='image being generated' i]",
+      "button[data-testid='stop-button']",
+      "#composer-submit-button[aria-label*='停止']",
+      "button[aria-label*='停止']",
+      "button[aria-label*='Stop' i]",
+      "[data-testid='image-gen-loading']",
+      "text=/Creating image|Generating image|正在创建图|正在生成图/i"
+    ],
+    "uploadStrategy": [
+      "input",
+      "chooser"
+    ],
+    "fileInput": [
+      "form input[type='file'][aria-label='添加照片']",
+      "form input[type='file'][aria-label='Add photos' i]",
+      "form input[type='file'][aria-label*='照片']:not([aria-label*='拍照'])",
+      "form input[type='file'][aria-label*='photo' i]:not([aria-label*='Take' i])",
+      "form input[type='file'][accept='image/*']"
+    ],
+    "uploadSteps": [
+      [
+        "form button[aria-label='添加文件等内容']",
+        "button[data-testid='composer-plus-btn']",
+        "form button[aria-label*='Add files' i]",
+        "form button[aria-label*='添加文件']"
+      ],
+      [
+        "[role='menuitem']:has-text('添加照片')",
+        "[role='menuitem']:has-text('Add photos')",
+        "[role='menuitem']:has-text('上传')",
+        "[role='menuitem']:has-text('Upload')"
+      ]
+    ],
+    "uploadArea": [
+      "form"
+    ],
+    "uploadPreview": [
+      "form img[src^='blob:']",
+      "form img[alt]:not([alt=''])",
+      "form [data-testid*='attachment']",
+      "form button[aria-label*='删除文件']",
+      "form button[aria-label*='Remove file' i]"
+    ],
+    "uploadPendingIndicators": [
+      "form [data-testid='attachment-loading']",
+      "form circle.animate-spin",
+      "form .animate-spin",
+      "form [role='progressbar']"
+    ],
+    "uploadBlockers": [],
+    "responseContainer": [
+      "[data-message-author-role='assistant']",
+      "article[data-testid^='conversation-turn']"
+    ],
+    "conversationLinks": [
+      "nav a[href^='/c/']",
+      "a[href^='/c/']"
+    ],
+    "generatedImage": [
+      "[data-testid='generated-image-gallery'] [data-testid='generated-image-preview'] img",
+      "[data-testid='generated-image-gallery'] img",
+      "img[alt^='已生成图像']",
+      "img[alt^='Generated image' i]",
+      "[data-message-author-role='assistant'] img[src*='estuary']",
+      "article img[alt*='已生成']",
+      "article img[alt*='Generated image' i]",
+      "img[src*='backend-api/estuary/content']"
+    ],
+    "excludeAncestors": [
+      "[data-message-author-role='user']",
+      "form",
+      "nav",
+      "[data-testid='composer']"
+    ],
+    "imageSrcExclude": [
+      "images\\.openai\\.com/static",
+      "oaistatic\\.com",
+      "cdn\\.auth0\\.com",
+      "googleusercontent\\.com/a/",
+      "gravatar\\.com",
+      "^data:image/svg"
+    ],
+    "networkImagePatterns": [
+      "backend-api/estuary/content",
+      "oaiusercontent\\.com"
+    ],
+    "networkImageExclude": [
+      "images\\.openai\\.com",
+      "oaistatic\\.com"
+    ],
+    "nativeDownload": false,
+    "downloadContainer": [],
+    "downloadButton": [
+      "button[aria-label*='下载此图片']",
+      "button[aria-label*='Download this image' i]",
+      "button[aria-label*='下载']",
+      "button[aria-label*='Download' i]"
+    ],
+    "fullSizeUrlRewrite": [],
+    "errorTexts": [
+      "content policy",
+      "violate our",
+      "I can't create",
+      "I'm unable to generate",
+      "内容政策",
+      "无法生成",
+      "我无法",
+      "Something went wrong",
+      "出错了"
+    ],
+    "modeSwitch": {
+      "openButton": [
+        "form button[aria-label='选择 ChatGPT 模型']",
+        "button[aria-label*='选择 ChatGPT 模型']",
+        "button[aria-label*='ChatGPT model' i]",
+        "button[data-testid='model-switcher-dropdown-button']"
+      ],
+      "option": [
+        "[role='menuitemradio']:has-text('{mode}')",
+        "[role='menuitem']:has-text('{mode}')",
+        "[role='option']:has-text('{mode}')",
+        "[data-radix-popper-content-wrapper] :text-is('{mode}')"
+      ]
+    },
+    "modeAliases": {
+      "instant": [
+        "Instant",
+        "即时"
+      ],
+      "thinking": [
+        "Thinking",
+        "思考"
+      ]
+    },
+    "aspectRatioPromptTemplate": "\n\n画面比例 / Aspect ratio: {ratio}."
+  }
+}
