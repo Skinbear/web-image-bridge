@@ -57,6 +57,7 @@ Interactive: `npx @modelcontextprotocol/inspector node dist/mcp-server.js`.
 - Prompt polishing is for chats only and done by the AI in the chat: `promptRule()` (`settings.ts`) tells it what the saved choice means, in the tool description (sent again after a change), `status`, `config` and `--help`. The studio page and the command line always send the user's own words.
 - `src/studio/updates.ts` — new versions: starts `scripts/setup.mjs check-update` (at most every 12 h by itself) and `update`, which do the work without a window and write `studio/update.json`; the page reads it as `state.update`. The check looks where the update comes from: the upstream branch of a git installation (`git fetch`, with the user's own access), else the ZIP. It compares `version` in `package.json`: raise it for every release, or nobody is told.
 - `install.bat` → `scripts/setup.mjs` — end-user menu (install, studio, login, polish, connect clients, update, uninstall). Node built-ins only: it runs before `npm ci`. `scripts/lib/clients.mjs` edits client configs.
+- `README.md` — introduction, one-line install and usage only; options, rules, error codes and FAQ are in `docs/reference.md`. The pictures in `docs/images` show the real page with made-up data: never a user's own library.
 - `src/utils/logger.ts` — stderr + file logging. `src/utils/image.ts` — validation, naming, dedupe.
 
 ## Hard rules
@@ -76,7 +77,7 @@ Interactive: `npx @modelcontextprotocol/inspector node dist/mcp-server.js`.
 13. MCP shutdown stops the shared browser only if this process used it (`sharedBrowserUsedHere()`) and no other pid holds a lock — DeepSeek Harness starts a short-lived probe process first, which must not kill the browser.
 
 14. This repository is public. Never commit user names, e-mail addresses, absolute personal paths, or anything from `~/.web-image-bridge` (profiles, debug dumps, logs); use placeholders such as `D:\web-image-bridge`.
-15. No "download and execute" one-liner for installation: Windows Defender blocks that pattern as ClickFix malware. `install.bat` stays UTF-8 without BOM with CRLF (`-text` in `.gitattributes`), and its last line starts Node and exits on ONE line, because "update" replaces the file while it runs.
+15. The one-line install in the README is `git clone` plus the local `install.bat`. Never one that downloads a script and runs it from memory (PowerShell or curl piped into a shell): Windows Defender blocks that pattern as ClickFix malware. `install.bat` stays UTF-8 without BOM with CRLF (`-text` in `.gitattributes`), and its last line starts Node and exits on ONE line, because "update" replaces the file while it runs.
 16. `clients.mjs` touches only the `web-image-bridge` entry, backs the file up first, and refuses files it cannot parse. Test setup changes with a fake `USERPROFILE` / `APPDATA` / `LOCALAPPDATA` and `WIB_DESKTOP` (fine as long as no browser is started, see 12).
 
 17. Studio service: 127.0.0.1 only, and every request needs the token (images: a key of their own). No cookies, no CORS headers, nothing that lets another page use it. Pages opened by the CLI get a one-time key after `#`.
@@ -115,4 +116,4 @@ RouteError (several platforms tried): `ALL_QUOTAS_EXCEEDED`, `ALL_AUTH_REQUIRED`
 Derived in `errors.ts` from other failures: `BROWSER_BUSY`, `BROWSER_NOT_FOUND`, `INVALID_INPUT`, `INTERNAL_ERROR`.
 Studio jobs only: `INTERRUPTED` (the service ended while the job ran). Codes that only the page knows (`NOT_CONNECTED`, `NOT_ALLOWED`, `OFFLINE`, `HTTP_<status>`) are explained by the page itself.
 `CAPTCHA_REQUIRED` comes from `captchaIndicators` / `captchaUrlPatterns` / `captchaTitlePatterns` (visible-only checks; checked while waiting for the prompt and on any failure). Never try to solve it.
-Surfaced as `[CODE] 中文原因 + 恢复方法 + 调试目录` (no stack). Keep `errors.ts`, `templates/SKILL.md` and README in sync.
+Surfaced as `[CODE] 中文原因 + 恢复方法 + 调试目录` (no stack). Keep `errors.ts`, `templates/SKILL.md` and `docs/reference.md` in sync.
