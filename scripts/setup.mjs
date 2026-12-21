@@ -399,11 +399,13 @@ function checkBrowser() {
 const LOGIN_ZH = { logged_in: green('已登录'), logged_out: red('未登录'), captcha_required: yellow('需要人机验证'), unknown: yellow('未知（页面没有正常加载）') };
 const NAME = { chatgpt: 'ChatGPT', gemini: 'Gemini' };
 
-function showStatus() {
+function showStatus(which = 'all') {
   say(dim('正在后台检查登录状态（约 10～40 秒，不会弹出窗口）……'));
-  const status = cliJson(['status', '--check', '--json']);
+  const status = cliJson(['status', '--check', '--json', ...(which === 'all' ? [] : ['-P', which])]);
   if (!status?.login) return bad('检查失败，请稍后在菜单里再试一次');
-  for (const [p, label] of Object.entries(NAME)) say(`  ${label.padEnd(8)} ${LOGIN_ZH[status.login[p]] ?? status.login[p]}`);
+  for (const [p, label] of Object.entries(NAME)) {
+    if (which === 'all' || p === which) say(`  ${label.padEnd(8)} ${LOGIN_ZH[status.login[p]] ?? status.login[p]}`);
+  }
   return status;
 }
 
@@ -413,9 +415,9 @@ async function doLogin(preset) {
     (await choose('要登录哪个平台？（需要你自己的账号，密码只在官网页面里输入）', [
       ['chatgpt', 'ChatGPT（OpenAI）'],
       ['gemini', 'Gemini（Google）'],
-      ['all', '两个都登录（推荐：一个额度用完会自动切换到另一个）'],
+      ['all', '两个都登录（允许使用两个账号，额度用完时可自动切换）'],
       ['none', '暂时不登录'],
-    ], 3));
+    ], 1));
   if (which === 'none') return true;
   // The platform the user picked goes first; with both, the default order (ChatGPT first) applies.
   if (!cli(['config', '--provider', which === 'all' ? 'auto' : which]).ok) return bad('优先平台保存失败');
@@ -424,7 +426,7 @@ async function doLogin(preset) {
   2. ${bold('登录完成后，把这个浏览器窗口关掉')}，这里会自动继续`);
   if (preset === undefined) await readLine('准备好后按回车打开浏览器 ');
   if (!cli(['login', '-P', which]).ok) return bad('登录窗口没有正常打开，可以稍后在菜单里重试');
-  const status = showStatus();
+  const status = showStatus(which);
   if (!status) return false;
   const missing = (which === 'all' ? Object.keys(NAME) : [which]).filter((p) => status.login[p] !== 'logged_in');
   if (missing.length) return bad(`${missing.map((p) => NAME[p]).join('、')} 还没有登录成功，可以在菜单里选「登录账号」重试`);

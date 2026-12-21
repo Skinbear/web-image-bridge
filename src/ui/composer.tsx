@@ -147,10 +147,13 @@ export function Composer() {
   const { state, draft, setDraft } = app;
   const { settings, channels } = state;
   const [sending, setSending] = useState(false);
-  const usable = channels.filter((c) => c.enabled || c.id === draft.provider);
-  const first = channels.find((c) => c.id === settings.preferredProvider) ?? usable[0];
+  const usable = channels.filter((c) => c.enabled);
+  // A saved draft or a reused job may still name a channel the user has since turned off.
+  const selected = channels.find((c) => c.id === draft.provider);
+  const unavailable = draft.provider !== 'auto' && !selected?.enabled;
+  const allowFallback = usable.length > 1 && (draft.allowFallback ?? settings.allowFallback);
   const withImages = draft.kind === 'image';
-  const missing = !draft.prompt.trim() ? '先写提示词' : withImages && !draft.references.length ? '先添加参考图' : '';
+  const missing = unavailable ? '请重新选择渠道' : !draft.prompt.trim() ? '先写提示词' : withImages && !draft.references.length ? '先添加参考图' : '';
 
   async function generate() {
     if (missing || sending) return;
@@ -158,7 +161,7 @@ export function Composer() {
     await app.generate({
       prompt: draft.prompt.trim(),
       provider: draft.provider,
-      allowFallback: draft.allowFallback ?? settings.allowFallback,
+      allowFallback,
       aspectRatio: draft.aspectRatio,
       mode: draft.provider === 'auto' ? undefined : draft.mode?.trim() || undefined,
       reasoning: draft.provider === 'auto' ? undefined : draft.reasoning,
@@ -198,21 +201,22 @@ export function Composer() {
         <div class="field">
           <label for="wib-provider">渠道</label>
           <select id="wib-provider" value={draft.provider} onChange={(e) => setDraft({ provider: e.currentTarget.value as ChannelChoice, mode: undefined, reasoning: undefined })}>
-            <option value="auto">自动选择（先用 {first?.label}）</option>
+            <option value="auto">自动选择（{usable.length === 1 ? `仅用 ${usable[0].label}` : '按渠道设置'}）</option>
+            {unavailable && <option value={draft.provider} disabled>{selected?.label ?? '原渠道'}（已停用）</option>}
             {usable.map((c) => {
               const s = channelStatus(c);
               return <option key={c.id} value={c.id}>{c.label}{s.tone === 'bad' || s.tone === 'warn' ? `（${s.text}）` : ''}</option>;
             })}
           </select>
         </div>
-        <ModelPicker />
+        {unavailable ? <p class="note" data-warn role="status">该渠道已停用，请重新选择渠道。</p> : <ModelPicker />}
         <Ratio key={draft.aspectRatio && !RATIOS.includes(draft.aspectRatio) ? 'custom' : 'listed'} value={draft.aspectRatio} onChange={(aspectRatio) => setDraft({ aspectRatio })} />
         <fieldset class="field">
           <legend>数量 {draft.count > 1 && <small>{state.serial ? '已开启串行模式' : '本批并行生成'}</small>}</legend>
           <Choice name="数量" value={String(draft.count)} options={[['1', '1 张'], ['2', '2 张'], ['3', '3 张'], ['4', '4 张']]} onChange={(n) => setDraft({ count: Number(n) })} />
         </fieldset>
-        {channels.filter((c) => c.enabled).length > 1 && (
-          <Switch checked={draft.allowFallback ?? settings.allowFallback} onChange={(allowFallback) => setDraft({ allowFallback })} note="额度用完、未登录或要人机验证时">自动换另一个渠道</Switch>
+        {usable.length > 1 && (
+          <Switch checked={allowFallback} onChange={(allowFallback) => setDraft({ allowFallback })} note="额度用完、未登录或要人机验证时">自动换另一个渠道</Switch>
         )}
       </div>
       <footer>

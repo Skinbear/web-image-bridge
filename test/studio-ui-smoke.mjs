@@ -22,6 +22,7 @@ async function exercise(page) {
   function call(tool, { op, params }) {
     if (tool === 'query_web_image_studio') {
       if (op === 'state') return state;
+      if (op === 'list_images' && params.ids) return { items: params.ids.map((id) => state.images[id]).reverse() };
       if (op === 'check_update') return state.update;
       if (op === 'list_models') return params.provider === 'gemini' ? ['Neon', 'Fixture'] : ['instant', 'thinking'];
       if (op === 'images') {
@@ -50,7 +51,7 @@ async function exercise(page) {
       }
       if (op === 'update') return null;
       if (op === 'logout') {
-        state.channels.find((c) => c.id === params.provider).login = 'logged_out';
+        Object.assign(state.channels.find((c) => c.id === params.provider), { login: 'logged_out', needsConnection: true });
         return null;
       }
     }
@@ -194,6 +195,20 @@ async function exercise(page) {
   await dialog.getByRole('button', { name: '退出登录' }).click();
   await logout.waitFor({ state: 'detached' });
   assert.deepEqual(writes.at(-1), { op: 'logout', params: { provider: 'gemini' } });
+  const geminiCard = page.locator('.channel').filter({ hasText: 'Gemini' });
+  await geminiCard.getByText('未连接').waitFor();
+  await geminiCard.getByRole('button', { name: '登录', exact: true }).waitFor();
+  assert.equal(await geminiCard.getByRole('button', { name: '检查状态' }).count(), 0);
+  for (const width of [400, 700]) {
+    await page.setViewportSize({ width, height: 840 });
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme });
+      assert.ok(await geminiCard.evaluate((el) => el.scrollWidth <= el.clientWidth));
+      await shot(`disconnected-${width}-${colorScheme}`);
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await page.emulateMedia({ colorScheme: 'light' });
 
   // A new version: offered on every tab, one click starts it, and the page tells how it goes.
   const update = async (now) => {
@@ -237,6 +252,41 @@ async function exercise(page) {
   await shot('update-done');
   await button('知道了').click();
   assert.equal(await notice.count(), 0);
+
+  // A different panel disables the channel of this draft and of the failed job.
+  const before = writes.length;
+  state.channels.find((c) => c.id === 'gemini').enabled = false;
+  four.request.references = [one.id, three.id];
+  state.images[one.id].name = 'first.png';
+  state.images[three.id].name = 'second.png';
+  state.rev = String(+state.rev + 1);
+  const warning = page.getByText('该渠道已停用，请重新选择渠道。');
+  await warning.waitFor();
+  const provider = page.locator('#wib-provider');
+  assert.equal(await provider.inputValue(), 'gemini', 'the draft must not silently switch sites');
+  assert.equal(await provider.locator('option:checked').isDisabled(), true);
+  assert.equal(await button('请重新选择渠道').isDisabled(), true);
+  assert.equal(await button('再试一次').count(), 0);
+  assert.equal(await page.locator('.model-picker').count(), 0);
+  await page.locator('#wib-prompt').press('Control+Enter');
+  await provider.selectOption('auto');
+  await button('修改后再试').click();
+  await warning.waitFor();
+  assert.deepEqual(await page.locator('.references li').evaluateAll((items) => items.map((i) => i.title)), ['first.png', 'second.png']);
+  assert.equal(await button('请重新选择渠道').isDisabled(), true);
+  await provider.selectOption('chatgpt');
+  assert.equal(await page.getByRole('switch', { name: /自动换另一个渠道/ }).count(), 0);
+  await button('1 张').click();
+  await button('开始生成').click();
+  await button('取消任务').waitFor();
+  assert.equal(writes.length, before + 1);
+  const retry = writes.at(-1);
+  assert.equal(retry.op, 'generate');
+  assert.equal(retry.params.provider, 'chatgpt');
+  assert.deepEqual(retry.params.references, [one.id, three.id]);
+  assert.equal(retry.params.allowFallback, false);
+  assert.equal(retry.params.mode, undefined);
+  assert.equal(retry.params.reasoning, undefined);
   assert.deepEqual(errors, []);
 }
 

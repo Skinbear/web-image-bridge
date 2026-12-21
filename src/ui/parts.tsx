@@ -196,6 +196,7 @@ export function channelStatus(c: ChannelView): { tone: 'ok' | 'warn' | 'bad' | '
   if (c.busy === 'logout') return { tone: 'idle', text: '正在退出…' };
   if (c.busy === 'checking') return { tone: 'idle', text: '正在检查…' };
   if (!c.enabled) return { tone: 'idle', text: '已停用' };
+  if (c.needsConnection) return { tone: 'warn', text: '未连接' };
   if (c.login === 'logged_out') return { tone: 'bad', text: '未登录' };
   if (c.login === 'captcha_required') return { tone: 'bad', text: '需要人机验证' };
   if (c.cooldown) return { tone: 'warn', text: '额度用完' };

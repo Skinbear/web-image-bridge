@@ -18,7 +18,7 @@ const { heldLocks, runExclusive, runGeneration } = await import('../src/browser/
 const { armDownload, DOWNLOAD_DIR, pruneDownloads } = await import('../src/browser/downloads.js');
 const { acquireSharedSession, releaseSharedSession, closeSharedSession, profileDirFor, resolveBrowser } = await import('../src/browser/session.js');
 const {
-  ensureSharedBrowser, readRunInfo, writeRunInfo, liveRunInfo, stopSharedBrowser, unpublishIfIdle, withLaunchLock, RUN_DIR,
+  ensureSharedBrowser, readRunInfo, writeRunInfo, liveRunInfo, stopSharedBrowser, unpublishIfIdle, withLaunchLock, withLoginWindow, RUN_DIR,
 } = await import('../src/browser/broker.js');
 os.homedir = originalHome;
 assert.equal(RUN_DIR, path.join(home, '.web-image-bridge', 'run'));
@@ -113,6 +113,50 @@ test('a launch lock with a live PID cannot be broken by age, and is not a task l
   });
 });
 
+test('a native login reserves even an unused profile and releases it on failure', async () => {
+  const file = path.join(RUN_DIR, 'browser-login.launch.lock');
+  await assert.rejects(withLoginWindow('login', async (stopped) => {
+    assert.equal(stopped, false);
+    await assert.rejects(withFileLock(file, async () => assert.fail('started during login'), 20), /Timed out/);
+    throw new Error('login launch failed');
+  }), /login launch failed/);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(await withLoginWindow('login', async (stopped) => stopped), false);
+});
+
+test('login holds the launch lock across idle browser shutdown and the whole window lifetime', async (t) => {
+  const target = { id: 'idle', label: 'Test' };
+  const info = {
+    browserId: target.id, keeperPid: 123, browserPid: 456, port: 1234,
+    profileDir: profileDirFor(target), visibility: 'headless', startedAt: new Date().toISOString(),
+  };
+  fs.mkdirSync(info.profileDir, { recursive: true });
+  fs.writeFileSync(path.join(info.profileDir, 'DevToolsActivePort'), '1234\n/devtools/browser/ours', 'utf-8');
+  writeRunInfo(info);
+  const commands: string[] = [];
+  const file = path.join(RUN_DIR, 'browser-idle.launch.lock');
+  t.mock.method(process, 'kill', (pid: number, signal: number) => {
+    assert.equal(signal, 0);
+    if (pid === info.browserPid && commands.length) throw new Error('browser exited');
+    return true;
+  });
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ webSocketDebuggerUrl: 'ws://127.0.0.1:1234/devtools/browser/ours' }));
+  t.mock.method(chromium, 'connectOverCDP', async () => ({
+    newBrowserCDPSession: async () => ({ send: async (command: string) => commands.push(command) }),
+    async close() {},
+  }));
+  const result = await withLoginWindow(target.id, async (stopped) => {
+    assert.equal(stopped, true);
+    assert.deepEqual(commands, ['Browser.close']);
+    assert.equal(readRunInfo(target.id), null);
+    await assert.rejects(withFileLock(file, async () => assert.fail('keeper restarted during login'), 20), /Timed out/);
+    return 'closed';
+  });
+  assert.equal(result, 'closed');
+  assert.equal(fs.existsSync(file), false);
+});
+
 test('shutdown rechecks task ownership and rejects a stale port reused by another browser', async (t) => {
   const target = { id: 'test', label: 'Test' };
   const info = {
@@ -136,6 +180,7 @@ test('shutdown rechecks task ownership and rejects a stale port reused by anothe
   await runExclusive('task-test', async () => {
     await assert.rejects(ensureSharedBrowser(target, 'headless'), /shared browser is busy in visible mode/);
     await assert.rejects(stopSharedBrowser(target.id), /shared browser is busy/);
+    await assert.rejects(withLoginWindow(target.id, async () => assert.fail('interrupted a task')), /shared browser is busy/);
     assert.deepEqual(readRunInfo(target.id), info);
     await withLaunchLock(target.id, async () => {
       assert.equal(unpublishIfIdle(info, ['task-test']), true);

@@ -2,7 +2,7 @@
 /**
  * web-image-bridge CLI
  *   login   [--provider gemini|chatgpt|all]
- *   status  [--check]
+ *   status  [--check] [--provider gemini|chatgpt|all]
  *   gen     --prompt "..." [--provider auto|chatgpt|gemini] [--no-fallback] [--out DIR] [--filename NAME]
  *           [--ref a.png --ref b.png] [--ar 16:9] [--mode thinking] [--timeout 240000] [--json]
  *   config  [--provider auto|chatgpt|gemini] [--polish on|off]   show / change saved settings
@@ -15,7 +15,8 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { displayEndpoint, launchNativeForLogin, openSession, profileDirFor, readDefaultBrowserProgId, resolveBrowser } from './browser/session.js';
 import { visibilityForProvider } from './browser/visibility.js';
-import { liveRunInfo, stopSharedBrowser } from './browser/broker.js';
+import { liveRunInfo, stopSharedBrowser, withLoginWindow } from './browser/broker.js';
+import { GEMINI_ORIGIN, setGeminiConnection } from './browser/gemini-login.js';
 import { heldLocks, lockKeyFor, runExclusive } from './browser/queue.js';
 import { anyVisible, simplifiedDom } from './providers/base.js';
 import { selectorGroups, selectorsFor, type ProviderConfig } from './providers/config.js';
@@ -31,7 +32,7 @@ const HELP = `web-image-bridge — drive Gemini / ChatGPT web image generation w
 
 Usage:
   web-image-bridge login   [--provider gemini|chatgpt|all]     Open a visible browser to sign in; close the window when done
-  web-image-bridge status  [--check]                            Show browser/profile info; --check probes login state
+  web-image-bridge status  [--check] [-P gemini|chatgpt|all]    Show browser/profile info; --check probes the selected platforms
   web-image-bridge gen     -p "prompt" [options]
       -P, --provider NAME    auto|chatgpt|gemini (auto uses saved order, ChatGPT first by default; switches to the other
                              platform when one is signed out, out of quota or asks for verification)
@@ -53,6 +54,8 @@ Usage:
 
 All commands share ONE browser (started on demand, closed after BROWSER_IDLE_MS idle), so several
 "gen" commands can run at once: different providers run in parallel, the same provider queues.
+Use "login -P gemini" or "login -P all" once to connect Gemini, including after upgrading from 0.5.5.
+Signing in to ChatGPT with Google alone does not connect Gemini.
 
 The browser runs headless (no window). BROWSER_VISIBILITY / CHATGPT_VISIBILITY / GEMINI_VISIBILITY =
 headless|offscreen|minimized|visible change that; SHOW_BROWSER=1 shows it for debugging.
@@ -80,29 +83,36 @@ async function cmdLogin(argv: string[]): Promise<void> {
   const { values } = parseArgs({ args: argv, options: { provider: { type: 'string', short: 'P' } }, allowPositionals: false });
   const providers = parseProviders(values.provider ?? 'all', true);
   const urls = providers.map((p) => selectorsFor(p).url);
-  // The shared (automation-connected) browser holds the profile; it must be closed first.
-  const target0 = resolveBrowser();
-  if (!target0.cdpUrl && (await stopSharedBrowser(target0.id))) out('Closed the idle shared browser.');
-  // Plain browser process (not automation-controlled) so Google accepts the sign-in.
-  const started = Date.now();
-  const { target, profileDir, exited } = await launchNativeForLogin(urls);
-  out(`Browser: ${target.label}`);
-  out(`Profile: ${profileDir}`);
-  out('\nSign in to each opened tab. When you are done, CLOSE THE BROWSER WINDOW (all windows) to save the session.');
-  const code = await exited;
-  if (code !== 0 || Date.now() - started < 4000) {
-    out(
-      '\nWarning: the browser exited early or with an error. The profile may already be open in another web-image-bridge browser\n' +
-        '(previous login window, or the shared browser). Run "web-image-bridge stop", close leftover windows, and retry.',
-    );
-    process.exitCode = 1;
-    return;
-  }
-  out(`Session saved. Verify with: ${cliCommand('status --check')}`);
+  const target = resolveBrowser();
+  if (target.cdpUrl) throw new Error('BROWSER_CDP_URL is set: sign in directly in that browser instead of using "login".');
+  await withLoginWindow(target.id, async (stopped) => {
+    if (stopped) out('Closed the idle shared browser.');
+    const started = Date.now();
+    const { profileDir, exited } = await launchNativeForLogin(urls, target);
+    out(`Browser: ${target.label}`);
+    out(`Profile: ${profileDir}`);
+    out('\nSign in to each opened tab. When you are done, CLOSE THE BROWSER WINDOW (all windows) to save the session.');
+    const code = await exited;
+    if (code !== 0 || Date.now() - started < 4000) {
+      out(
+        '\nWarning: the browser exited early or with an error. The profile may already be open in another web-image-bridge browser\n' +
+          '(previous login window, or the shared browser). Run "web-image-bridge stop", close leftover windows, and retry.',
+      );
+      process.exitCode = 1;
+      return;
+    }
+    if (providers.includes('gemini') && new URL(selectorsFor('gemini').url).origin === GEMINI_ORIGIN) {
+      setGeminiConnection(profileDir, true);
+    }
+    out(`Session saved. Verify with: ${cliCommand('status --check' + (providers.length === 1 ? ' -P ' + providers[0] : ''))}`);
+  });
 }
 
 async function cmdStatus(argv: string[]): Promise<void> {
-  const { values } = parseArgs({ args: argv, options: { check: { type: 'boolean' }, json: { type: 'boolean' } } });
+  const { values } = parseArgs({ args: argv, options: {
+    check: { type: 'boolean' }, json: { type: 'boolean' }, provider: { type: 'string', short: 'P' },
+  } });
+  const providers = parseProviders(values.provider, true);
   const target = resolveBrowser();
   const saved = readSettings();
   const info: Record<string, unknown> = {
@@ -123,7 +133,7 @@ async function cmdStatus(argv: string[]): Promise<void> {
     appHome: APP_HOME,
   };
   if (values.check) {
-    const login = await checkLogin([...PROVIDERS]);
+    const login = await checkLogin(providers);
     info.login = login;
     const fix = Object.entries(login)
       .filter(([, st]) => st === 'logged_out' || st === 'captcha_required')

@@ -119,6 +119,8 @@ export interface ChannelView {
   enabled: boolean;
   /** Last known state; "unknown" before the first check. */
   login: LoginStatus;
+  /** An existing Google session alone does not connect Gemini to the bridge. */
+  needsConnection?: boolean;
   checkedAt?: number;
   /** Quota ran out a moment ago: a readable sentence. */
   cooldown?: string;

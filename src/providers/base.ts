@@ -246,19 +246,33 @@ export abstract class BaseProvider {
 
   protected async waitForPromptOrLogin(page: Page): Promise<Locator> {
     const deadline = Date.now() + this.cfg.timeouts.promptReadyMs;
+    const guestIndicators = this.cfg.loggedOutStrongIndicators ?? [];
     let captchaSince = 0;
     let guestSince = 0;
+    let readySince = 0;
     while (Date.now() < deadline) {
       const input = await firstVisible(page, this.cfg.promptInput, 0);
       if (input) {
         captchaSince = 0;
-        // ChatGPT shows the prompt box to signed-out visitors too, next to its login button.
-        if (!(await anyVisible(page, this.cfg.loggedOutStrongIndicators ?? []))) return input;
-        guestSince ||= Date.now();
-        if (Date.now() - guestSince >= 1500) throw new ProviderError('AUTH_REQUIRED', `${this.name}: not logged in (guest page).`);
-        await sleep(500);
+        if (!guestIndicators.length) return input;
+        // Both sites can render a guest composer before the login button. Conversely a
+        // signed-in page may briefly show that button while restoring its session.
+        const guest = await anyVisible(page, guestIndicators);
+        const now = Date.now();
+        if (guest) {
+          readySince = 0;
+          guestSince ||= now;
+          if (now - guestSince >= 1500) throw new ProviderError('AUTH_REQUIRED', `${this.name}: not logged in (guest page).`);
+        } else {
+          guestSince = 0;
+          readySince ||= now;
+          // Leave enough time for a final poll with short custom promptReadyMs values.
+          if (now - readySince >= 1000 || deadline - now < 200) return input;
+        }
+        await sleep(Math.min(500, Math.max(1, (deadline - now) / 2)));
         continue;
       }
+      readySince = 0;
       guestSince = 0;
       if (await this.detectCaptcha(page)) {
         captchaSince ||= Date.now();

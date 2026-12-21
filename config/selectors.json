@@ -27,7 +27,10 @@
       "button:has-text('登录')"
     ],
     "loggedOutStrongIndicators": [
-      "a[href*='accounts.google.com/ServiceLogin']"
+      "a[href*='accounts.google.com/v3/signin']",
+      "a[href*='accounts.google.com/ServiceLogin']",
+      ":is(header, [role='banner']) >> role=button[name=/^(Sign in|登录)$/i]",
+      ":is(header, [role='banner']) >> role=link[name=/^(Sign in|登录)$/i]"
     ],
     "captchaIndicators": [
       "iframe[src*='recaptcha']",
@@ -330,7 +333,9 @@
     ],
     "loggedOutStrongIndicators": [
       "button[data-testid='login-button']",
-      "a[data-testid='login-button']"
+      "a[data-testid='login-button']",
+      ":is(header, [role='banner']) >> role=button[name=/^(Log in|登录)$/i]",
+      ":is(header, [role='banner']) >> role=link[name=/^(Log in|登录)$/i]"
     ],
     "captchaIndicators": [
       "iframe[src*='challenges.cloudflare.com']",

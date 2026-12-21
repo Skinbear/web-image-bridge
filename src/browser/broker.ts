@@ -178,16 +178,24 @@ export async function ensureSharedBrowser(target: KeeperTarget, wanted: Visibili
   });
 }
 
+async function stopUnderLaunchLock(id: string, force: boolean): Promise<boolean> {
+  const info = await liveRunInfo(id);
+  if (!info) return false;
+  if (force) removeRunInfo(id, info.keeperPid);
+  else if (!unpublishIfIdle(info)) throw new Error('The shared browser is busy');
+  await closeBrowser(info);
+  return true;
+}
+
 /** Only an explicit CLI stop can interrupt a task. */
 export async function stopSharedBrowser(id: string, { force = false } = {}): Promise<boolean> {
-  return withLaunchLock(id, async () => {
-    const info = await liveRunInfo(id);
-    if (!info) return false;
-    if (force) removeRunInfo(id, info.keeperPid);
-    else if (!unpublishIfIdle(info)) throw new Error('The shared browser is busy');
-    await closeBrowser(info);
-    return true;
-  });
+  return withLaunchLock(id, () => stopUnderLaunchLock(id, force));
+}
+
+/** Keep the profile reserved from idle shutdown until the native login process exits.
+ * A competing keeper or login window must wait for the browser to flush its cookies. */
+export function withLoginWindow<T>(id: string, fn: (stopped: boolean) => Promise<T>): Promise<T> {
+  return withLaunchLock(id, async () => fn(await stopUnderLaunchLock(id, false)));
 }
 
 /** Ask the verified browser to flush cookies and exit. Only its keeper owns a

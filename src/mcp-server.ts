@@ -67,7 +67,7 @@ server.registerTool(
     title: '检查 Gemini / ChatGPT 网页登录状态 (check web login)',
     description:
       '检查本机浏览器 Profile 中 Gemini 与 ChatGPT 网页版的登录状态，返回自动检测到的浏览器（Edge / Chrome / Brave）、Profile 路径、' +
-      '各平台状态（logged_in / logged_out / captcha_required / unknown），以及未登录时可直接在终端执行的修复命令。约 5–15 秒。\n' +
+      '各平台状态（logged_in / logged_out / captcha_required / unknown），以及未登录时可直接在终端执行的修复命令。专用浏览器尚未连接 Gemini 时返回 logged_out，不会沿用 ChatGPT 的 Google 登录。约 5–15 秒。\n' +
       'Check login state of the Gemini and ChatGPT web apps in the local browser profile. Returns the detected browser, profile path, ' +
       'per-provider status and, when needed, a ready-to-run terminal command to fix it.',
     inputSchema: {

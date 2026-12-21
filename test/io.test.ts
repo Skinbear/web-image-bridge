@@ -8,6 +8,7 @@ import { after, test } from 'node:test';
 import { describeError } from '../src/errors.js';
 import { selectorGroups, selectorsFor } from '../src/providers/config.js';
 import { displayEndpoint } from '../src/browser/session.js';
+import { needsGeminiLogin } from '../src/browser/gemini-login.js';
 import { normalizeOptions } from '../src/runner.js';
 import { detectImageExt, imageMarkdown, ImageSaver, imageSize, sanitizeBaseName } from '../src/utils/image.js';
 import { InvalidInputError } from '../src/utils/input.js';
@@ -126,29 +127,50 @@ test('reports hide proxy credentials, endpoint paths and debugger tokens', () =>
   assert.equal(displayEndpoint('secret'), '(configured)');
 });
 
-test('login preserves a failed native launch exit code and never claims the session was saved', () => {
+function mockLogin(home: string, provider: string, code: number) {
   const script = [
     "import os from 'node:os'; import cp from 'node:child_process';",
     "import { syncBuiltinESMExports } from 'node:module'; import { EventEmitter } from 'node:events';",
     'const home = process.argv[1]; os.homedir = () => home;',
-    "process.argv = [process.execPath, 'cli', 'login', '-P', 'gemini'];",
+    "const [provider, code] = process.argv.slice(2);",
+    "process.argv = [process.execPath, 'cli', 'login', '-P', provider];",
     'const spawn = cp.spawn;',
     'cp.spawn = (cmd, args, options) => {',
     '  if (cmd !== process.env.BROWSER_PATH) return spawn(cmd, args, options);',
     '  const child = new EventEmitter();',
-    "  setImmediate(() => child.emit('exit', 1));",
+    "  const now = Date.now; Date.now = () => now() + 5000;",
+    "  setImmediate(() => child.emit('exit', Number(code)));",
     '  return child;',
     '};',
     'syncBuiltinESMExports();',
     "await import('./src/cli.ts');",
   ].join('\n');
-  const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, dir], {
+  return spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, home, provider, String(code)], {
     encoding: 'utf-8', timeout: 10_000, windowsHide: true,
     env: { ...process.env, BROWSER_CDP_URL: '', BROWSER_PATH: path.resolve('package.json') },
   });
+}
+
+test('only a completed native Gemini or all login connects Gemini for this profile', () => {
+  const site = selectorsFor('gemini').url;
+  const profile = (home: string) => path.join(home, '.web-image-bridge', 'profiles', 'custom');
+  const child = mockLogin(dir, 'gemini', 1);
   assert.equal(child.status, 1, child.stderr);
   assert.match(child.stdout, /browser exited early/);
   assert.doesNotMatch(child.stdout, /Session saved/);
+  assert.equal(needsGeminiLogin(profile(dir), site), true);
+  for (const provider of ['chatgpt', 'gemini', 'all']) {
+    const home = path.join(dir, provider);
+    const result = mockLogin(home, provider, 0);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Session saved/);
+    assert.ok(fs.existsSync(profile(home)));
+    assert.equal(needsGeminiLogin(profile(home), site), provider === 'chatgpt');
+  }
+  const connected = path.join(dir, 'gemini');
+  assert.equal(mockLogin(connected, 'chatgpt', 0).status, 0);
+  assert.equal(needsGeminiLogin(profile(connected), site), false, 're-login to ChatGPT preserves an explicit Gemini choice');
+  assert.equal(describeError(new Error('Timed out waiting for lock: browser-custom.launch.lock')).code, 'BROWSER_BUSY');
 });
 
 test('inspect covers nested controls and excludes regexes and strategy names', () => {

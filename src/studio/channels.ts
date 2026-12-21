@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { GEMINI_ORIGIN, needsGeminiLogin, setGeminiConnection } from '../browser/gemini-login.js';
 import { lockKeyFor, runExclusive } from '../browser/queue.js';
 import { acquireSharedSession, profileDirFor, releaseSharedSession } from '../browser/session.js';
 import { describeError } from '../errors.js';
@@ -23,7 +24,7 @@ const KNOWN: readonly string[] = ['logged_in', 'logged_out', 'captcha_required',
 // even when the user originally signed in to ChatGPT with Google.
 const SIGN_IN = {
   chatgpt: { origin: 'https://chatgpt.com', domain: /^\.?(?:(?:[\w-]+\.)*chatgpt\.com|(?:(?:auth|chat)\.)?openai\.com)$/i },
-  gemini: { origin: 'https://gemini.google.com', domain: /^\.?(?:(?:accounts|gemini)\.)?google\.com$/i },
+  gemini: { origin: GEMINI_ORIGIN, domain: /^\.?(?:(?:accounts|gemini)\.)?google\.com$/i },
 };
 const EXTERNAL_BROWSER = '使用外部浏览器时，请在该浏览器中手动退出登录。';
 
@@ -36,6 +37,7 @@ async function clearLogin(channel: Channel): Promise<void> {
         throw new InvalidInputError(EXTERNAL_BROWSER);
       }
       await session.context.clearCookies({ domain: SIGN_IN[channel].domain });
+      if (channel === 'gemini') setGeminiConnection(session.profileDir, false);
     } finally {
       releaseSharedSession(session);
     }
@@ -58,8 +60,12 @@ export class Channels {
   private readonly busy = new Map<Channel, NonNullable<ChannelView['busy']>>();
   private readonly problems = new Map<Channel, string>();
 
-  constructor(file: string, private readonly onChange: () => void) {
+  constructor(file: string, private readonly onChange: () => void, private readonly profileDir: string | null) {
     this.store = new JsonStore<Seen>(file, {});
+  }
+
+  private get geminiDisconnected(): boolean {
+    return needsGeminiLogin(this.profileDir, siteOf('gemini'));
   }
 
   view(): ChannelView[] {
@@ -71,8 +77,9 @@ export class Channels {
       label: PROVIDER_LABEL[id],
       site: siteOf(id),
       enabled: enabled.includes(id),
-      login: seen[id]?.login ?? 'unknown',
-      checkedAt: seen[id]?.checkedAt,
+      ...(id === 'gemini' && this.geminiDisconnected
+        ? { login: 'logged_out' as const, needsConnection: true }
+        : { login: seen[id]?.login ?? 'unknown', checkedAt: seen[id]?.checkedAt }),
       cooldown: cooldown[id],
       busy: this.busy.get(id),
       problem: this.problems.get(id),
@@ -140,6 +147,7 @@ export class Channels {
       }
       this.busy.delete(c);
       if (KNOWN.includes(state)) return this.seen(c, state as LoginStatus);
+      await this.remember(c, 'unknown').catch((e) => log.warn('could not save the login state', e));
       this.problems.set(c, state.replace(/^error: /, '').split('\n')[0].slice(0, 300));
       this.onChange();
     }));
@@ -173,5 +181,5 @@ export class Channels {
     child.once('close', ended);
   }
 
-  stamp = () => this.store.stamp();
+  stamp = () => this.store.stamp() + (this.geminiDisconnected ? '-disconnected' : '');
 }

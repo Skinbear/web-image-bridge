@@ -100,6 +100,7 @@ ChatGPT（chatgpt.com/images），把图片保存到本地磁盘，返回绝对�
 - 完成后把结果里的 `markdown` **原样**放进回复，图片就会直接显示；再写上保存的绝对路径（以及尺寸）。不要自己拼图片地址：盘符前加 `/`（`/D:/…`）或用反斜杠都会显示「图片无法预览」。
 - 只有客户端显示不了本地图片时才用 `return_preview: true`。
 - 调用前不必每次 `check_web_image_auth`；只在第一次使用、或上次报登录相关错误后检查。
+- 用户用 Google 登录 ChatGPT 时，专用浏览器不会据此连接 Gemini。0.5.6 起首次使用 Gemini（包括从旧版升级后）需要用户在工作室点 Gemini 的「登录」或执行 `login -P gemini`。未连接时返回 `logged_out`。
 
 ## 5. 异常恢复
 

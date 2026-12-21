@@ -15,6 +15,8 @@ const { Channels } = await import('../src/studio/channels.js');
 const { Studio } = await import('../src/studio/studio.js');
 const { READ_OPS, WRITE_OPS } = await import('../src/studio/types.js');
 const { selectorsFor } = await import('../src/providers/config.js');
+const { needsGeminiLogin, setGeminiConnection } = await import('../src/browser/gemini-login.js');
+const { checkLogin, generate, listModels } = await import('../src/runner.js');
 const { heldLocks, runExclusive } = await import('../src/browser/queue.js');
 const { writeRunInfo, RUN_DIR } = await import('../src/browser/broker.js');
 const { closeSharedSession, profileDirFor, resolveBrowser } = await import('../src/browser/session.js');
@@ -36,6 +38,15 @@ test('logout is a write for one provider, never an external browser or a custom 
   fs.writeFileSync(file, JSON.stringify({ gemini: { ...selectorsFor('gemini'), url: 'https://other.invalid/' } }), 'utf-8');
   process.env.WIB_SELECTORS = file;
   await assert.rejects(studio.call('logout', { provider: 'gemini' }), /自定义网站/);
+  assert.equal(studio.busy, false);
+});
+
+test('a stale studio draft cannot submit to a disabled channel', async (t) => {
+  const env = process.env;
+  t.after(() => { process.env = env; });
+  process.env = { ...env, BROWSER_CDP_URL: 'http://cdp.invalid', DISABLED_PROVIDERS: 'gemini' };
+  const studio = new Studio(() => '', path.join(home, 'disabled'));
+  await assert.rejects(studio.call('generate', { prompt: 'stale', provider: 'gemini' }), /Gemini 已停用/);
   assert.equal(studio.busy, false);
 });
 
@@ -69,9 +80,28 @@ test('local logout waits for the channel lock, isolates cookies and persists suc
   }));
   const file = path.join(home, 'channels.json');
   const events = new EventEmitter();
-  const channels = new Channels(file, () => { if (!channels.changingSession) events.emit('idle'); });
+  const channels = new Channels(file, () => { if (!channels.changingSession) events.emit('idle'); }, profileDir);
   await channels.seen('chatgpt', 'logged_in');
   await channels.seen('gemini', 'logged_in');
+  // An old check may have seen Google's session from ChatGPT. It cannot authorize
+  // any requests, even with Google cookies present and a warm browser connection.
+  const site = selectorsFor('gemini').url;
+  const disconnected = channels.stamp();
+  assert.equal(channels.view()[1].login, 'logged_out');
+  assert.equal(channels.view()[1].needsConnection, true);
+  assert.equal(channels.view()[1].checkedAt, undefined);
+  assert.equal(needsGeminiLogin(null, site), false);
+  assert.equal(needsGeminiLogin(profileDir, 'https://other.invalid/'), false);
+  assert.deepEqual(await checkLogin(['gemini'], { shared: true }), { gemini: 'logged_out' });
+  await assert.rejects(listModels('gemini'), { code: 'AUTH_REQUIRED' });
+  await assert.rejects(generate({ provider: 'gemini', allowFallback: false },
+    { prompt: 'must never reach Gemini', outputDir: home }, {}, { shared: true }), { code: 'AUTH_REQUIRED' });
+  assert.deepEqual(cookies, [...gpt, ...gemini, ...others]);
+
+  setGeminiConnection(profileDir, true);
+  assert.notEqual(channels.stamp(), disconnected);
+  assert.equal(needsGeminiLogin(profileDir, site), false);
+  assert.equal(needsGeminiLogin(path.join(home, 'different-profile'), site), true);
   const cleared = once(events, 'idle');
   await runExclusive('chatgpt', async () => {
     channels.logout('chatgpt');
@@ -83,18 +113,20 @@ test('local logout waits for the channel lock, isolates cookies and persists suc
   });
   await cleared;
   assert.deepEqual(cookies, [...gemini, ...others]);
-  assert.deepEqual(new Channels(file, () => {}).view().map((c) => c.login), ['logged_out', 'logged_in']);
+  assert.deepEqual(new Channels(file, () => {}, profileDir).view().map((c) => c.login), ['logged_out', 'logged_in']);
 
   fail = true;
   channels.logout('gemini');
   await once(events, 'idle');
   assert.equal(channels.view()[1].login, 'logged_in');
+  assert.equal(needsGeminiLogin(profileDir, site), false);
   assert.match(channels.view()[1].problem!, /无法确认退出登录/);
   fail = false;
   process.env.WIB_SERIAL = '1';
   channels.logout('gemini');
   await once(events, 'idle');
   assert.equal(channels.view()[1].login, 'logged_out');
+  assert.equal(needsGeminiLogin(profileDir, site), true);
   assert.equal(channels.view()[1].problem, undefined);
   assert.deepEqual(cookies, others);
   assert.deepEqual(locks, [['chatgpt'], ['gemini'], ['all-providers']]);

@@ -7,11 +7,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import { describeError } from '../errors.js';
-import { resolveBrowser } from '../browser/session.js';
+import { profileDirFor, resolveBrowser } from '../browser/session.js';
 import { heldLocks, serialMode } from '../browser/queue.js';
 import { PROJECT_ROOT } from '../providers/config.js';
 import { FileQuotaStore, QUOTA_STATE_FILE } from '../providers/quota-state.js';
-import { candidatesFor, type RouteRequest } from '../providers/router.js';
+import { candidatesFor, providerOrder, PROVIDER_LABEL, type RouteRequest } from '../providers/router.js';
 import { ProviderError } from '../providers/types.js';
 import { generate, listModels, makePreviews, quotaCooldowns } from '../runner.js';
 import { ASPECT_RATIO, InvalidInputError, outputPath } from '../utils/input.js';
@@ -112,7 +112,7 @@ export class Studio {
   private changes = 0;
   private waiting: (() => void)[] = [];
   /** Looked up once: it starts a program that reads the registry. */
-  private readonly browser = browserName();
+  private readonly browser = browserInfo();
 
   /** `studioUrl` makes the one-time address of the page in the browser. */
   constructor(private readonly studioUrl: () => string, dir = STUDIO_DIR) {
@@ -122,7 +122,7 @@ export class Studio {
     this.channels = new Channels(path.join(dir, 'channels.json'), () => {
       this.changed();
       this.jobs.start();
-    });
+    }, this.browser.profileDir);
     this.previews = new Previews(path.join(dir, 'previews'), async (files, side) => {
       if (this.channels.signingIn) throw new Error('the sign-in window is open');
       return makePreviews(files, side, { shared: true });
@@ -261,7 +261,7 @@ export class Studio {
       channels: this.channels.view(),
       settings: this.settings(),
       prompts: [...this.prompts.read()].reverse(),
-      browser: this.browser,
+      browser: this.browser.label,
       imageCount: this.library.size,
       update: this.updates.view(),
     };
@@ -310,6 +310,11 @@ export class Studio {
     },
     generate: async (request) => {
       if (this.updates.running) throw new InvalidInputError('正在更新程序，请等更新完成后再生成。');
+      // A previously released sidebar can still submit a stale draft or retry a disabled channel.
+      const provider = request.provider;
+      if (provider && provider !== 'auto' && !providerOrder(routeEnv()).includes(provider)) {
+        throw new InvalidInputError(`${PROVIDER_LABEL[provider]} 已停用，请重新选择渠道或在设置中启用它。`);
+      }
       if (request.reasoning && (!request.provider || request.provider === 'auto')) throw new InvalidInputError('请先选择推理强度对应的渠道。');
       if (request.provider === 'gemini' && (request.reasoning === 'instant' || request.reasoning === 'max')) {
         throw new InvalidInputError('Gemini 的推理强度可选低、中、高。');
@@ -442,10 +447,11 @@ function firstPlatform(route: RouteRequest): Channel {
   return candidates.find((p) => !cooling[p]) ?? candidates[0];
 }
 
-function browserName(): string {
+function browserInfo(): { label: string; profileDir: string | null } {
   try {
-    return resolveBrowser().label;
+    const target = resolveBrowser();
+    return { label: target.label, profileDir: target.cdpUrl ? null : profileDirFor(target) };
   } catch {
-    return '没有找到 Edge / Chrome / Brave';
+    return { label: '没有找到 Edge / Chrome / Brave', profileDir: null };
   }
 }

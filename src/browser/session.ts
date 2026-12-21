@@ -323,8 +323,7 @@ export async function openSession(opts: OpenSessionOptions = {}): Promise<Sessio
  * happen in an uncontrolled instance on the same profile dir. Resolves when the
  * user closes the browser and the process exits (cookies are flushed on exit).
  */
-export async function launchNativeForLogin(urls: string[]): Promise<{ target: BrowserTarget; profileDir: string; exited: Promise<number | null>; pid?: number }> {
-  const target = resolveBrowser();
+export async function launchNativeForLogin(urls: string[], target = resolveBrowser()): Promise<{ target: BrowserTarget; profileDir: string; exited: Promise<number | null>; pid?: number }> {
   if (target.cdpUrl) {
     throw new Error('BROWSER_CDP_URL is set: sign in directly in that browser instead of using "login".');
   }

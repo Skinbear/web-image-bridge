@@ -130,9 +130,17 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
   const drawing = { '/draw/gemini': [], '/draw/chatgpt': [] };
   let claims = 0;
   let pickerFailures = 0;
+  const guestPages = [];
   /** What the next Gemini pages lack, one entry per page. */
   const loading = [];
   const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/guest/')) {
+      guestPages.push(req.url);
+      const signIn = req.url.endsWith('gemini') ? '<a href="https://accounts.google.com/v3/signin">Sign in</a>' : '<header><button>登录</button></header>';
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end(`<textarea></textarea><script>setTimeout(() => document.body.insertAdjacentHTML('beforeend', '${signIn}'), 250)</script>`);
+      return;
+    }
     if (req.url === '/bad-picker') pickerFailures++;
     if (req.url === '/claim') {
       res.end('3333333' + ++claims + '-3333-3333-3333-333333333333');
@@ -178,6 +186,20 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
     assert.equal(info.appHome, path.join(home, '.web-image-bridge'));
     assert.equal(info.sharedBrowser, 'not running');
     isolated = true;
+    // Both guest pages show the composer before the sign-in link. Use the real
+    // bundled login selectors, with all requests confined to loopback.
+    const normalConfig = fs.readFileSync(file, 'utf-8');
+    const guests = Object.fromEntries(['gemini', 'chatgpt'].map((p) => [p, {
+      ...common, url: origin + '/guest/' + p, loggedOutStrongIndicators: bundled[p].loggedOutStrongIndicators,
+      timeouts: { ...common.timeouts, promptReadyMs: 7000 },
+    }]));
+    fs.writeFileSync(file, JSON.stringify(guests), 'utf-8');
+    for (const p of ['chatgpt', 'gemini']) {
+      const guest = JSON.parse(await cli('status', '--check', '-P', p, '--json'));
+      assert.deepEqual(guest.login, { [p]: 'logged_out' });
+      assert.deepEqual(guestPages.splice(0), ['/guest/' + p]);
+    }
+    fs.writeFileSync(file, normalConfig, 'utf-8');
     const results = await Promise.all(['chatgpt', 'gemini'].map(async (p) => {
       const json = JSON.parse(await cli('gen', '-p', 'test', '-P', p, '--no-fallback', '-f', 'same', '--json'));
       assert.equal(json.actualProvider, p);

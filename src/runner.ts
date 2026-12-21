@@ -2,13 +2,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Page } from 'playwright-core';
-import type { GenerateOptions, ProviderName, RunHooks } from './providers/types.js';
+import { ProviderError, type GenerateOptions, type ProviderName, type RunHooks } from './providers/types.js';
+import { selectorsFor } from './providers/config.js';
 import { createProvider } from './providers/index.js';
 import { cooldownLeft, cooldownMs, FileQuotaStore } from './providers/quota-state.js';
 import { candidatesFor, PROVIDER_LABEL, routeGenerate, clockZh, type RoutedResult, type RouteRequest } from './providers/router.js';
 import { lockKeyFor, runExclusive, runGeneration } from './browser/queue.js';
 import { acquireSharedSession, displayEndpoint, openSession, profileDirFor, releaseSharedSession, resolveBrowser, type OpenSessionOptions, type Session } from './browser/session.js';
 import { liveRunInfo } from './browser/broker.js';
+import { needsGeminiLogin } from './browser/gemini-login.js';
 import { visibilityForTask } from './browser/visibility.js';
 import { cliCommand } from './errors.js';
 import { recordGenerated } from './studio/library.js';
@@ -70,6 +72,15 @@ async function withPage<T>(session: Session, fn: (page: Page) => Promise<T>): Pr
   }
 }
 
+/** Check under the provider lock, including after waiting for a concurrent logout.
+ * Never open a Gemini page on the strength of ChatGPT's Google sign-in. */
+async function withProviderPage<T>(session: Session, name: ProviderName, fn: (page: Page) => Promise<T>): Promise<T> {
+  if (name === 'gemini' && needsGeminiLogin(session.profileDir, selectorsFor(name).url)) {
+    throw new ProviderError('AUTH_REQUIRED', 'gemini: connect Gemini explicitly with login -P gemini first.');
+  }
+  return withPage(session, fn);
+}
+
 let taskSeq = 0;
 /**
  * Hold a lock of our own (unique key, never waits) for a whole task, on top of the per-provider
@@ -115,7 +126,7 @@ export async function generate(
               const options = route.provider && route.provider !== 'auto' && route.provider !== provider
                 ? { ...opts, mode: undefined, reasoning: undefined } : opts;
               // Leaving withPage closes the page, which ends whatever a cancelled provider still waits for.
-              const made = withPage(session, (page) => cancellable(() => createProvider(provider).generate(session.context, page, options, hooks), signal));
+              const made = withProviderPage(session, provider, (page) => cancellable(() => createProvider(provider).generate(session.context, page, options, hooks), signal));
               made.then(() => hooks.onAttempt?.(provider), (e) => hooks.onAttempt?.(provider, e));
               return made;
             },
@@ -134,7 +145,7 @@ export async function generate(
 export async function listModels(provider: ProviderName): Promise<string[]> {
   return withTaskLock((key) =>
     withSession(true, { visibility: visibilityForTask([provider]), heldKeys: [key] }, (session) =>
-      runExclusive(lockKeyFor(provider), () => withPage(session, (page) => createProvider(provider).listModels(page))),
+      runExclusive(lockKeyFor(provider), () => withProviderPage(session, provider, (page) => createProvider(provider).listModels(page))),
     ),
   );
 }
@@ -144,7 +155,8 @@ export async function checkLogin(providers: ProviderName[], run: RunOptions = {}
     withSession(!!run.shared, { visibility: visibilityForTask(providers), heldKeys: [key] }, async (session) => {
       const out: Record<string, string> = {};
       for (const name of providers) {
-        out[name] = await runExclusive(lockKeyFor(name), () => withPage(session, (page) => createProvider(name).checkLogin(page))).catch((e) => {
+        out[name] = await runExclusive(lockKeyFor(name), () => withProviderPage(session, name, (page) => createProvider(name).checkLogin(page))).catch((e) => {
+          if (e instanceof ProviderError && e.code === 'AUTH_REQUIRED') return 'logged_out';
           return `error: ${e instanceof Error ? e.message : String(e)}`;
         });
       }

@@ -215,7 +215,7 @@ export function describeError(e: unknown, providerHint?: string): ErrorReport {
   if (/BROWSER_CDP_URL is set/i.test(message)) {
     return { ...base, code: 'INVALID_INPUT', reason: '已设置 BROWSER_CDP_URL，请直接在指定的浏览器中登录。', recovery: ['如要使用独立的浏览器资料，请先取消该环境变量再运行登录命令。'] };
   }
-  if (/exited right after start|probably open in another window/i.test(message)) {
+  if (/exited right after start|probably open in another window|Timed out waiting for lock: browser-.*\.launch\.lock/i.test(message)) {
     return {
       ...base,
       code: 'BROWSER_BUSY',

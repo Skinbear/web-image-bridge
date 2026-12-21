@@ -68,19 +68,21 @@ function ChannelCard({ channel, enabled, onEnabled }: { channel: ChannelView; en
     });
     if (confirmed) await run('logout', { provider: id });
   }
-  const other = state.settings.allowFallback && state.channels.some((c) => c.id !== id && c.enabled && !c.cooldown);
+  const other = state.settings.allowFallback && state.channels.some((c) => c.id !== id && c.enabled && !c.cooldown && !c.needsConnection);
   return (
     <li class="channel">
       <div class="head">
         <strong>{channel.label}</strong><Status channel={channel} time />
         <label class="check"><input type="checkbox" role="switch" checked={enabled} onChange={(e) => onEnabled(e.currentTarget.checked)} />启用</label>
       </div>
-      <p class="note">{busy === 'login' ? '请在弹出的浏览器窗口里登录，完成后关掉那个窗口，这里会自动更新。' : `使用你在 ${channel.site.replace(/^https?:\/\/([^/]+).*$/, '$1')} 的网页账号，不需要 API Key。`}</p>
+      <p class="note">{busy === 'login' ? '请在弹出的浏览器窗口里登录，完成后关掉那个窗口，这里会自动更新。'
+        : channel.needsConnection ? '要使用 Gemini，请点「登录」确认 Google 账号。仅登录 ChatGPT 不会连接 Gemini。'
+        : `使用你在 ${channel.site.replace(/^https?:\/\/([^/]+).*$/, '$1')} 的网页账号，不需要 API Key。`}</p>
       {channel.cooldown && <p class="note" data-warn>{channel.cooldown}。{other && '这段时间会先用另一个渠道。'}</p>}
       {channel.problem && <p class="note" data-bad>{channel.problem}</p>}
       <div class="row">
         <Button icon="login" look={channel.login === 'logged_in' ? undefined : 'primary'} disabled={wait} onClick={() => void login(id)}>{channel.login === 'logged_in' ? '重新登录' : channel.login === 'captcha_required' ? '完成验证' : '登录'}</Button>
-        <Button icon="again" disabled={wait} onClick={() => void run('check_login', { provider: id })}>{busy === 'checking' ? '正在检查…' : '检查状态'}</Button>
+        {!channel.needsConnection && <Button icon="again" disabled={wait} onClick={() => void run('check_login', { provider: id })}>{busy === 'checking' ? '正在检查…' : '检查状态'}</Button>}
         {channel.login !== 'logged_out' && <Button icon="logout" look="plain" disabled={wait} onClick={() => void logout()}>退出登录</Button>}
         {channel.cooldown && <Button onClick={() => void run('clear_cooldown', { provider: id }, '已解除，下次会先试这个渠道')}>额度已恢复</Button>}
       </div>

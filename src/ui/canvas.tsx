@@ -204,6 +204,7 @@ function Failure({ job }: { job: Job }) {
   const app = useReady();
   const { error } = job;
   const busy = app.state.channels.some((c) => c.busy);
+  const disabled = app.state.channels.some((c) => c.id === job.request.provider && !c.enabled);
   const signIn = /AUTH|CAPTCHA|UNAVAILABLE/.test(error?.code ?? '') ? app.state.channels.filter((c) => c.enabled && ['logged_out', 'captcha_required'].includes(c.login)) : [];
   return (
     <div class="card job" data-bad={job.status === 'failed' || undefined}>
@@ -214,7 +215,7 @@ function Failure({ job }: { job: Job }) {
       <p class="quote">{job.request.prompt}</p>
       <div class="row">
         {signIn.map((c) => <Button key={c.id} icon="login" look="primary" disabled={busy} onClick={() => void app.login(c.id)}>{c.login === 'captcha_required' ? `去 ${c.label} 完成验证` : `登录 ${c.label}`}</Button>)}
-        <Button icon="again" onClick={() => void app.generate(job.request)}>再试一次</Button>
+        {!disabled && <Button icon="again" onClick={() => void app.generate(job.request)}>再试一次</Button>}
         <Button icon="edit" onClick={() => void app.reuse(job.request)}>修改后再试</Button>
       </div>
     </div>

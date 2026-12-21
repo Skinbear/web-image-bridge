@@ -9,6 +9,7 @@ import { firstVisible, type GenerationWait, type ImageCandidate } from '../src/p
 import { NetworkImageCapture } from '../src/providers/capture.js';
 import { ChatGPTProvider } from '../src/providers/chatgpt.js';
 import { GeminiProvider } from '../src/providers/gemini.js';
+import { selectorsFor } from '../src/providers/config.js';
 import { createLogger } from '../src/utils/logger.js';
 
 const png = Buffer.alloc(32 * 1024);
@@ -69,6 +70,59 @@ it('uses the first visible match even when a hidden duplicate precedes it', asyn
     }),
   } as unknown as Page;
   assert.equal(await firstVisible(page, ['button'], 0), visible);
+});
+
+function loginPage(provider: GeminiProvider | ChatGPTProvider, visible: (selector: string, elapsed: number) => boolean) {
+  const cfg = selectorsFor(provider.name);
+  const start = Date.now();
+  return {
+    goto: async () => {},
+    url: () => cfg.url,
+    title: async () => '',
+    isClosed: () => false,
+    locator: (selector: string) => ({
+      filter() { return this; },
+      first() { return this; },
+      isVisible: async () => selector === cfg.promptInput[0] || visible(selector, Date.now() - start),
+    }),
+  } as unknown as Page;
+}
+
+it('a guest composer does not prove login, even when the sign-in control arrives later', async (t) => {
+  fakeClock(t);
+  for (const [provider, signal, delay] of [
+    [new GeminiProvider(), 'accounts.google.com/v3/signin', 0],
+    [new GeminiProvider(), 'accounts.google.com/ServiceLogin', 100],
+    [new ChatGPTProvider(), 'login-button', 600],
+  ] as const) {
+    const page = loginPage(provider, (sel, elapsed) => sel.includes(signal) && elapsed >= delay);
+    assert.equal(await provider.checkLogin(page), 'logged_out', signal);
+  }
+});
+
+it('ignores a transient login control and weak sign-in text beside a signed-in composer', async (t) => {
+  fakeClock(t);
+  const provider = new GeminiProvider();
+  const page = loginPage(provider, (sel, elapsed) =>
+    (sel.includes('accounts.google.com/ServiceLogin') && elapsed < 700) || sel === "button:has-text('登录')");
+  assert.equal(await provider.checkLogin(page), 'logged_in');
+});
+
+it('custom composers do not time out waiting for guest indicators', async (t) => {
+  fakeClock(t);
+  class Custom extends GeminiProvider {
+    constructor(promptReadyMs: number, loggedOutStrongIndicators?: string[]) {
+      super();
+      this.cfg = { ...this.cfg, loggedOutStrongIndicators, timeouts: { ...this.cfg.timeouts, promptReadyMs } };
+    }
+  }
+  const start = Date.now();
+  const simple = new Custom(3000);
+  assert.equal(await simple.checkLogin(loginPage(simple, () => false)), 'logged_in');
+  assert.equal(Date.now(), start);
+  const quick = new Custom(50, ['#signin']);
+  assert.equal(await quick.checkLogin(loginPage(quick, () => false)), 'logged_in');
+  assert.ok(Date.now() - start < 50);
 });
 
 class TestProvider extends GeminiProvider {

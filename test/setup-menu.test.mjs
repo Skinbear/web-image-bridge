@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // Run the real menu against a disposable installation, fake CLI and isolated client directories.
-function fixture(t) {
+function fixture(t, loginOk = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wib menu-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const project = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -31,8 +31,8 @@ function fixture(t) {
     const out = (data) => process.stdout.write(JSON.stringify(data));
     const args = process.argv.slice(2);
     fs.appendFileSync('commands.log', JSON.stringify(args) + '\\n', 'utf-8');
-    if (args[0] !== 'status') process.exitCode = 1;
-    else out({ login: { chatgpt: 'logged_in', gemini: 'logged_out' }, browser: { label: 'Test Browser' }, outputDir: 'Test Output' });
+    if (args[0] !== 'status') process.exitCode = ${loginOk} && ['login', 'config'].includes(args[0]) ? 0 : 1;
+    else out({ login: { chatgpt: 'logged_in', gemini: '${loginOk ? 'logged_in' : 'logged_out'}' }, browser: { label: 'Test Browser' }, outputDir: 'Test Output' });
   `, 'utf-8');
   const run = (...args) => {
     const result = spawnSync(process.execPath, [path.join(root, 'scripts', 'setup.mjs'), ...args], {
@@ -83,6 +83,17 @@ test('setup: one CLI call supplies status, failed commands return nonzero', (t) 
   assert.match(fs.readFileSync(path.join(root, 'commands.log'), 'utf-8'), /\["studio"\]\n$/);
   assert.equal(run('connect', '--connect', 'dsh').status, 1);
   assert.equal(run('connect', '--connect', 'none').status, 0);
+});
+
+test('setup: after a single-platform login only that platform is probed and displayed', (t) => {
+  const { root, run } = fixture(t, true);
+  for (const platform of ['chatgpt', 'gemini', 'all']) {
+    const result = run('login', '--login', platform);
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    const last = fs.readFileSync(path.join(root, 'commands.log'), 'utf-8').trim().split('\n').at(-1);
+    assert.deepEqual(JSON.parse(last), ['status', '--check', '--json', ...(platform === 'all' ? [] : ['-P', platform])]);
+    assert.equal(result.stdout.match(/已登录/g)?.length, platform === 'all' ? 2 : 1);
+  }
 });
 
 test('setup: validate all selected clients before writing and connect each once', (t) => {

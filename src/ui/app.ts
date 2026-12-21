@@ -217,7 +217,9 @@ export function useStudio(host: Host) {
       /** Put the choices of an earlier image back into the panel. */
       async reuse(from: Pick<GenerateRequest, 'prompt' | 'provider' | 'aspectRatio' | 'references' | 'mode' | 'reasoning' | 'allowFallback'>) {
         const ids = from.references ?? [];
-        const references = ids.length ? (await run('list_images', { ids }))?.items ?? [] : [];
+        // Library results are newest first. "First picture" in the prompt must keep its meaning.
+        const items = ids.length ? (await run('list_images', { ids }))?.items ?? [] : [];
+        const references = ids.map((id) => items.find((item) => item.id === id)).filter((item) => item !== undefined);
         if (references.length < ids.length) toast({ text: '有参考图已不在素材库里。', bad: true });
         setWholeDraft((d) => ({
           ...d, prompt: from.prompt, provider: from.provider ?? 'auto', aspectRatio: from.aspectRatio, ...pickerValues(from),
