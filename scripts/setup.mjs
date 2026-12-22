@@ -17,6 +17,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import * as clients from './lib/clients.mjs';
+import { sourceToRecycle } from './lib/source.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST = path.join(ROOT, 'dist');
@@ -249,8 +250,10 @@ const CLIENTS = {
     },
     disconnect: () => {
       const connected = CLIENTS['claude-code'].connected();
-      if (connected && !shell(`claude mcp remove --scope user ${clients.SERVER_NAME}`)) throw new Error('claude mcp remove 执行失败');
-      return clients.removeSkill(CLAUDE_CODE_SKILLS) || connected;
+      if (connected && hasCommand('claude') && !shell(`claude mcp remove --scope user ${clients.SERVER_NAME}`)) throw new Error('claude mcp remove 执行失败');
+      // The command may already be gone. Its user config and Skill can still exist.
+      const removed = clients.jsonDisconnect(CLAUDE_CODE_FILE);
+      return clients.removeSkill(CLAUDE_CODE_SKILLS) || removed || connected;
     },
     after: '重新打开 Claude Code',
   },
@@ -511,7 +514,6 @@ function systemProxy() {
 
 const updateNotes = () => readJson(UPDATE_FILE) ?? {};
 function noteUpdate(patch) {
-  fs.mkdirSync(path.dirname(UPDATE_FILE), { recursive: true });
   const tmp = `${UPDATE_FILE}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify({ ...updateNotes(), ...patch }, null, 2), 'utf-8');
   fs.renameSync(tmp, UPDATE_FILE);
@@ -568,6 +570,10 @@ function latestVersion() {
 }
 
 function doCheckUpdate() {
+  // A detached check can outlive uninstall. Never recreate a removed data
+  // directory when the network request finally finishes.
+  const dir = path.dirname(UPDATE_FILE);
+  fs.mkdirSync(dir, { recursive: true });
   const found = { checkedAt: Date.now(), problem: undefined };
   try {
     found.latest = latestVersion();
@@ -576,7 +582,7 @@ function doCheckUpdate() {
     delete found.latest;
     found.problem = e.message;
   }
-  noteUpdate(found);
+  if (fs.existsSync(dir)) noteUpdate(found);
   if (found.problem) return bad(`没有查到新版本：${found.problem}`);
   ok(isNewer(found.latest, version()) ? `有新版本 ${found.latest}（现在是 ${version()}）` : `已是最新版（${version()}）`);
 }
@@ -584,7 +590,7 @@ function doCheckUpdate() {
 /** The menu does not wait for the answer: it shows it the next time. */
 function checkInBackground() {
   if (/^(0|false|no|off)$/i.test(process.env.WIB_UPDATE_CHECK ?? '') || Date.now() - (updateNotes().checkedAt ?? 0) < CHECK_EVERY_MS) return;
-  spawn(process.execPath, [fileURLToPath(import.meta.url), 'check-update'], { detached: true, windowsHide: true, stdio: 'ignore' }).unref();
+  spawn(process.execPath, [fileURLToPath(import.meta.url), 'check-update'], { cwd: HOME, detached: true, windowsHide: true, stdio: 'ignore' }).unref();
 }
 
 async function doUpdate(opt = {}) {
@@ -592,6 +598,7 @@ async function doUpdate(opt = {}) {
   const { run } = updateNotes();
   if (run?.status === 'running' && run.pid !== process.pid && pidAlive(run.pid)) return bad('已经有一个更新在进行中，请等它完成');
   const note = (status, more) => noteUpdate({ run: { pid: process.pid, status, at: Date.now(), ...more } });
+  fs.mkdirSync(path.dirname(UPDATE_FILE), { recursive: true });
   try {
     note('running', { step: '正在下载新版本' });
     if (exists(ROOT, '.git')) {
@@ -628,6 +635,19 @@ function refreshSkills() {
 function tryRemove(target, label) {
   if (!fs.existsSync(target)) return true;
   try {
+    // The output folder is configurable. Never wipe it or a nested installation as application data.
+    const protectedDirs = [ROOT, HOME, settings().outputDir, process.env.WEB_IMAGE_OUTPUT_DIR, process.env.WIB_OUTPUT_DIR];
+    const dir = fs.realpathSync(target);
+    if (!fs.lstatSync(target).isDirectory()) return bad(`不是普通目录，已保留：${target}`);
+    for (const value of protectedDirs) {
+      if (typeof value !== 'string' || !value) continue;
+      const folder = path.resolve(ROOT, value);
+      if (!fs.existsSync(folder)) continue;
+      const relative = path.relative(dir, fs.realpathSync(folder));
+      if (!path.isAbsolute(relative) && relative.split(path.sep)[0] !== '..') {
+        return bad(`目录中包含图片保存位置、安装目录或用户主目录，已保留：${target}`);
+      }
+    }
     fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
     ok(`已删除${label}`);
     return true;
@@ -637,9 +657,42 @@ function tryRemove(target, label) {
   }
 }
 
+/** The installer itself lives here. Recycle the verified folder as a unit, never recursively delete it. */
+function recycleSource() {
+  try {
+    if (!sourceToRecycle(ROOT, HOME)) {
+      warn(`安装目录有改动、其他文件或无法确认是原版，已保留：${ROOT}`);
+      return true;
+    }
+    process.chdir(path.dirname(ROOT));
+    if (WIN) {
+      const moved = powershell(
+        "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; " +
+        "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($env:WIB_SOURCE, 'OnlyErrorDialogs', 'SendToRecycleBin', 'ThrowException')",
+        { WIB_SOURCE: ROOT },
+      );
+      if (!moved.ok) return bad(`无法移入回收站，请关闭占用安装目录的窗口并重试：${ROOT}`);
+    } else if (process.platform === 'darwin') {
+      fs.renameSync(ROOT, path.join(HOME, '.Trash', `web-image-bridge-${crypto.randomUUID()}`));
+    } else {
+      if (spawnSync('gio', ['trash', ROOT], { stdio: 'ignore' }).status !== 0) {
+        return bad(`回收站不可用，安装目录已保留：${ROOT}`);
+      }
+    }
+    if (fs.existsSync(ROOT)) return bad(`安装目录未能移入回收站。请关闭占用它的窗口并重试：${ROOT}`);
+    ok('安装目录和源码已移入回收站');
+    return true;
+  } catch (e) {
+    return bad(`安装目录未清理（${e.code ?? '无法检查目录'}），已保留：${ROOT}`);
+  }
+}
+
 async function doUninstall(opt = {}) {
   step('卸载');
-  say('会断开已接入的 AI 客户端，并删除依赖和编译文件。已经生成的图片不会动。');
+  const { run } = updateNotes();
+  if (run?.status === 'running' && pidAlive(run.pid)) return bad('正在更新程序，请等更新结束后再卸载。');
+  say('会断开 AI 客户端，清理本工具的 .wib-backup 备份和 Skill，删除依赖和编译文件。已生成的图片会保留。');
+  say(`未改动的安装目录（含源码）会移入回收站：${ROOT}`);
   if (!opt.yes && !(await yes('确定卸载吗？', false))) return;
   const wipe =
     opt['remove-data'] ??
@@ -648,7 +701,7 @@ async function doUninstall(opt = {}) {
   let clean = true;
   for (const c of Object.values(CLIENTS)) {
     try {
-      if (c.found() && c.disconnect()) {
+      if (c.disconnect()) {
         ok(`已从 ${c.label} 移除`);
         if (c.left) say(`  ${c.left}`);
       }
@@ -657,11 +710,12 @@ async function doUninstall(opt = {}) {
     }
   }
   if (WIN && removeShortcut()) ok('已删除桌面快捷方式');
-  if (wipe) clean = tryRemove(APP_HOME, '登录状态、设置和日志') && clean;
-  else if (fs.existsSync(APP_HOME)) say(dim(`登录状态和设置保留在 ${APP_HOME}`));
   clean = tryRemove(DIST, '编译文件') && clean;
   clean = tryRemove(path.join(ROOT, 'node_modules'), '依赖') && clean;
-  if (clean) say(`\n${green(bold('卸载完成。'))} 最后把这个文件夹删掉即可：${ROOT}`);
+  if (wipe) clean = tryRemove(APP_HOME, '登录状态、设置和日志') && clean;
+  else if (fs.existsSync(APP_HOME)) say(dim(`登录状态和设置保留在 ${APP_HOME}`));
+  if (clean) clean = recycleSource();
+  if (clean) say(`\n${green(bold('卸载完成。'))}`);
   return clean;
 }
 
@@ -708,7 +762,10 @@ async function menu() {
         ]);
     if (action === 'exit') return;
     const gone = await ACTIONS[action]();
-    if (action === 'uninstall' && gone) return;
+    if (action === 'uninstall' && gone) {
+      if (process.stdin.isTTY && process.stdout.isTTY) await readLine('按回车退出 ');
+      return;
+    }
   }
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "web-image-bridge",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "description": "Drive Gemini / ChatGPT web image generation through your logged-in local Chromium browser, exposed as CLI + MCP server (stdio) + Agent Skill.",
   "type": "module",
   "main": "dist/mcp-server.js",

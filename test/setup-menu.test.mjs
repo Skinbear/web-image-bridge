@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { sourceToRecycle, stampRelease } from '../scripts/lib/source.mjs';
 
 // Run the real menu against a disposable installation, fake CLI and isolated client directories.
 function fixture(t, loginOk = false) {
@@ -19,7 +20,7 @@ function fixture(t, loginOk = false) {
     PATH: root, SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT,
     WIB_TEST_NODE: process.execPath,
   };
-  for (const parts of [['scripts', 'setup.mjs'], ['scripts', 'lib', 'clients.mjs'], ['templates', 'SKILL.md']]) {
+  for (const parts of [['scripts', 'setup.mjs'], ['scripts', 'lib', 'clients.mjs'], ['scripts', 'lib', 'source.mjs'], ['templates', 'SKILL.md']]) {
     fs.cpSync(path.join(project, ...parts), path.join(root, ...parts));
   }
   fs.mkdirSync(home);
@@ -31,7 +32,7 @@ function fixture(t, loginOk = false) {
     const out = (data) => process.stdout.write(JSON.stringify(data));
     const args = process.argv.slice(2);
     fs.appendFileSync('commands.log', JSON.stringify(args) + '\\n', 'utf-8');
-    if (args[0] !== 'status') process.exitCode = ${loginOk} && ['login', 'config'].includes(args[0]) ? 0 : 1;
+    if (args[0] !== 'status') process.exitCode = args[0] === 'stop' || (${loginOk} && ['login', 'config'].includes(args[0])) ? 0 : 1;
     else out({ login: { chatgpt: 'logged_in', gemini: '${loginOk ? 'logged_in' : 'logged_out'}' }, browser: { label: 'Test Browser' }, outputDir: 'Test Output' });
   `, 'utf-8');
   const run = (...args) => {
@@ -198,6 +199,119 @@ test('setup: first Claude Code connection passes both paths intact to the native
   ]);
 });
 
+function clientPaths(home) {
+  const desktop = process.platform === 'win32' ? path.join(home, 'Roaming', 'Claude')
+    : process.platform === 'darwin' ? path.join(home, 'Library', 'Application Support', 'Claude') : path.join(home, '.config', 'Claude');
+  return {
+    claude: path.join(desktop, 'claude_desktop_config.json'),
+    code: path.join(home, '.claude.json'),
+    codeSkill: path.join(home, '.claude', 'skills', 'web-image-bridge', 'SKILL.md'),
+    dsh: path.join(home, '.dsh', 'cordis.patch.yml'),
+    dshSkill: path.join(home, '.dsh', 'skills', 'web-image-bridge', 'SKILL.md'),
+  };
+}
+
+function seed(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text, 'utf-8');
+}
+
+const oldSkill = '---\nname: web-image-bridge\n---\nprevious version\n';
+
+test('setup: Windows launcher returns the right status even after its folder moves', { skip: process.platform !== 'win32' }, (t) => {
+  const { root, env } = fixture(t);
+  const copy = path.join(root, 'installation copy');
+  seed(path.join(copy, 'scripts', 'setup.mjs'), `
+    import fs from 'node:fs';
+    import { fileURLToPath } from 'node:url';
+    import path from 'node:path';
+    const dir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+    if (process.argv[2] === 'uninstall') fs.renameSync(dir, dir + '.moved');
+    else if (process.argv[2] !== 'status') process.exitCode = 1;
+  `);
+  const bat = fileURLToPath(new URL('../install.bat', import.meta.url));
+  fs.copyFileSync(bat, path.join(copy, 'install.bat'));
+  env.PATH = [path.dirname(process.execPath), path.join(env.SystemRoot, 'System32')].join(path.delimiter);
+  for (const [command, expected] of [['status', 0], ['bad-command', 1], ['uninstall', 0]]) {
+    const result = spawnSync(env.ComSpec, ['/d', '/c', 'install.bat', command], {
+      cwd: copy, env, encoding: 'utf-8', windowsHide: true, input: '', timeout: 10_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, expected, command + result.stdout + result.stderr);
+    assert.equal(result.stderr, '');
+  }
+  assert.ok(fs.existsSync(copy + '.moved'));
+});
+
+test('setup: connecting backs up client files, uninstall removes only the bridge and its backups', (t) => {
+  const { root, home, run } = fixture(t);
+  const { claude, code, codeSkill, dsh, dshSkill } = clientPaths(home);
+  const original = { preferences: { theme: 'dark' }, mcpServers: { other: { command: 'other' } } };
+  const patch = '- insert:\n    - id: another-plugin\n';
+  const files = [[claude, JSON.stringify(original)], [dsh, patch], [dshSkill, oldSkill]];
+  for (const [file, text] of files) seed(file, text);
+  const connected = run('connect', '--connect', 'claude,dsh');
+  assert.equal(connected.status, 0, connected.stdout + connected.stderr);
+  for (const [file, text] of files) assert.equal(fs.readFileSync(file + '.wib-backup', 'utf-8'), text);
+
+  // The user changed a setting after setup. Restoring the backup would lose their change.
+  const current = JSON.parse(fs.readFileSync(claude, 'utf-8'));
+  current.preferences.theme = 'light';
+  seed(claude, JSON.stringify(current));
+  // Claude Code left its files behind but is no longer on the fixture's PATH.
+  const bridge = { command: process.execPath, args: [path.join(root, 'dist', 'mcp-server.js')] };
+  seed(code, JSON.stringify({ ...original, mcpServers: { ...original.mcpServers, 'web-image-bridge': bridge } }));
+  seed(codeSkill, oldSkill);
+  const removed = run('uninstall', '--yes');
+  assert.equal(removed.status, 0, removed.stdout + removed.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(claude, 'utf-8')), { ...original, preferences: { theme: 'light' } });
+  assert.deepEqual(JSON.parse(fs.readFileSync(code, 'utf-8')), original);
+  assert.equal(fs.readFileSync(dsh, 'utf-8'), patch);
+  for (const file of [claude, code, dsh, dshSkill, codeSkill]) assert.equal(fs.existsSync(file + '.wib-backup'), false, file);
+  for (const file of [dshSkill, codeSkill]) assert.equal(fs.existsSync(path.dirname(file)), false, file);
+});
+
+test('setup: repeat uninstall can remove orphaned backups without touching other files', (t) => {
+  const { root, home, run } = fixture(t);
+  const first = run('uninstall', '--yes');
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  assert.equal(fs.existsSync(path.join(root, 'dist')), false);
+
+  // Simulate leftovers of an older uninstall, with no live configuration or SKILL.md.
+  const paths = clientPaths(home);
+  for (const file of Object.values(paths)) {
+    const old = file.endsWith('SKILL.md') ? oldSkill : file === paths.dsh ? '[]\n' : '{}';
+    seed(file + '.wib-backup', old);
+  }
+  const personal = path.join(path.dirname(paths.codeSkill), 'notes.md');
+  const unrelated = path.join(path.dirname(paths.dsh), 'other.yml.wib-backup');
+  seed(personal, 'my notes');
+  seed(unrelated, 'other backup');
+  const removed = run('uninstall', '--yes');
+  assert.equal(removed.status, 0, removed.stdout + removed.stderr);
+  for (const file of Object.values(paths)) {
+    assert.equal(fs.existsSync(file + '.wib-backup'), false, file);
+    assert.equal(fs.existsSync(file), false, file);
+  }
+  assert.equal(fs.existsSync(path.dirname(paths.dshSkill)), false);
+  assert.equal(fs.readFileSync(personal, 'utf-8'), 'my notes');
+  assert.equal(fs.readFileSync(unrelated, 'utf-8'), 'other backup');
+});
+
+test('setup: uninstall protects custom image folders inside otherwise disposable directories', (t) => {
+  const { root, home, env, run } = fixture(t);
+  const data = path.join(home, '.web-image-bridge');
+  const outputDir = path.join(data, 'pictures');
+  env.WEB_IMAGE_OUTPUT_DIR = path.join(root, 'dist', 'art');
+  seed(path.join(data, 'settings.json'), JSON.stringify({ outputDir }));
+  const images = [outputDir, env.WEB_IMAGE_OUTPUT_DIR].map((dir) => path.join(dir, 'saved.png'));
+  for (const file of images) seed(file, 'keep');
+  const result = run('uninstall', '--yes', '--remove-data');
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /图片保存位置/);
+  for (const file of images) assert.equal(fs.readFileSync(file, 'utf-8'), 'keep');
+});
+
 test('setup: a failed or incomplete build keeps dist, a successful build replaces it', (t) => {
   const { root, home, run, mockBuild } = fixture(t);
   fs.mkdirSync(path.join(home, '.web-image-bridge'));
@@ -213,8 +327,76 @@ test('setup: a failed or incomplete build keeps dist, a successful build replace
   }
 });
 
+test('setup: recycle only a pristine release, never a modified ZIP, worktree or Git work in progress', (t) => {
+  const { root, home } = fixture(t);
+  const source = path.join(root, 'install copy');
+  const zip = path.join(root, 'unzipped');
+  const git = (...args) => {
+    const result = spawnSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'core.autocrlf=false', ...args], {
+      cwd: source, encoding: 'utf-8', windowsHide: true,
+    });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  if (spawnSync('git', ['--version'], { windowsHide: true }).status !== 0) return t.skip('no git');
+  seed(path.join(source, 'scripts', 'setup.mjs'), 'source');
+  seed(path.join(source, 'package.json'), '{"name":"web-image-bridge"}');
+  seed(path.join(source, 'install.bat'), 'installer');
+  seed(path.join(source, '.gitignore'), '*.log\n');
+  git('init', '-q', '-b', 'main');
+  git('remote', 'add', 'origin', 'https://github.com/Skinbear/web-image-bridge.git');
+  git('add', '.');
+  stampRelease(source);
+  fs.cpSync(source, zip, { recursive: true, filter: (file) => path.basename(file) !== '.git' });
+  assert.equal(sourceToRecycle(zip, home), true);
+  assert.equal(sourceToRecycle(zip, zip), false);
+  seed(path.join(zip, 'scripts', 'setup.mjs'), 'edited');
+  assert.equal(sourceToRecycle(zip, home), false);
+  seed(path.join(zip, 'scripts', 'setup.mjs'), 'source');
+  seed(path.join(zip, '.git'), 'gitdir: elsewhere');
+  assert.equal(sourceToRecycle(zip, home), false);
+  fs.unlinkSync(path.join(zip, '.git'));
+  seed(path.join(zip, 'output', 'custom.png'), 'user picture');
+  assert.equal(sourceToRecycle(zip, home), false);
+  git('add', '.');
+  git('commit', '-qm', 'release');
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  assert.equal(sourceToRecycle(source, home), true);
+  seed(path.join(source, 'notes.log'), 'ignored file');
+  assert.equal(sourceToRecycle(source, home), false);
+  fs.unlinkSync(path.join(source, 'notes.log'));
+  git('branch', 'local-work');
+  assert.equal(sourceToRecycle(source, home), false);
+  git('branch', '-d', 'local-work');
+  git('commit', '-q', '--allow-empty', '-m', 'unpublished');
+  assert.equal(sourceToRecycle(source, home), false);
+});
+
 /** What the studio reads. */
 const notes = (home) => JSON.parse(fs.readFileSync(path.join(home, '.web-image-bridge', 'studio', 'update.json'), 'utf-8'));
+
+test('setup: a pending update check cannot recreate the data directory after uninstall', (t) => {
+  const { root, home, env, run } = fixture(t);
+  const data = path.join(home, '.web-image-bridge');
+  fs.mkdirSync(path.join(root, '.git'));
+  fs.mkdirSync(path.join(data, 'studio'), { recursive: true });
+  // Simulate uninstall while the detached check waits for a reply from git.
+  const prelude = path.join(root, 'fetch.cjs');
+  fs.writeFileSync(prelude, `
+    const fs = require('node:fs');
+    const data = require('node:path').join(__dirname, 'home', '.web-image-bridge');
+    require('node:child_process').spawnSync = (command, args) => {
+      if (command !== 'git') throw new Error('unexpected command');
+      if (args[0] === 'fetch') fs.renameSync(data, data + '.removed');
+      return { status: 0, stdout: '{"version":"0.9.9"}' };
+    };
+    require('node:module').syncBuiltinESMExports();
+  `, 'utf-8');
+  env.NODE_OPTIONS = '--require ' + JSON.stringify(prelude);
+  const checked = run('check-update');
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.ok(fs.existsSync(data + '.removed'));
+  assert.equal(fs.existsSync(data), false);
+});
 
 test('setup: a new version is found in the ZIP and installed, a failed build can be repeated', { skip: process.platform !== 'win32' }, (t) => {
   const { root, home, env, run, mockBuild } = fixture(t);

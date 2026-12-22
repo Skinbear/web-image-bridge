@@ -41,5 +41,8 @@ for /f "tokens=1 delims=v." %%v in ('node --version 2^>nul') do set "NODE_MAJOR=
 exit /b 0
 
 :run
-rem One line: "update" replaces this file while it runs, and cmd reads the next line from disk.
-node "%~dp0scripts\setup.mjs" %* & (if errorlevel 1 if "%~1"=="" pause) & exit /b
+rem Release the working directory before uninstall sends this folder to the Recycle Bin.
+cd /d "%~dp0.."
+rem Keep this on one line. Update replaces the batch file, uninstall moves it.
+rem (goto) ends the batch without reopening it. ver resets its error code on success.
+node "%~dp0scripts\setup.mjs" %* & if errorlevel 1 ((if "%~1"=="" pause) & exit /b 1) else ((goto) 2>nul & ver >nul)

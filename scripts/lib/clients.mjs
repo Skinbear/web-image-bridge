@@ -9,6 +9,22 @@ import path from 'node:path';
 export const SERVER_NAME = 'web-image-bridge';
 const BEGIN = '# >>> web-image-bridge >>>';
 const END = '# <<< web-image-bridge <<<';
+const backupOf = (file) => `${file}.wib-backup`;
+
+/** Uninstall handles only the exact files we manage. Never follow links into other folders. */
+function regularFile(file) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) throw new Error(`${file} 不是普通文件，没有改动它`);
+  return !!stat;
+}
+
+/** Use after a successful disconnect, including a second uninstall of an older version. */
+function removeBackup(file) {
+  const backup = backupOf(file);
+  if (!regularFile(backup)) return false;
+  fs.unlinkSync(backup);
+  return true;
+}
 
 function readText(file) {
   try {
@@ -26,11 +42,12 @@ function writeText(file, previous, text) {
   const tmp = `${file}.${randomUUID()}.tmp`;
   try {
     if (previous !== null) {
-      if (!fs.lstatSync(file).isFile()) throw new Error(`${file} 不是普通文件，没有改动它`);
+      regularFile(file);
+      regularFile(backupOf(file));
       // Rename over an old backup to avoid following links or reusing permissive file modes.
       fs.copyFileSync(file, tmp, fs.constants.COPYFILE_EXCL);
       if (readText(tmp) !== previous) throw new Error(`${file} 已被其他程序修改，请重试`);
-      fs.renameSync(tmp, `${file}.wib-backup`);
+      fs.renameSync(tmp, backupOf(file));
     }
     fs.writeFileSync(tmp, text, { encoding: 'utf-8', flag: 'wx', mode: 0o600 });
     fs.renameSync(tmp, file);
@@ -83,11 +100,11 @@ export function jsonConnect(file, node, server, { existingOnly = false } = {}) {
 
 export function jsonDisconnect(file) {
   const text = readText(file);
-  if (text === null) return false;
   const cfg = parseConfig(file, text);
-  if (!cfg.mcpServers || !(SERVER_NAME in cfg.mcpServers)) return false;
+  if (!cfg.mcpServers || !(SERVER_NAME in cfg.mcpServers)) return removeBackup(file);
   delete cfg.mcpServers[SERVER_NAME];
   writeText(file, text, JSON.stringify(cfg, null, 2) + '\n');
+  removeBackup(file);
   return true;
 }
 
@@ -169,16 +186,17 @@ export function dshConnect(file, node, server) {
 
 export function dshDisconnect(file) {
   const old = readText(file);
-  if (old === null) return false;
+  if (old === null) return removeBackup(file);
   const managed = managedBlock(file, old);
   if (!managed) {
     if (hasDshEntry(old)) throw new Error(`${file} 里的 web-image-bridge 是手动添加的，请手动删除`);
-    return false;
+    return removeBackup(file);
   }
   const rest = managed.before + managed.after;
   const eol = old.includes('\r\n') ? '\r\n' : '\n';
   // An empty YAML document is null. The harness expects an array even after the last removal.
   writeText(file, old, patchLines(rest).length ? rest : withNewline(rest, eol) + '[]' + eol);
+  removeBackup(file);
   return true;
 }
 
@@ -198,12 +216,20 @@ export function installSkill(skillsDir, template) {
   writeText(file, old, next);
 }
 
-/** Removes only our SKILL.md, and the folder when nothing else is in it. */
+/** Updates leave a copy of the previous Skill. Older uninstallers removed just SKILL.md. */
 export function removeSkill(skillsDir) {
   const dir = path.join(skillsDir, SERVER_NAME);
+  const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (!stat.isDirectory()) throw new Error(`${dir} 不是普通目录，没有改动它`);
   const file = path.join(dir, 'SKILL.md');
-  if (!isOurSkill(readText(file))) return false;
-  fs.rmSync(file);
-  if (!fs.readdirSync(dir).length) fs.rmdirSync(dir);
+  let removed = false;
+  for (const candidate of [file, backupOf(file)]) {
+    if (!regularFile(candidate) || !isOurSkill(readText(candidate))) continue;
+    fs.unlinkSync(candidate);
+    removed = true;
+  }
+  if (fs.readdirSync(dir).length) return removed;
+  fs.rmdirSync(dir);
   return true;
 }

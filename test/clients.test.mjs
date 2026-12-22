@@ -23,6 +23,7 @@ test('JSON client: other servers and settings survive connect + disconnect', () 
   assert.ok(c.jsonConnected(f));
   assert.ok(c.jsonDisconnect(f));
   assert.equal(read(f), before);
+  assert.equal(fs.existsSync(f + '.wib-backup'), false);
   assert.equal(c.jsonDisconnect(f), false);
 });
 
@@ -83,6 +84,7 @@ test('dsh: block is appended once and removed exactly; manual entries are left a
   assert.match(read(f), /command: 'C:\\it''s\\node\.exe'/);
   assert.ok(c.dshDisconnect(f));
   assert.equal(read(f), before);
+  assert.equal(fs.existsSync(f + '.wib-backup'), false);
   const manual = '- insert:\n    - id: mcp-web-image-bridge\n';
   file('dsh.yml', manual);
   assert.throws(() => c.dshConnect(f, 'n', 's'), /手动/);
@@ -146,9 +148,50 @@ test('skill: ownership requires matching frontmatter, updates are backed up and 
   const old = read(template) + 'old content';
   fs.writeFileSync(target, old, 'utf-8');
   c.installSkill(skills, template);
-  assert.ok(c.removeSkill(skills));
   assert.equal(read(`${target}.wib-backup`), old);
-  assert.equal(fs.existsSync(target), false);
+  assert.ok(c.removeSkill(skills));
+  assert.equal(fs.existsSync(path.dirname(target)), false);
+  assert.equal(c.removeSkill(skills), false);
+});
+
+test('a failed disconnect keeps the backup and never treats a directory as a backup file', () => {
+  for (const [name, invalid, disconnect] of [
+    ['invalid.json', '{ broken', c.jsonDisconnect],
+    ['invalid.yml', '# >>> web-image-bridge >>>', c.dshDisconnect],
+  ]) {
+    const f = file(name, invalid);
+    const backup = file(name + '.wib-backup', 'previous');
+    assert.throws(() => disconnect(f), /没有改动/);
+    assert.equal(read(backup), 'previous');
+    assert.equal(read(f), invalid);
+  }
+  const f = file('folder.json', '{}');
+  fs.mkdirSync(f + '.wib-backup');
+  assert.throws(() => c.jsonDisconnect(f), /不是普通文件/);
+  assert.equal(fs.statSync(f + '.wib-backup').isDirectory(), true);
+});
+
+test('uninstall skips another Skill and refuses a linked Skill directory', () => {
+  const skills = path.join(dir, 'mixed-skills');
+  const folder = path.join(skills, c.SERVER_NAME);
+  fs.mkdirSync(folder, { recursive: true });
+  const other = '---\nname: other\n---\n';
+  const backup = path.join(folder, 'SKILL.md.wib-backup');
+  fs.writeFileSync(backup, other, 'utf-8');
+  assert.equal(c.removeSkill(skills), false);
+  assert.equal(read(backup), other);
+  const linked = path.join(dir, 'linked-skills');
+  fs.mkdirSync(linked);
+  fs.symlinkSync(folder, path.join(linked, c.SERVER_NAME), process.platform === 'win32' ? 'junction' : 'dir');
+  const text = '---\nname: web-image-bridge\n---\n';
+  fs.writeFileSync(backup, text, 'utf-8');
+  assert.throws(() => c.removeSkill(linked), /不是普通目录/);
+  assert.equal(read(backup), text);
+  assert.ok(c.removeSkill(skills));
+  assert.equal(fs.existsSync(folder), false);
+  fs.mkdirSync(folder);
+  assert.ok(c.removeSkill(skills), 'a previous uninstall left only an empty directory');
+  assert.equal(fs.existsSync(folder), false);
 });
 
 test('settings: saved values, removal, environment precedence', async () => {
