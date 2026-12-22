@@ -11,12 +11,12 @@ import { profileDirFor, resolveBrowser } from '../browser/session.js';
 import { heldLocks, serialMode } from '../browser/queue.js';
 import { PROJECT_ROOT } from '../providers/config.js';
 import { FileQuotaStore, QUOTA_STATE_FILE } from '../providers/quota-state.js';
-import { candidatesFor, providerOrder, PROVIDER_LABEL, VIDEO_PROVIDER, type RouteRequest } from '../providers/router.js';
+import { candidatesFor, MAKES, type RouteRequest } from '../providers/router.js';
 import { ProviderError, PROVIDERS, VIDEO_SECONDS } from '../providers/types.js';
-import { generate, listModels, makePreviews, quotaCooldowns, routingEnv } from '../runner.js';
+import { checkSwitchedOn, generate, listModels, makePreviews, quotaCooldowns, routingEnv } from '../runner.js';
 import { ASPECT_RATIO, InvalidInputError, outputPath } from '../utils/input.js';
 import { readJson } from '../utils/json.js';
-import { defaultOutputDir, polishSetting, readSettings, routeEnv, saveSettings, SETTINGS_FILE, TIMEOUT_MS, type Settings } from '../utils/settings.js';
+import { defaultOutputDir, polishSetting, readSettings, saveSettings, SETTINGS_FILE, TIMEOUT_MS, type Settings } from '../utils/settings.js';
 import { Channels } from './channels.js';
 import { JobQueue } from './jobs.js';
 import { Library, newId, STUDIO_DIR } from './library.js';
@@ -33,6 +33,7 @@ const VERSION = (readJson(path.join(PROJECT_ROOT, 'package.json')) as { version:
 const id = z.string().regex(/^[a-z0-9]{8,40}$/, '编号格式不对');
 const ids = z.array(id).min(1).max(500);
 const channel = z.enum(PROVIDERS);
+const videoChannel = z.enum(PROVIDERS.filter((p) => MAKES[p].includes('video')));
 const choice = z.enum(['auto', ...PROVIDERS]);
 const ratio = z.string().regex(ASPECT_RATIO, '画面比例应为 16:9 这样的格式');
 const tag = z.string().trim().min(1).max(30);
@@ -93,6 +94,7 @@ const PARAMS: { [K in OpName]: z.ZodType<Ops[K][0]> } = {
     timeoutMs: z.number().int().min(TIMEOUT_MS.min).max(TIMEOUT_MS.max).nullable().optional(),
     outputDir: z.string().trim().min(1).max(400).nullable().optional(),
     enabled: z.partialRecord(channel, z.boolean()).optional(),
+    enabledForVideo: z.partialRecord(videoChannel, z.boolean()).optional(),
   }),
   clear_cooldown: z.object({ provider: channel }),
   login: z.object({ provider: channel }),
@@ -335,15 +337,11 @@ export class Studio {
     generate: async (request) => {
       if (this.updates.running) throw new InvalidInputError('正在更新程序，请等更新完成后再生成。');
       const video = request.kind === 'video';
-      if (video && request.provider !== VIDEO_PROVIDER) request = { ...request, provider: VIDEO_PROVIDER };
-      // A previously released sidebar can still submit a stale draft or retry a disabled channel.
-      // Switching Muse off only keeps it away from pictures: nothing else makes videos.
-      const provider = request.provider;
-      if (!video && provider && provider !== 'auto' && !providerOrder(routeEnv()).includes(provider)) {
-        throw new InvalidInputError(`${PROVIDER_LABEL[provider]} 已停用，请重新选择渠道或在设置中启用它。`);
-      }
+      const { provider } = request;
+      // A page can still submit a stale draft or retry a channel that has been switched off since.
+      checkSwitchedOn(request);
       if (request.durationSec && !video) throw new InvalidInputError('只有视频可以指定时长。');
-      if (provider === 'muse' && (request.mode || request.reasoning)) throw new InvalidInputError('Muse 会自己选用模型，没有模型和推理强度可选。');
+      if ((video || provider === 'muse') && (request.mode || request.reasoning)) throw new InvalidInputError('Muse 会自己选用模型，没有模型和推理强度可选。');
       if (request.reasoning && (!request.provider || request.provider === 'auto')) throw new InvalidInputError('请先选择推理强度对应的渠道。');
       if (request.provider === 'gemini' && (request.reasoning === 'instant' || request.reasoning === 'max')) {
         throw new InvalidInputError('Gemini 的推理强度可选低、中、高。');
@@ -405,7 +403,7 @@ export class Studio {
       this.changed();
       return null;
     },
-    save_settings: async ({ enabled, preferredProvider, outputDir, timeoutMs, ...rest }) => {
+    save_settings: async ({ enabled, enabledForVideo, preferredProvider, outputDir, timeoutMs, ...rest }) => {
       const saved = readSettings();
       const patch: Settings = { ...rest };
       if (preferredProvider) patch.preferredProvider = preferredProvider === 'auto' ? undefined : preferredProvider;
@@ -414,13 +412,14 @@ export class Studio {
         if (outputDir && !path.isAbsolute(outputDir)) throw new InvalidInputError('输出文件夹请填写完整路径，例如 D:\\图片。');
         patch.outputDir = outputDir ? outputPath(outputDir) : undefined;
       }
+      const switched = (off: Channel[] | undefined, change: Partial<Record<Channel, boolean>>) =>
+        new Set(PROVIDERS.filter((c) => !(change[c] ?? !off?.includes(c))));
+      if (enabledForVideo) {
+        const off = switched(saved.disabledVideoProviders, enabledForVideo);
+        patch.disabledVideoProviders = off.size ? [...off] : undefined;
+      }
       if (enabled) {
-        const off = new Set(saved.disabledProviders);
-        for (const [c, on] of Object.entries(enabled) as [Channel, boolean][]) on ? off.delete(c) : off.add(c);
-        // Muse counts once the user has signed in to it: until then automatic pictures leave it out.
-        if (!PROVIDERS.some((c) => !off.has(c) && (c !== 'muse' || this.channels.connected(c)))) {
-          throw new InvalidInputError('至少要启用一个渠道。' + (off.has('muse') ? '' : 'Muse 登录后才能单独使用。'));
-        }
+        const off = switched(saved.disabledProviders, enabled);
         patch.disabledProviders = off.size ? [...off] : undefined;
         const first = 'preferredProvider' in patch ? patch.preferredProvider : saved.preferredProvider;
         if (first && off.has(first)) patch.preferredProvider = undefined;
@@ -479,7 +478,8 @@ function firstPlace(route: RouteRequest, profileDir: string | null): string {
   const candidates = candidatesFor({ ...route, allowFallback: true }, routingEnv(undefined, profileDir));
   if ((route.provider ?? 'auto') !== 'auto') return candidates[0];
   const cooling = quotaCooldowns(candidates);
-  return candidates.find((p) => !cooling[p]) ?? candidates[0];
+  // None: all were switched off while this one waited. Its turn comes, and it is told so.
+  return candidates.find((p) => !cooling[p]) ?? candidates[0] ?? 'none';
 }
 
 function browserInfo(): { label: string; profileDir: string | null } {

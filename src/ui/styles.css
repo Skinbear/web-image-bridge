@@ -245,8 +245,8 @@ input[role=switch]:checked::after { translate: 14px 0; }
 .composer { display: flex; flex-direction: column; border-inline-start: 1px solid var(--line); }
 .composer .fields { flex: 1; display: flex; flex-direction: column; gap: 16px; padding: 12px 14px; overflow: auto; scrollbar-width: thin; }
 .composer .fields > * { flex: none; }
-.muse-login { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-.muse-login .note { flex: 1 1 180px; }
+.channel-login { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.channel-login .note { flex: 1 1 180px; }
 .model-picker { display: grid; grid-template-columns: 1.4fr 1fr; gap: 10px; }
 .model-picker .field { justify-content: flex-end; }
 .model-picker .field-head { height: 21px; }
@@ -316,7 +316,9 @@ dt { color: var(--ink-3); }
 .plain .settings { height: auto; padding: 0; }
 .settings section { display: grid; gap: 16px; padding-block: 8px 26px; }
 .settings h2 { font-size: 17px; }
-.channels { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; }
+/* As many columns in both groups, three at the most: Muse has the same width in each. */
+.channels { display: grid; grid-template-columns: repeat(auto-fill, minmax(max(250px, (100% - 24px) / 3), 1fr)); gap: 12px; }
+.channel-group { display: grid; gap: 10px; }
 .channel { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--raised); }
 .channel .row { margin-top: auto; }
 .channel .head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }

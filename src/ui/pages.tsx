@@ -1,7 +1,7 @@
 /** Favourites and settings. */
 import { useEffect, useState } from 'preact/hooks';
-import type { Channel, ChannelView, SavedPrompt, SettingsPatch } from '../studio/types.js';
-import { ago, isUsable, kindOf, NOUN, useReady } from './app.js';
+import type { Channel, ChannelView, Kind, SavedPrompt, SettingsPatch } from '../studio/types.js';
+import { ago, CHANNELS, isUsable, KINDS, kindOf, NOUN, siteName, useReady } from './app.js';
 import { Library } from './library.js';
 import { Button, Choice, Empty, Status, Submit, Switch, useWorking } from './parts.js';
 import { UpdateSection } from './update.js';
@@ -57,7 +57,8 @@ export function Favorites() {
   );
 }
 
-function ChannelCard({ channel, enabled, onEnabled }: { channel: ChannelView; enabled: boolean; onEnabled: (v: boolean) => void }) {
+/** Who makes pictures and videos has a card in both groups: a switch in each, and the same login. */
+function ChannelCard({ channel, kind, enabled, onEnabled }: { channel: ChannelView; kind: Kind; enabled: boolean; onEnabled: (v: boolean) => void }) {
   const { run, login, state, ask } = useReady();
   const { id, busy } = channel;
   const wait = state.channels.some((c) => c.busy);
@@ -70,29 +71,36 @@ function ChannelCard({ channel, enabled, onEnabled }: { channel: ChannelView; en
       work: () => run('logout', { provider: id }),
     });
   }
-  const other = state.settings.allowFallback && state.channels.some((c) => c.id !== id && c.enabled && !c.cooldown && !c.needsConnection);
-  const site = channel.site.replace(/^https?:\/\/([^/]+).*$/, '$1');
-  const muse = id === 'muse';
+  // The quota is remembered for pictures only.
+  const cooldown = kind === 'image' && channel.cooldown;
+  const other = state.settings.allowFallback && state.channels.some((c) => c.id !== id && c.on.image && !c.cooldown && !c.needsConnection);
+  const site = siteName(channel);
+  const video = kind === 'video';
+  const elsewhere = KINDS.find((k) => k !== kind && k in channel.on);
+  const shared = elsewhere ? `登录和${CHANNELS[elsewhere]}共用，启用分开设置。` : '';
   return (
     <li class="channel">
       <div class="head">
-        <strong>{channel.label}</strong><Status channel={channel} time />
-        <label class="check"><input type="checkbox" role="switch" checked={enabled} onChange={(e) => onEnabled(e.currentTarget.checked)} />{muse ? '用于图片' : '启用'}</label>
+        <strong>{channel.label}</strong><Status channel={channel} kind={kind} time />
+        <label class="check"><input type="checkbox" role="switch" checked={enabled} onChange={(e) => onEnabled(e.currentTarget.checked)} />启用</label>
       </div>
       <p class="note">{busy === 'login' ? '请在弹出的浏览器窗口里登录，完成后关掉那个窗口，这里会自动更新。'
-        : channel.needsConnection ? muse ? `可选。登录 ${site} 后就能生成视频，图片也多一个备用渠道。不登录不影响其他渠道。` : '要使用 Gemini，请点「登录」确认 Google 账号。仅登录 ChatGPT 不会连接 Gemini。'
-        : `使用你在 ${site} 的网页账号，不需要 API Key。${muse ? '视频都由它生成；关掉「用于图片」只影响图片。' : ''}`}</p>
-      {channel.cooldown && <p class="note" data-warn>{channel.cooldown}。{other && '这段时间会先用其他渠道。'}</p>}
+        : !channel.needsConnection ? `使用你在 ${site} 的网页账号，不需要 API Key。${shared}`
+          : id === 'gemini' ? '要使用 Gemini，请点「登录」确认 Google 账号。仅登录 ChatGPT 不会连接 Gemini。'
+            : video ? `登录 ${site} 后就能生成视频。${shared}` : `可选。登录 ${site} 后，图片多一个备用渠道。不登录不影响其他渠道。${shared}`}</p>
+      {cooldown && <p class="note" data-warn>{cooldown}。{other && '这段时间会先用其他渠道。'}</p>}
       {channel.problem && <p class="note" data-bad>{channel.problem}</p>}
       <div class="row">
         <Button icon="login" look={channel.login === 'logged_in' ? undefined : 'primary'} busy={busy === 'login'} disabled={wait} onClick={() => login(id)}>{channel.login === 'logged_in' ? '重新登录' : channel.login === 'captcha_required' ? '完成验证' : '登录'}</Button>
         {!channel.needsConnection && <Button icon="again" busy={busy === 'checking'} disabled={wait} onClick={() => run('check_login', { provider: id })}>{busy === 'checking' ? '正在检查…' : '检查状态'}</Button>}
         {channel.login !== 'logged_out' && <Button icon="logout" look="plain" busy={busy === 'logout'} disabled={wait} onClick={() => void logout()}>退出登录</Button>}
-        {channel.cooldown && <Button onClick={() => run('clear_cooldown', { provider: id }, '已解除，下次会先试这个渠道')}>额度已恢复</Button>}
+        {cooldown && <Button onClick={() => run('clear_cooldown', { provider: id }, '已解除，下次会先试这个渠道')}>额度已恢复</Button>}
       </div>
     </li>
   );
 }
+
+const SWITCHES = { image: 'enabled', video: 'enabledForVideo' } as const satisfies Record<Kind, keyof SettingsPatch>;
 
 /** Only "save" writes the settings; leaving the page drops what was not saved. */
 export function Settings({ onOpen }: { onOpen?: () => void }) {
@@ -102,9 +110,11 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
   const [saving, setSaving] = useState(false);
   const change = (p: SettingsPatch) => setPatch((old) => ({ ...old, ...p }));
   const now = { ...settings, ...patch };
-  const isOn = (c: ChannelView) => patch.enabled?.[c.id] ?? c.enabled;
-  const on = channels.filter((c) => isUsable({ ...c, enabled: isOn(c) }));
-  const dirty = JSON.stringify({ ...settings, ...patch, enabled: undefined }) !== JSON.stringify(settings) || channels.some((c) => isOn(c) !== c.enabled);
+  const isOn = (c: ChannelView, kind: Kind) => patch[SWITCHES[kind]]?.[c.id] ?? !!c.on[kind];
+  /** Those that pictures can come from. */
+  const on = channels.filter((c) => isUsable({ ...c, on: { image: isOn(c, 'image') } }, 'image'));
+  const dirty = JSON.stringify({ ...settings, ...patch, enabled: undefined, enabledForVideo: undefined }) !== JSON.stringify(settings)
+    || channels.some((c) => KINDS.some((kind) => isOn(c, kind) !== !!c.on[kind]));
   // The folder field holds text until it is saved.
   const folder = patch.outputDir === undefined ? (settings.customOutputDir ? settings.outputDir : '') : patch.outputDir ?? '';
   const seconds = now.timeoutMs === null || now.timeoutMs === undefined ? '' : String(Math.round(now.timeoutMs / 1000));
@@ -124,14 +134,15 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
       <section>
         <header>
           <h2>渠道</h2>
-          <p class="note">登录你自己的网页账号，再选择先用哪一个。登录信息只保存在这台电脑上。</p>
+          <p class="note">登录你自己的网页账号，再启用要用的渠道。没有启用的渠道，工作台、AI 对话和命令行都不会用。登录信息只保存在这台电脑上。</p>
         </header>
-        <ul class="channels">
-          {channels.map((c) => <ChannelCard key={c.id} channel={c} enabled={isOn(c)} onEnabled={(v) => {
-            if (!v && !on.some((o) => o.id !== c.id)) return app.toast({ text: '至少要启用一个能用的渠道。', bad: true });
-            change({ enabled: { ...patch.enabled, [c.id]: v } });
-          }} />)}
-        </ul>
+        {KINDS.map((kind) => <div class="channel-group" key={kind}>
+          <h3 id={`wib-channels-${kind}`}>{CHANNELS[kind]}</h3>
+          <ul class="channels" aria-labelledby={`wib-channels-${kind}`}>
+            {channels.filter((c) => kind in c.on).map((c) => <ChannelCard key={c.id} channel={c} kind={kind} enabled={isOn(c, kind)}
+              onEnabled={(v) => change({ [SWITCHES[kind]]: { ...patch[SWITCHES[kind]], [c.id]: v } })} />)}
+          </ul>
+        </div>)}
       </section>
       <section>
         <header><h2>生成设置</h2><p class="note">对工作室、AI 对话和命令行都有效。</p></header>

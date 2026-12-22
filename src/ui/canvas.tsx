@@ -1,7 +1,7 @@
 /** The middle of the workbench: a batch in progress, or a single picture or video to inspect. */
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { ChannelView, ImageView, Job, JobStage, Kind } from '../studio/types.js';
-import { ago, CHANNEL, clock, hints, isActive, isUsable, kindOf, NOUN, UNIT, useApp, useReady } from './app.js';
+import { ago, CHANNEL, CHANNELS, clock, hints, isActive, isUsable, kindOf, NOUN, siteName, UNIT, useApp, useReady } from './app.js';
 import { Button, Empty, Icon, Thumb, useImage } from './parts.js';
 
 type Zoom = 'fit' | number;
@@ -234,10 +234,10 @@ function Failure({ kind, job }: { kind: Kind; job: Job }) {
   const app = useReady();
   const { error } = job;
   const busy = app.state.channels.some((c) => c.busy);
-  const video = kind === 'video';
-  // Videos are always made by Muse, also when it is switched off for pictures.
-  const disabled = !video && app.state.channels.some((c) => c.id === job.request.provider && !c.enabled);
-  const asked = (c: ChannelView) => (video || job.request.provider === 'muse' ? c.id === 'muse' : isUsable(c));
+  const { provider = 'auto' } = job.request;
+  const enabled = app.state.channels.some((c) => c.on[kind] && (provider === 'auto' || c.id === provider));
+  // Only pictures may go on with another channel, and those do without Muse until the user has signed in to it.
+  const asked = (c: ChannelView) => (kind === 'video' ? c.on.video : provider === 'muse' ? c.id === 'muse' : isUsable(c, kind));
   const signIn = /AUTH|CAPTCHA|UNAVAILABLE/.test(error?.code ?? '') ? app.state.channels.filter((c) => asked(c) && ['logged_out', 'captcha_required'].includes(c.login)) : [];
   return (
     <div class="card job" data-bad={job.status === 'failed' || undefined}>
@@ -248,7 +248,7 @@ function Failure({ kind, job }: { kind: Kind; job: Job }) {
       <p class="quote">{job.request.prompt}</p>
       <div class="row">
         {signIn.map((c) => <Button key={c.id} icon="login" look="primary" disabled={busy} busy={c.busy === 'login'} onClick={() => app.login(c.id)}>{c.login === 'captcha_required' ? `去 ${c.label} 完成验证` : `登录 ${c.label}`}</Button>)}
-        {!disabled && <Button icon="again" onClick={() => app.generate(job.request)}>再试一次</Button>}
+        {enabled && <Button icon="again" onClick={() => app.generate(job.request)}>再试一次</Button>}
         <Button icon="edit" onClick={() => app.reuse(job.request)}>修改后再试</Button>
       </div>
     </div>
@@ -328,23 +328,32 @@ export function Canvas({ kind, image, job, index, overview, canGoBack }: {
 
 /** Nothing made here yet. */
 function Welcome({ kind }: { kind: Kind }) {
-  const { state, login, run } = useReady();
+  const { state, login, run, go } = useReady();
   const video = kind === 'video';
-  // Muse makes the videos also when it is switched off for pictures.
-  const channels = state.channels.filter((c) => (video ? c.id === 'muse' : c.enabled));
+  const icon = video ? 'film' : 'image';
+  const channels = state.channels.filter((c) => c.on[kind]);
+  const only = channels.length === 1 ? channels[0] : undefined;
   const ready = channels.some((c) => c.login === 'logged_in');
   const busy = state.channels.some((c) => c.busy);
   const checking = channels.some((c) => c.busy === 'checking');
+  if (!channels.length) {
+    return (
+      <Empty icon={icon} title={`没有启用的${CHANNELS[kind]}`}>
+        <p>在设置里启用一个，就能生成{NOUN[kind]}。</p>
+        <Button icon="settings" onClick={() => go('settings')}>去设置</Button>
+      </Empty>
+    );
+  }
   if (ready) {
-    return <Empty icon={video ? 'film' : 'image'} title={`还没有生成过${NOUN[kind]}`}><p>写好提示词，点「开始生成」。{video ? '也可以加入图片，让它动起来。' : ''}</p></Empty>;
+    return <Empty icon={icon} title={`还没有生成过${NOUN[kind]}`}><p>写好提示词，点「开始生成」。{video ? '也可以加入图片，让它动起来。' : ''}</p></Empty>;
   }
   return (
-    <Empty icon={video ? 'film' : 'image'} title={video ? '先登录 Muse' : '先登录一个渠道'}>
-      <p>{video ? '视频由 Muse 生成，用的是你自己的 muse.ai 网页账号。' : '图片由你自己的网页账号生成。'}登录一次就会记住。</p>
+    <Empty icon={icon} title={`先登录${only ? ` ${only.label}` : '一个渠道'}`}>
+      <p>{NOUN[kind]}由你自己的{only ? ` ${siteName(only)} ` : ''}网页账号生成。登录一次就会记住。</p>
       <div class="row">
         {channels.map((c) => <Button key={c.id} icon="login" busy={c.busy === 'login'} disabled={busy} onClick={() => login(c.id)}>登录 {c.label}</Button>)}
       </div>
-      {channels.some((c) => !c.needsConnection) && <Button look="plain" busy={checking} disabled={busy} onClick={() => run('check_login', video ? { provider: 'muse' } : {})}>{checking ? '正在检查登录状态…' : '以前登录过？检查登录状态'}</Button>}
+      {channels.some((c) => !c.needsConnection) && <Button look="plain" busy={checking} disabled={busy} onClick={() => run('check_login', only ? { provider: only.id } : {})}>{checking ? '正在检查登录状态…' : '以前登录过？检查登录状态'}</Button>}
     </Empty>
   );
 }

@@ -161,11 +161,11 @@ cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Gi
 <p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/video-dark.webp">
-  <img src="docs/images/video-light.webp" width="100%" alt="视频工作台：左边是历史记录，中间是播放中的视频，右边是提示词、参考文件、比例、时长和数量">
+  <img src="docs/images/video-light.webp" width="100%" alt="视频工作台：左边是历史记录，中间是播放中的视频，右边是提示词、参考文件、渠道、比例、时长和数量">
 </picture>
 </p>
 
-**视频工作台**：写提示词，选比例和时长。也可以加一张图让它动起来，或者加一段视频接着改。
+**视频工作台**：写提示词，选渠道、比例和时长。也可以加一张图让它动起来，或者加一段视频接着改。
 
 <p align="center">
 <picture>

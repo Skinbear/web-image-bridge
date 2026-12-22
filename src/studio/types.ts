@@ -72,7 +72,7 @@ export interface SavedPrompt {
 // ----- jobs ------------------------------------------------------------------------------
 
 export interface GenerateRequest {
-  /** Default "image". A video is made by Muse, whatever `provider` says. */
+  /** Default "image". `provider` has to be one that makes this kind and is switched on for it. */
   kind?: Kind;
   /** Length of a video in seconds. Muse decides when omitted. */
   durationSec?: number;
@@ -127,6 +127,9 @@ export interface ChannelView {
   id: Channel;
   label: string;
   site: string;
+  /** What it makes, and whether the user has it switched on for that. A kind that it cannot make is left out. */
+  on: Partial<Record<Kind, boolean>>;
+  /** `on.image`, for pages up to 0.7.0. */
   enabled: boolean;
   /** Last known state; "unknown" before the first check. */
   login: LoginStatus;
@@ -161,7 +164,10 @@ export interface SettingsPatch {
   timeoutMs?: number | null;
   /** null = back to the default folder. */
   outputDir?: string | null;
+  /** For pictures. */
   enabled?: Partial<Record<Channel, boolean>>;
+  /** For videos, of those that make them. */
+  enabledForVideo?: Partial<Record<Channel, boolean>>;
 }
 
 /** New versions of the program (updates.ts). */

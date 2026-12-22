@@ -15,8 +15,10 @@ export interface Settings {
   preferredProvider?: ProviderName;
   /** In a chat the assistant expands short prompts before it calls the tool (promptRule). undefined = never chosen. */
   promptPolish?: boolean;
-  /** Platforms that auto routing never uses, not even as the backup. */
+  /** Platforms that make no pictures, not even as the backup or when they are named. */
   disabledProviders?: ProviderName[];
+  /** The same for videos. A platform that makes both is switched on or off for each. */
+  disabledVideoProviders?: ProviderName[];
   /** Switch platform when the first one cannot draw right now. undefined = yes. */
   allowFallback?: boolean;
   /** Where images go when the caller names no folder. */
@@ -31,14 +33,15 @@ export const TIMEOUT_MS = { min: 30_000, max: 900_000 } as const;
 export const SETTINGS_FILE = path.join(APP_HOME, 'settings.json');
 
 function knownSettings(v: Record<string, unknown>): Settings {
-  const off = Array.isArray(v.disabledProviders) ? v.disabledProviders : [];
-  const disabledProviders = PROVIDERS.filter((p) => off.includes(p));
+  const listed = (value: unknown) => PROVIDERS.filter((p) => Array.isArray(value) && value.includes(p));
+  const disabledProviders = listed(v.disabledProviders);
+  const disabledVideoProviders = listed(v.disabledVideoProviders);
   const { timeoutMs } = v;
   return {
     ...(typeof v.preferredProvider === 'string' && isProviderName(v.preferredProvider) ? { preferredProvider: v.preferredProvider } : {}),
     ...(typeof v.promptPolish === 'boolean' ? { promptPolish: v.promptPolish } : {}),
-    // A damaged file must not leave the user without any platform.
-    ...(disabledProviders.length && disabledProviders.length < PROVIDERS.length ? { disabledProviders } : {}),
+    ...(disabledProviders.length ? { disabledProviders } : {}),
+    ...(disabledVideoProviders.length ? { disabledVideoProviders } : {}),
     ...(typeof v.allowFallback === 'boolean' ? { allowFallback: v.allowFallback } : {}),
     ...(typeof v.outputDir === 'string' && path.isAbsolute(v.outputDir) ? { outputDir: v.outputDir } : {}),
     ...(typeof timeoutMs === 'number' && timeoutMs >= TIMEOUT_MS.min && timeoutMs <= TIMEOUT_MS.max ? { timeoutMs } : {}),
@@ -100,6 +103,7 @@ export function routeEnv(env: Record<string, string | undefined> = process.env, 
     ...env,
     DEFAULT_PROVIDER_ORDER: env.DEFAULT_PROVIDER_ORDER?.trim() || saved.preferredProvider,
     DISABLED_PROVIDERS: env.DISABLED_PROVIDERS?.trim() || saved.disabledProviders?.join(','),
+    DISABLED_VIDEO_PROVIDERS: env.DISABLED_VIDEO_PROVIDERS?.trim() || saved.disabledVideoProviders?.join(','),
   };
 }
 

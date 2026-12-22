@@ -112,7 +112,7 @@ export function describeError(e: unknown, providerHint?: string): ErrorReport {
   const message = e instanceof Error ? e.message : String(e);
   const debugDir = (e instanceof ProviderError && e.debugDir) || /\(debug artifacts: ([^)]+)\)/.exec(message)?.[1];
   if (e instanceof InvalidInputError) {
-    return { code: 'INVALID_INPUT', reason: message.replace(/\s*\(debug artifacts: [^)]+\)/, ''), recovery: ['修正输入后再试。'], ...(debugDir ? { debugDir } : {}) };
+    return { code: 'INVALID_INPUT', reason: message.replace(/\s*\(debug artifacts: [^)]+\)/, ''), recovery: e.recovery ?? ['修正输入后再试。'], ...(debugDir ? { debugDir } : {}) };
   }
   const detail = message.replace(/\s*\(debug artifacts: [^)]+\)/, '').split('\n')[0].slice(0, 200);
   const p = providerOf(e, providerHint);

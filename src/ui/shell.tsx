@@ -1,6 +1,6 @@
 /** Frame of the page: tabs, connection problems, dialogs. */
 import { render } from 'preact';
-import { AppContext, HostContext, isUsable, useApp, useStudio, type App, type Tab } from './app.js';
+import { AppContext, HostContext, isUsable, KINDS, useApp, useStudio, type App, type Tab } from './app.js';
 import type { Host } from './host.js';
 import { Picker, Library } from './library.js';
 import { Favorites, Offline, Settings } from './pages.js';
@@ -36,6 +36,7 @@ function Trouble({ app }: { app: App }) {
 function Studio({ host }: { host: Host }) {
   const app = useStudio(host);
   const { state, tab, go } = app;
+  const channels = state?.channels.filter((c) => KINDS.some((kind) => isUsable(c, kind))) ?? [];
   const Page = PAGES[tab];
   return (
     <HostContext.Provider value={host}><AppContext.Provider value={app}>
@@ -46,10 +47,10 @@ function Studio({ host }: { host: Host }) {
           </nav>
           {state && (
             <button type="button" class="channels-now" title="渠道状态" onClick={() => go('settings')}>
-              {state.channels.filter(isUsable).map((c) => {
-                const s = channelStatus(c);
+              {channels.length ? channels.map((c) => {
+                const s = channelStatus(c, c.on.image ? 'image' : 'video');
                 return <span key={c.id} class="status" data-tone={s.tone} data-busy={!!c.busy || undefined}>{c.label}<small>{s.text}</small></span>;
-              })}
+              }) : <span class="status" data-tone="idle">没有启用的渠道</span>}
             </button>
           )}
         </header>

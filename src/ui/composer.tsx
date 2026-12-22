@@ -1,7 +1,7 @@
 /** The form of a workbench. Pictures and videos have one each: what is written in one does not touch the other. */
 import { useCallback, useEffect, useState } from 'preact/hooks';
 import type { Channel, ChannelChoice, ChannelView, ImageView, Kind, Reasoning } from '../studio/types.js';
-import { isActive, isUsable, LENGTHS, MAX_REFERENCES, UNIT, useDraft, useReady, type Draft } from './app.js';
+import { CHANNELS, isActive, isUsable, LENGTHS, MAX_REFERENCES, siteName, UNIT, useDraft, useReady, type Draft } from './app.js';
 import { Button, channelStatus, Choice, FileButton, mediaFiles, memo, Submit, Switch, Thumb } from './parts.js';
 
 const RATIOS = ['1:1', '4:3', '3:4', '3:2', '2:3', '16:9', '9:16'];
@@ -62,7 +62,7 @@ const ModelPicker = memo(function ModelPicker({ provider, mode, reasoning }: Pic
           setDraft('image', { provider: channel ?? provider, mode: select.value || undefined, reasoning: undefined });
         }}>
           <option value="">{auto ? '随渠道选择' : '跟随网页'}</option>
-          {auto ? state.channels.filter((c) => c.enabled && models[c.id].length).map((c) => (
+          {auto ? state.channels.filter((c) => c.on.image && models[c.id].length).map((c) => (
             <optgroup label={c.label} key={c.id}>
               {models[c.id].map((m) => <option key={m} value={m} data-channel={c.id}>{m}</option>)}
             </optgroup>
@@ -142,15 +142,17 @@ const References = memo(function References({ kind, images }: { kind: Kind; imag
   );
 });
 
-/** Muse needs a login of its own. Said before a request fails for the lack of it. */
-function MuseLogin({ muse, video }: { muse?: ChannelView; video: boolean }) {
+/** For a channel without a choice of models. A missing login is said before a request fails for the lack of it. */
+function ChannelNote({ channel, video }: { channel: ChannelView; video: boolean }) {
   const { state, login } = useReady();
-  const missing = muse?.needsConnection || muse?.login === 'logged_out';
-  if (!missing && !video) return <p class="note">Muse 会自己选用模型。</p>;
+  const { id, label } = channel;
+  if (!channel.needsConnection && channel.login !== 'logged_out') {
+    return <p class="note">{video ? '视频一般要等几分钟，可以先做别的。' : `${label} 会自己选用模型。`}</p>;
+  }
   return (
-    <div class="muse-login">
-      <p class="note" data-warn={missing || undefined}>{video ? '视频由 Muse 生成' : 'Muse 还没有登录'}{missing ? '，请先登录 muse.ai 的账号。' : '，一般要等几分钟，可以先做别的。'}</p>
-      {missing && <Button icon="login" busy={muse?.busy === 'login'} disabled={state.channels.some((c) => c.busy)} onClick={() => login('muse')}>登录 Muse</Button>}
+    <div class="channel-login">
+      <p class="note" data-warn>{label} 还没有登录，请先登录 {siteName(channel)} 的账号。</p>
+      <Button icon="login" busy={channel.busy === 'login'} disabled={state.channels.some((c) => c.busy)} onClick={() => login(id)}>登录 {label}</Button>
     </div>
   );
 }
@@ -164,20 +166,26 @@ export function Composer({ kind }: { kind: Kind }) {
   const setDraft = useCallback((patch: Partial<Draft>) => app.setDraft(kind, patch), []);
   const setRatio = useCallback((aspectRatio?: string) => setDraft({ aspectRatio }), []);
   const [sending, setSending] = useState(false);
-  const enabled = channels.filter((c) => c.enabled);
-  const usable = channels.filter(isUsable);
-  const muse = channels.find((c) => c.id === 'muse');
+  const enabled = channels.filter((c) => c.on[kind]);
+  const usable = channels.filter((c) => isUsable(c, kind));
   const video = kind === 'video';
   const withImages = !video && draft.kind === 'image';
   // A saved draft or a reused job may still name a channel the user has since turned off.
   const selected = channels.find((c) => c.id === draft.provider);
-  const unavailable = !video && draft.provider !== 'auto' && !selected?.enabled;
+  const unavailable = draft.provider !== 'auto' && !selected?.on[kind];
+  /** The only one that "auto" can mean. */
+  const only = usable.length === 1 ? usable[0] : enabled.length === 1 ? enabled[0] : undefined;
+  // The one whose turn it is, when that is certain. A video always comes from the first channel, a picture may go on with another one.
+  const channel = unavailable ? undefined : draft.provider !== 'auto' ? selected : video ? enabled[0] : only;
+  /** It chooses the model by itself. */
+  const plain = video || channel?.id === 'muse' ? channel : undefined;
   const allowFallback = usable.length > 1 && (draft.allowFallback ?? settings.allowFallback);
   // The command line takes any ratio for a video. What Muse does not make cannot be chosen here.
   const aspectRatio = video && !VIDEO_RATIOS.includes(draft.aspectRatio ?? '') ? undefined : draft.aspectRatio;
   const lengths = !draft.durationSec || LENGTHS.includes(draft.durationSec) ? LENGTHS : [...LENGTHS, draft.durationSec].sort((a, b) => a - b);
-  const missing = unavailable ? '请重新选择渠道'
-    : (video || draft.provider === 'muse') && muse?.needsConnection ? '请先登录 Muse'
+  const missing = !enabled.length ? `请先启用${CHANNELS[kind]}`
+    : unavailable ? '请重新选择渠道'
+    : plain?.needsConnection ? `请先登录 ${plain.label}`
       : !draft.prompt.trim() ? '先写提示词' : withImages && !references.length ? '先添加参考图' : '';
   const placeholder = video
     ? references.length ? '说明画面怎样动起来，或怎样续写、修改这段视频…' : '描述主体和动作、镜头怎样移动、风格和声音…'
@@ -188,8 +196,8 @@ export function Composer({ kind }: { kind: Kind }) {
     setSending(true);
     await app.generate({
       prompt: draft.prompt.trim(),
+      provider: draft.provider,
       ...(video ? { kind, durationSec: draft.durationSec } : {
-        provider: draft.provider,
         allowFallback,
         mode: draft.provider === 'auto' ? undefined : draft.mode?.trim() || undefined,
         reasoning: draft.provider === 'auto' ? undefined : draft.reasoning,
@@ -228,28 +236,31 @@ export function Composer({ kind }: { kind: Kind }) {
             }} />
         </div>
         {(withImages || video) && <References kind={kind} images={references} />}
-        {video ? <MuseLogin muse={muse} video /> : <>
-          <div class="field">
-            <label for="wib-provider">渠道</label>
-            <select id="wib-provider" value={draft.provider} onChange={(e) => setDraft({ provider: e.currentTarget.value as ChannelChoice, mode: undefined, reasoning: undefined })}>
-              <option value="auto">自动选择（{usable.length === 1 ? `仅用 ${usable[0].label}` : '按渠道设置'}）</option>
-              {unavailable && <option value={draft.provider} disabled>{selected?.label ?? '原渠道'}（已停用）</option>}
-              {enabled.map((c) => {
-                const s = channelStatus(c);
-                return <option key={c.id} value={c.id}>{c.label}{c.needsConnection || s.tone === 'bad' || s.tone === 'warn' ? `（${s.text}）` : ''}</option>;
-              })}
-            </select>
+        <div class="field">
+          <label for="wib-provider">渠道</label>
+          <select id="wib-provider" value={draft.provider} disabled={!enabled.length} onChange={(e) => setDraft({ provider: e.currentTarget.value as ChannelChoice, mode: undefined, reasoning: undefined })}>
+            <option value="auto">{enabled.length ? `自动选择（${only ? `仅用 ${only.label}` : '按渠道设置'}）` : '没有启用的渠道'}</option>
+            {unavailable && <option value={draft.provider} disabled>{selected?.label ?? '原渠道'}（已停用）</option>}
+            {enabled.map((c) => {
+              const s = channelStatus(c, kind);
+              return <option key={c.id} value={c.id}>{c.label}{c.needsConnection || s.tone === 'bad' || s.tone === 'warn' ? `（${s.text}）` : ''}</option>;
+            })}
+          </select>
+        </div>
+        {!enabled.length ? (
+          <div class="channel-login">
+            <p class="note" data-warn role="status">{CHANNELS[kind]}都已停用，启用后才能生成。</p>
+            <Button icon="settings" onClick={() => app.go('settings')}>去设置</Button>
           </div>
-          {unavailable ? <p class="note" data-warn role="status">该渠道已停用，请重新选择渠道。</p>
-            : draft.provider === 'muse' ? <MuseLogin muse={muse} video={false} />
-              : <ModelPicker provider={draft.provider} mode={draft.mode} reasoning={draft.reasoning} />}
-        </>}
+        ) : unavailable ? <p class="note" data-warn role="status">该渠道已停用，请重新选择渠道。</p>
+          : plain ? <ChannelNote channel={plain} video={video} />
+            : <ModelPicker provider={draft.provider} mode={draft.mode} reasoning={draft.reasoning} />}
         <Ratio key={aspectRatio && !RATIOS.includes(aspectRatio) ? 'custom' : 'listed'} value={aspectRatio} video={video} onChange={setRatio} />
         {video && (
           <div class="field">
             <label for="wib-length">时长</label>
             <select id="wib-length" value={draft.durationSec ?? ''} onChange={(e) => setDraft({ durationSec: Number(e.currentTarget.value) || undefined })}>
-              <option value="">默认（由 Muse 决定）</option>
+              <option value="">默认（由{plain ? ` ${plain.label} ` : '渠道'}决定）</option>
               {lengths.map((s) => <option key={s} value={s}>{s} 秒</option>)}
             </select>
           </div>

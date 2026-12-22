@@ -201,6 +201,14 @@ describe('Muse', () => {
     assert.match(describeError(e).reason, /^ChatGPT、Gemini 与 Muse 当前均已达到生图额度上限/);
   });
 
+  it('is switched on or off for each kind', () => {
+    assert.deepEqual(providerOrder({}, 'video'), ['muse'], 'only who can make videos');
+    assert.deepEqual(providerOrder({ DEFAULT_PROVIDER_ORDER: 'gemini', DISABLED_PROVIDERS: 'muse' }, 'video'), ['muse']);
+    assert.deepEqual(providerOrder({ DISABLED_VIDEO_PROVIDERS: 'muse' }, 'video'), [], 'not swapped for one that is switched off');
+    assert.deepEqual(providerOrder({ DISABLED_VIDEO_PROVIDERS: 'muse' }), ['chatgpt', 'gemini', 'muse']);
+    assert.deepEqual(providerOrder({ DISABLED_PROVIDERS: 'chatgpt,gemini,muse' }), []);
+  });
+
   it('makes every video, whatever is chosen or switched off for pictures', async () => {
     for (const [req, env] of [[{}, NO_MUSE], [{ provider: 'auto' }, SIGNED_IN], [{ provider: 'muse', allowFallback: true }, { DEFAULT_PROVIDER_ORDER: 'gemini' }]] as const) {
       const t = setup({ muse: 'ok' }, { muse: minutesAgo(5) }, env);

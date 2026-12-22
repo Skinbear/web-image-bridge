@@ -13,7 +13,7 @@ import { Library, recordGenerated } from '../src/studio/library.js';
 import { Previews } from '../src/studio/previews.js';
 import { startService } from '../src/studio/service.js';
 import { JsonStore } from '../src/studio/store.js';
-import type { ImageView, Job, SavedPrompt, StudioState } from '../src/studio/types.js';
+import type { ImageView, Job, SavedPrompt, StudioSettings, StudioState } from '../src/studio/types.js';
 import { Updates } from '../src/studio/updates.js';
 import { cancellable, CancelledError } from '../src/utils/cancel.js';
 import { mp4 } from './media.js';
@@ -484,7 +484,6 @@ test('service: access, uploads, images, parameters, long polling', async () => {
   assert.equal((await api('constructor')).status, 400);
   assert.equal((await fetch(`${base}/api/state`, { method: 'POST', headers: auth, body: '{' })).status, 400);
   assert.match((await api('generate', { prompt: 'a', references: ['missing000'] })).body.error!.reason, /参考图/);
-  assert.match((await api('save_settings', { enabled: { chatgpt: false, gemini: false } })).body.error!.reason, /至少要启用一个/);
   assert.match((await api('save_settings', { outputDir: 'relative' })).body.error!.reason, /完整路径/);
 
   // Muse and videos. A page from before Muse (the copy in Claude's sidebar) is not shown what it cannot handle.
@@ -495,12 +494,37 @@ test('service: access, uploads, images, parameters, long polling', async () => {
   assert.equal((await api<StudioState>('state')).body.settings.preferredProvider, 'auto');
   assert.equal((await api<StudioState>('state', { muse: true })).body.settings.preferredProvider, 'muse');
   await api('save_settings', { preferredProvider: 'auto' });
-  assert.match((await api('save_settings', { enabled: { chatgpt: false, gemini: false, muse: true } })).body.error!.reason, /Muse 登录后才能/);
+  // All may be off, for pictures too. The default channel goes with its switch.
+  await api('save_settings', { preferredProvider: 'gemini' });
+  assert.equal((await api<StudioSettings>('save_settings', { enabled: { chatgpt: false, gemini: false, muse: false } })).body.preferredProvider, 'auto');
+  assert.deepEqual((await api<StudioState>('state', { muse: true })).body.channels.map((c) => c.on.image), [false, false, false]);
+  for (const [provider, reason] of [[undefined, /生图渠道都已停用/], ['auto', /生图渠道都已停用/], ['chatgpt', /ChatGPT 已在生图渠道里停用/]] as const) {
+    assert.match((await api('generate', { prompt: 'a', provider })).body.error!.reason, reason);
+  }
+  await api('save_settings', { enabled: { chatgpt: true, gemini: true, muse: true } });
   assert.deepEqual((await api('list_models', { provider: 'muse' })).body, []);
+  // Muse makes both, and is switched on or off for each. Pages up to 0.7.0 only know `enabled`.
+  const muse = async () => {
+    const { on, enabled } = (await api<StudioState>('state', { muse: true })).body.channels.find((c) => c.id === 'muse')!;
+    return [on.image, on.video, enabled];
+  };
+  assert.deepEqual((await api<StudioState>('state')).body.channels.map((c) => c.on), [{ image: true }, { image: true }]);
+  assert.deepEqual(await muse(), [true, true, true]);
+  await api('save_settings', { enabledForVideo: { muse: false } });
+  assert.deepEqual(await muse(), [true, false, true]);
+  assert.match((await api('generate', { prompt: 'a', kind: 'video' })).body.error!.reason, /视频渠道都已停用/);
+  assert.match((await api('generate', { prompt: 'a', kind: 'video', provider: 'muse' })).body.error!.reason, /Muse 已在视频渠道里停用/);
+  await api('save_settings', { enabled: { muse: false }, enabledForVideo: { muse: true } });
+  assert.deepEqual(await muse(), [false, true, false]);
+  assert.match((await api('generate', { prompt: 'a', provider: 'muse' })).body.error!.reason, /Muse 已在生图渠道里停用/);
+  await api('save_settings', { enabled: { muse: true } });
+  assert.deepEqual(await muse(), [true, true, true]);
+  assert.equal((await api('save_settings', { enabledForVideo: { chatgpt: true } })).status, 400, 'makes no videos');
   for (const [request, reason] of [
     [{ prompt: 'a', kind: 'video', durationSec: 3 }, /durationSec/],
     [{ prompt: 'a', durationSec: 5 }, /只有视频/],
     [{ prompt: 'a', provider: 'muse', mode: 'thinking' }, /Muse 会自己选用模型/],
+    [{ prompt: 'a', kind: 'video', provider: 'gemini' }, /Gemini 不能生成视频/],
   ] as const) assert.match((await api('generate', request)).body.error!.reason, reason);
 
   // Upload, image access by key, state changes

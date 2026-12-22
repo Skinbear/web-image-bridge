@@ -72,7 +72,7 @@ server.registerTool(
     description:
       '检查本机浏览器 Profile 中 ChatGPT、Gemini 与 Muse 网页版的登录状态，返回自动检测到的浏览器（Edge / Chrome / Brave）、Profile 路径、' +
       '各平台状态（logged_in / logged_out / captcha_required / unknown），以及未登录时可直接在终端执行的修复命令。专用浏览器尚未连接 Gemini 时返回 logged_out，不会沿用 ChatGPT 的 Google 登录。' +
-      'Muse 是可选的：没有登录只表示不能生成视频，命令在 videoLogin 里，用户要视频时才需要。约 5–15 秒。\n' +
+      'Muse 是可选的：没有登录只表示不能生成视频，命令在 videoLogin 里，用户要视频时才需要（用户停用了它的视频渠道时没有这一项）。约 5–15 秒。\n' +
       'Check login state of the ChatGPT, Gemini and Muse web apps in the local browser profile. Returns the detected browser, profile path, ' +
       'per-provider status and, when needed, a ready-to-run terminal command to fix it.',
     inputSchema: {
@@ -133,7 +133,7 @@ const filename = z
 const generateDescription = () =>
   '用用户登录的 ChatGPT（chatgpt.com/images）、Gemini（gemini.google.com/image）或 Muse（muse.ai）网页版生成或修改图片，原图保存到本地。' +
   '省略 provider 或传 "auto" 时，按配置选择平台，默认先用 ChatGPT。当前平台额度用完、未登录或出现人机验证时，' +
-  '自动切换到下一个平台。只有用户明确点名平台时才传 provider。默认后台运行。要视频时用 generate_web_video。' +
+  '自动切换到下一个平台。只有用户明确点名平台时才传 provider。用户在工作室里停用的渠道，点名也不能用。默认后台运行。要视频时用 generate_web_video。' +
   promptRule() +
   '返回 JSON：markdown（要在回复里显示图片时原样粘贴，不要改动里面的路径）、provider / actualProvider（实际出图平台）、attemptedProviders、fallbackReason（发生切换时的原因）、savedFiles（绝对路径）、' +
   'durationMs、notes、images（宽高与字节数）。耗时 30 秒～4 分钟，不要重复调用。' +
@@ -230,7 +230,7 @@ const videoDescription = () =>
   promptRule(undefined, 'video') +
   '返回 JSON：status、savedFiles（绝对路径）、markdown（文件链接，原样放进回复；聊天里一般不能直接播放）、videos（宽高、时长、字节数）、durationMs。' +
   'status 为 "running" 表示还没做完：立刻用完全相同的参数再调用一次继续等待，不会重复生成；不要改参数，也不要让用户自己去等。' +
-  '一般要 1–5 分钟。只有 Muse 能生成视频，不会切换平台；未登录时停止，把错误里的 login 命令交给用户。\n' +
+  '一般要 1–5 分钟。只有 Muse 能生成视频，不会切换平台；未登录时停止，把错误里的 login 命令交给用户；提示渠道已停用时停止，请用户自己到工作室的设置里启用。\n' +
   "Generate a video with the user's own Muse (muse.ai) web account, animate a picture, or continue / edit a clip. Saves an MP4 to disk. " +
   'When status is "running", call again with exactly the same arguments: it goes on waiting for the same video.';
 
@@ -358,7 +358,7 @@ server.registerTool(
     title: '操作生图工作室 (change the image studio)',
     description:
       '在用户本机的「生图工作室」里执行操作，主要供工作室页面使用。对话中请用 generate_web_image 和 generate_web_video。' +
-      '工作台的 generate 接受 count (1–4)、mode (网页模型名称)、reasoning (low/medium/high，ChatGPT 另有 instant/max)；kind="video" 时用 Muse 生成视频，可加 durationSec (4–30)。' +
+      '工作台的 generate 接受 count (1–4)、mode (网页模型名称)、reasoning (low/medium/high，ChatGPT 另有 instant/max)；kind="video" 时生成视频，provider 可选 "auto"|"muse"，可加 durationSec (4–30)。' +
       '仅在用户明确要求退出指定渠道时，使用 op="logout" 和 params {provider: "chatgpt"|"gemini"|"muse"} 退出专用浏览器中的对应账号。退出 Gemini 会退出该专用浏览器里的 Google 账号。' +
       '常用：op="update_images" params {ids, favorite?, addTags?, tags?, name?}；op="delete_images" params {ids, keepFiles?}（文件移到回收站，先征得用户同意）；' +
       'op="save_prompt" params {text, title?, kind?: "video"}；op="save_settings" params {preferredProvider?, allowFallback?, promptPolish?, outputDir?}；op="open" params {target: "studio"|"folder"|"image"|"player", id?}；op="update" 把本程序更新到新版本（只在用户要求更新时使用，完成后提醒用户重启客户端）。\n' +

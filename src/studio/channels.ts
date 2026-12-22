@@ -7,7 +7,7 @@ import { loginLocks, runExclusiveAll } from '../browser/queue.js';
 import { acquireSharedSession, profileDirFor, releaseSharedSession } from '../browser/session.js';
 import { describeError } from '../errors.js';
 import { selectorsFor } from '../providers/config.js';
-import { providerOrder, PROVIDER_LABEL } from '../providers/router.js';
+import { MAKES, providerOrder, PROVIDER_LABEL } from '../providers/router.js';
 import { checkLogin, quotaCooldowns } from '../runner.js';
 import { InvalidInputError } from '../utils/input.js';
 import { createLogger } from '../utils/logger.js';
@@ -70,18 +70,17 @@ export class Channels {
 
   private disconnected = (id: Channel): boolean => needsConnection(id, this.profileDir, siteOf(id));
 
-  /** Whether the user has signed in to it once, for those that ask for it. */
-  connected = (id: Channel): boolean => !this.disconnected(id);
-
   view(): ChannelView[] {
     const seen = this.store.read();
-    const enabled = providerOrder(routeEnv());
+    const env = routeEnv();
+    const enabled = { image: providerOrder(env), video: providerOrder(env, 'video') };
     const cooldown = quotaCooldowns(ALL);
     return ALL.map((id) => ({
       id,
       label: PROVIDER_LABEL[id],
       site: siteOf(id),
-      enabled: enabled.includes(id),
+      on: Object.fromEntries(MAKES[id].map((kind) => [kind, enabled[kind].includes(id)])),
+      enabled: enabled.image.includes(id),
       ...(this.disconnected(id)
         ? { login: 'logged_out' as const, needsConnection: true }
         : { login: seen[id]?.login ?? 'unknown', checkedAt: seen[id]?.checkedAt }),

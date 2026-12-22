@@ -17,6 +17,7 @@ const { READ_OPS, WRITE_OPS } = await import('../src/studio/types.js');
 const { selectorsFor } = await import('../src/providers/config.js');
 const { needsConnection, setConnection } = await import('../src/browser/connections.js');
 const { checkLogin, generate, listModels, routingEnv } = await import('../src/runner.js');
+const { describeError } = await import('../src/errors.js');
 const { heldLocks, runExclusive } = await import('../src/browser/queue.js');
 const { writeRunInfo, RUN_DIR } = await import('../src/browser/broker.js');
 const { providerOrder } = await import('../src/providers/router.js');
@@ -47,7 +48,7 @@ test('a stale studio draft cannot submit to a disabled channel', async (t) => {
   t.after(() => { process.env = env; });
   process.env = { ...env, BROWSER_CDP_URL: 'http://cdp.invalid', DISABLED_PROVIDERS: 'gemini' };
   const studio = new Studio(() => '', path.join(home, 'disabled'));
-  await assert.rejects(studio.call('generate', { prompt: 'stale', provider: 'gemini' }), /Gemini 已停用/);
+  await assert.rejects(studio.call('generate', { prompt: 'stale', provider: 'gemini' }), /Gemini 已在生图渠道里停用/);
   assert.equal(studio.busy, false);
 });
 
@@ -164,6 +165,7 @@ test('Muse joins the automatic choice once the user has signed in to it, and is 
   assert.deepEqual(order({ preferredProvider: 'muse' }), ['chatgpt', 'gemini']);
   assert.deepEqual(order({ disabledProviders: ['gemini'] }), ['chatgpt']);
   assert.deepEqual(order({ disabledProviders: ['chatgpt', 'gemini'] }), ['muse'], 'the only one left is not swapped for one that is switched off');
+  assert.deepEqual(order({ disabledProviders: ['chatgpt', 'gemini', 'muse'] }), []);
   fs.mkdirSync(profileDir, { recursive: true });
   setConnection('muse', profileDir, site, true);
   assert.deepEqual(order(), ['chatgpt', 'gemini', 'muse']);
@@ -191,4 +193,28 @@ test('a video goes to Muse alone, and never to a platform that cannot make one',
   t.after(() => { process.env = env; });
   process.env = { ...env, BROWSER_CDP_URL: 'http://cdp.invalid' };
   await assert.rejects(generate({ provider: 'chatgpt' }, { kind: 'video', prompt: 'a boat', outputDir: home }), /ChatGPT 不能生成视频/);
+});
+
+test('a channel that is switched off is not used from anywhere, also when it is named', async (t) => {
+  const env = process.env;
+  t.after(() => { process.env = env; });
+  const refused = (request: Parameters<typeof generate>[0], kind: 'image' | 'video', reason: RegExp) =>
+    assert.rejects(generate(request, { kind, prompt: 'a boat', outputDir: home }), (e) => {
+      const report = describeError(e);
+      assert.deepEqual([report.code, reason.test(report.reason)], ['INVALID_INPUT', true], report.reason);
+      assert.match(report.recovery.join(), /设置 → /);
+      return true;
+    });
+  process.env = { ...env, BROWSER_CDP_URL: 'http://127.0.0.1:1', DISABLED_PROVIDERS: 'gemini,muse' };
+  await refused({ provider: 'gemini' }, 'image', /^Gemini 已在生图渠道里停用/);
+  await refused({ provider: 'muse' }, 'image', /^Muse 已在生图渠道里停用/);
+  process.env.DISABLED_PROVIDERS = 'chatgpt,gemini,muse';
+  await refused({}, 'image', /^生图渠道都已停用/);
+  await refused({ provider: 'chatgpt' }, 'image', /^ChatGPT 已在生图渠道里停用/);
+  // These get as far as the browser: Muse makes videos when only its pictures are off, and the other way round.
+  await assert.rejects(generate({}, { kind: 'video', prompt: 'a boat', outputDir: home }), (e) => describeError(e).code !== 'INVALID_INPUT');
+  process.env = { ...env, BROWSER_CDP_URL: 'http://127.0.0.1:1', DISABLED_VIDEO_PROVIDERS: 'muse' };
+  await refused({}, 'video', /^视频渠道都已停用/);
+  await refused({ provider: 'muse' }, 'video', /^Muse 已在视频渠道里停用/);
+  await assert.rejects(generate({ provider: 'muse' }, { prompt: 'a boat', outputDir: home }), (e) => describeError(e).code !== 'INVALID_INPUT');
 });

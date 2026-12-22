@@ -6,7 +6,12 @@ import { detectVideoExt } from './video.js';
 
 export const ASPECT_RATIO = /^[1-9]\d?:[1-9]\d?$/;
 
-export class InvalidInputError extends Error {}
+export class InvalidInputError extends Error {
+  /** `recovery`: what to do, when changing the input is not it. */
+  constructor(message: string, public readonly recovery?: string[]) {
+    super(message);
+  }
+}
 
 function isReference(file: string, clips: boolean): boolean {
   try {

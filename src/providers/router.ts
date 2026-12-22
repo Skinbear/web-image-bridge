@@ -4,8 +4,9 @@
  *   auto      -> DEFAULT_PROVIDER_ORDER (chatgpt, gemini, muse); platforms in quota cooldown go last
  *   explicit  -> that platform first, the others as fallback
  *   allowFallback=false -> only the first candidate
- *   DISABLED_PROVIDERS  -> never used unless named explicitly (runner.ts adds Muse until the user has signed in to it)
- *   video     -> Muse, nothing else makes one
+ *   DISABLED_PROVIDERS  -> not used for pictures (runner.ts adds Muse until the user has signed in to it)
+ *   DISABLED_VIDEO_PROVIDERS -> not used for videos
+ *   video     -> the first platform that makes videos and is switched on (so far only Muse can), never another one
  *
  * Only "this account cannot do it right now" failures switch platform (not signed in, no quota,
  * human verification). Everything else (timeout, refusal, download ...) is reported as it is: the
@@ -23,8 +24,8 @@ export type ProviderChoice = 'auto' | ProviderName;
 const DEFAULT_ORDER = ['chatgpt', 'gemini', 'muse'] as const satisfies readonly ProviderName[];
 export const PROVIDER_CHOICES = ['auto', ...DEFAULT_ORDER] as const;
 export const PROVIDER_LABEL: Record<ProviderName, string> = { chatgpt: 'ChatGPT', gemini: 'Gemini', muse: 'Muse' };
-/** The only platform with a video tool. */
-export const VIDEO_PROVIDER = 'muse' satisfies ProviderName;
+/** What each platform can make. The user switches it on or off for each kind. */
+export const MAKES: Record<ProviderName, readonly MediaKind[]> = { chatgpt: ['image'], gemini: ['image'], muse: ['image', 'video'] };
 
 /** "ChatGPT、Gemini 与 Muse" */
 export const namesZh = (names: readonly string[]): string => [names.slice(0, -1).join('、'), ...names.slice(-1)].filter(Boolean).join(' 与 ');
@@ -93,21 +94,23 @@ function platformsIn(env: Record<string, string | undefined>, name: string): Pro
   return listed.filter((p) => known.includes(p)) as ProviderName[];
 }
 
-/** DEFAULT_PROVIDER_ORDER="gemini,chatgpt"; missing platforms are appended, DISABLED_PROVIDERS left out (never all of them). */
-export function providerOrder(env: Record<string, string | undefined> = process.env): ProviderName[] {
-  const order = [...new Set([...platformsIn(env, 'DEFAULT_PROVIDER_ORDER'), ...DEFAULT_ORDER])];
-  const disabled = platformsIn(env, 'DISABLED_PROVIDERS');
-  const enabled = order.filter((p) => !disabled.includes(p));
-  return enabled.length ? enabled : order;
+/**
+ * Platforms that are switched on for this kind; there may be none. Pictures: DEFAULT_PROVIDER_ORDER="gemini,chatgpt",
+ * missing platforms are appended, DISABLED_PROVIDERS left out. Videos: without DISABLED_VIDEO_PROVIDERS.
+ */
+export function providerOrder(env: Record<string, string | undefined> = process.env, kind: MediaKind = 'image'): ProviderName[] {
+  const video = kind === 'video';
+  const order = [...new Set([...(video ? [] : platformsIn(env, 'DEFAULT_PROVIDER_ORDER')), ...DEFAULT_ORDER])].filter((p) => MAKES[p].includes(kind));
+  const disabled = platformsIn(env, video ? 'DISABLED_VIDEO_PROVIDERS' : 'DISABLED_PROVIDERS');
+  return order.filter((p) => !disabled.includes(p));
 }
 
 /** Platforms this request may use, first choice first (cooldown not considered). */
 export function candidatesFor(req: RouteRequest, env: Record<string, string | undefined> = process.env): ProviderName[] {
-  if (req.kind === 'video') return [VIDEO_PROVIDER];
-  const order = providerOrder(env);
+  const order = providerOrder(env, req.kind);
   const choice = req.provider ?? 'auto';
   const list = choice === 'auto' ? order : [choice, ...order.filter((p) => p !== choice)];
-  return req.allowFallback === false ? list.slice(0, 1) : list;
+  return req.allowFallback === false || req.kind === 'video' ? list.slice(0, 1) : list;
 }
 
 /** "20:31" (local time), with the date when it is not today. */

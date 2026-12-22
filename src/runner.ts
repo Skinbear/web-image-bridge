@@ -7,7 +7,7 @@ import { selectorsFor } from './providers/config.js';
 import { createProvider } from './providers/index.js';
 import { cooldownLeft, cooldownMs, FileQuotaStore } from './providers/quota-state.js';
 import {
-  candidatesFor, clockZh, PROVIDER_LABEL, providerOrder, routeGenerate, VIDEO_PROVIDER, type RoutedResult, type RouteRequest,
+  candidatesFor, clockZh, MAKES, PROVIDER_LABEL, providerOrder, routeGenerate, type RoutedResult, type RouteRequest,
 } from './providers/router.js';
 import { lockKeyFor, runExclusive, runGeneration, videosOf } from './browser/queue.js';
 import { acquireSharedSession, displayEndpoint, openSession, profileDirFor, releaseSharedSession, resolveBrowser, type OpenSessionOptions, type Session } from './browser/session.js';
@@ -120,7 +120,23 @@ export function routingEnv(saved = readSettings(), profileDir = profileInUse()):
   const env = routeEnv(process.env, saved);
   if (profileDir ? museConnected(profileDir) : /\bmuse\b/i.test(env.DEFAULT_PROVIDER_ORDER ?? '')) return env;
   const without = { ...env, DISABLED_PROVIDERS: [env.DISABLED_PROVIDERS, 'muse'].filter(Boolean).join(',') };
-  return providerOrder(without).includes('muse') ? env : without;
+  return providerOrder(without).length ? without : env;
+}
+
+/**
+ * A channel that the user has switched off is not used, however the request came in and even if it names the channel.
+ * Muse without a login is another matter: that one is on, and the user hears that it has to be signed in to.
+ */
+export function checkSwitchedOn({ kind = 'image', provider = 'auto' }: RouteRequest, env = routeEnv()): void {
+  const on = providerOrder(env, kind);
+  const group = kind === 'video' ? '视频渠道' : '生图渠道';
+  if (provider !== 'auto' && !MAKES[provider].includes(kind)) {
+    throw new InvalidInputError(`${PROVIDER_LABEL[provider]} 不能生成视频。`, ['不指定渠道，或改用能生成视频的渠道（目前是 Muse）。']);
+  }
+  if (provider === 'auto' ? on.length : on.includes(provider)) return;
+  throw new InvalidInputError(`${provider === 'auto' ? `${group}都已停用` : `${PROVIDER_LABEL[provider]} 已在${group}里停用`}，启用后才能使用。`, [
+    `在生图工作室的「设置 → ${group}」里启用${provider === 'auto' ? '一个' : '它'}${on.length ? '，或者换一个已启用的渠道' : '，再重新生成'}。`,
+  ]);
 }
 
 let taskSeq = 0;
@@ -149,9 +165,7 @@ export async function generate(
   const saved = readSettings();
   const opts = normalizeOptions(input, saved);
   const video = opts.kind === 'video';
-  if (video && request.provider && request.provider !== 'auto' && request.provider !== VIDEO_PROVIDER) {
-    throw new InvalidInputError(`${PROVIDER_LABEL[request.provider]} 不能生成视频。视频只能用 Muse 生成。`);
-  }
+  checkSwitchedOn({ ...request, kind: opts.kind }, routeEnv(process.env, saved));
   const env = routingEnv(saved);
   const route: RouteRequest = { ...request, kind: opts.kind, allowFallback: request.allowFallback ?? saved.allowFallback };
   // The browser cannot change its mode for minutes while it makes a video: start it in one that suits the pictures, too.
@@ -370,8 +384,9 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
   const target = resolveBrowser();
   const status = await checkLogin(providers, run);
   // Muse is an addition. Without it pictures work as before, so its missing login is not a fault to repair.
-  const videoLogin = providers.length > 1 && status.muse === 'logged_out' ? cliCommand('login -P muse') : undefined;
-  if (videoLogin) delete status.muse;
+  const without = providers.length > 1 && status.muse === 'logged_out';
+  if (without) delete status.muse;
+  const videoLogin = without && providerOrder(routeEnv(), 'video').includes('muse') ? cliCommand('login -P muse') : undefined;
   const quotaCooldown = quotaCooldowns(providers);
   const fix: Record<string, string> = {};
   for (const [p, st] of Object.entries(status)) {
@@ -379,8 +394,9 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
     else if (st !== 'logged_in') fix[p] = cliCommand('status --check');
   }
   const parts = Object.entries(status).map(([p, st]) => `${p} ${STATUS_ZH[st] ?? st}`);
-  const pictures =
-    Object.keys(fix).length === 0
+  const pictures = !providerOrder(routeEnv()).length
+    ? `${parts.join('；')}。生图渠道都已停用，用户在生图工作室的「设置 → 生图渠道」里启用后才能生图。`
+    : Object.keys(fix).length === 0
       ? `${parts.join('；')}。可以直接生图。`
       : Object.values(status).includes('logged_in')
         ? `${parts.join('；')}。可以直接生图（自动路由会使用已登录的平台）；修复其他平台后，额度用完时才能自动切换。`

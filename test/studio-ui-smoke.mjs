@@ -17,7 +17,8 @@ async function exercise(page) {
     version: JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf-8')).version,
     rev: '1', libraryRev: '1', images: {}, jobs: [], prompts: [], imageCount: 0, browser: 'Chromium',
     channels: ['ChatGPT', 'Gemini', 'Muse'].map((label) => ({
-      id: label.toLowerCase(), label, site: 'https://example.invalid', enabled: true, ...(label === 'Muse' ? { login: 'logged_out', needsConnection: true } : { login: 'logged_in' }),
+      id: label.toLowerCase(), label, site: 'https://example.invalid', enabled: true, on: { image: true },
+      ...(label === 'Muse' ? { on: { image: true, video: true }, login: 'logged_out', needsConnection: true } : { login: 'logged_in' }),
     })),
     settings: { preferredProvider: 'auto', allowFallback: true, promptPolish: true, timeoutMs: null, outputDir: 'Pictures', fixedBy: {} },
   };
@@ -53,6 +54,13 @@ async function exercise(page) {
         return null;
       }
       if (op === 'update' || op === 'open') return null;
+      if (op === 'save_settings') {
+        const { enabled = {}, enabledForVideo = {}, ...rest } = params;
+        for (const c of state.channels) {
+          c.on = { ...c.on, ...(c.id in enabled ? { image: enabled[c.id] } : {}), ...(c.id in enabledForVideo ? { video: enabledForVideo[c.id] } : {}) };
+        }
+        return Object.assign(state.settings, rest);
+      }
       if (op === 'save_prompt') {
         state.prompts.unshift({ id: 'prompt' + state.rev, createdAt: Date.now(), ...params });
         return state.prompts[0];
@@ -266,7 +274,7 @@ async function exercise(page) {
 
   // A different panel disables the channel of this draft and of the failed job.
   const before = writes.length;
-  state.channels.find((c) => c.id === 'gemini').enabled = false;
+  state.channels.find((c) => c.id === 'gemini').on = { image: false };
   four.request.references = [one.id, three.id];
   state.images[one.id].name = 'first.png';
   state.images[three.id].name = 'second.png';
@@ -302,7 +310,7 @@ async function exercise(page) {
   // Videos have a workbench of their own. They come from Muse, which asks for a login first.
   assert.equal(await page.locator('.channels-now').getByText('Muse').count(), 0, 'who does not use Muse is not told about it at the top');
   await provider.selectOption('muse');
-  await page.getByText('Muse 还没有登录，请先登录 muse.ai 的账号。').waitFor();
+  await page.getByText('Muse 还没有登录，请先登录 example.invalid 的账号。').waitFor();
   await provider.selectOption('chatgpt');
   await button('3:2').click();
   await button('4 张').click();
@@ -312,10 +320,12 @@ async function exercise(page) {
   const pictures = { prompt: await page.locator('#wib-prompt').inputValue(), entries: await history.count() };
   assert.ok(pictures.prompt && pictures.entries > 1);
   await button('视频工作台').click();
-  await form.getByText('视频由 Muse 生成，请先登录 muse.ai 的账号。').waitFor();
+  await form.getByText('Muse 还没有登录，请先登录 example.invalid 的账号。').waitFor();
+  const choices = () => provider.locator('option').allInnerTexts();
+  assert.deepEqual(await choices(), ['自动选择（仅用 Muse）', 'Muse（未连接）'], 'only channels that make videos');
   assert.equal(await button('请先登录 Muse').isDisabled(), true);
   assert.deepEqual([await page.locator('#wib-prompt').inputValue(), await references.count(), await history.count()], ['', 0, 0], 'nothing of the pictures is here');
-  assert.equal(await page.locator('#wib-provider, .model-picker, .ground, .thirds').count(), 0, 'nor their choices and tools');
+  assert.equal(await page.locator('.model-picker, .ground, .thirds').count(), 0, 'nor their choices and tools');
   assert.equal(await button('1 段').getAttribute('aria-pressed'), 'true');
   await page.locator('.canvas').getByText('先登录 Muse').waitFor();
   await shot('video-login');
@@ -323,6 +333,79 @@ async function exercise(page) {
   await page.getByText('还没有生成过视频').waitFor();
   assert.deepEqual(writes.at(-1), { op: 'login', params: { provider: 'muse' } });
   await shot('video-empty');
+
+  // Muse is in both groups of the settings, with a switch in each.
+  await button('设置').click();
+  const group = (name) => page.getByRole('list', { name, exact: true });
+  const cards = (name) => group(name).locator('.channel strong').allInnerTexts();
+  assert.deepEqual([await cards('生图渠道'), await cards('视频渠道')], [['ChatGPT', 'Gemini', 'Muse'], ['Muse']]);
+  const turn = (name) => group(name).locator('.channel').filter({ hasText: 'Muse' }).getByRole('switch', { name: '启用' });
+  for (const width of [400, 700, 1280]) {
+    await page.setViewportSize({ width, height: 1100 });
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme });
+      const boxes = await page.locator('.channel').evaluateAll((all) => all.map((c) => ({ width: Math.round(c.getBoundingClientRect().width), fits: c.scrollWidth <= c.clientWidth })));
+      assert.ok(boxes.every((b) => b.fits && b.width === boxes[0].width), JSON.stringify({ width, boxes }));
+      await shot(`channels-${width}-${colorScheme}`);
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await page.emulateMedia({ colorScheme: 'light' });
+  await turn('视频渠道').uncheck();
+  assert.equal(await turn('生图渠道').isChecked(), true);
+  await button('保存设置').click();
+  await group('视频渠道').getByText('已停用').waitFor();
+  assert.deepEqual(writes.at(-1), { op: 'save_settings', params: { enabledForVideo: { muse: false } } });
+  await group('生图渠道').locator('.channel').filter({ hasText: 'Muse' }).getByText('已登录').waitFor();
+  await button('视频工作台').click();
+  await page.locator('.canvas').getByText('没有启用的视频渠道').waitFor();
+  assert.equal(await provider.isDisabled(), true);
+  assert.equal(await button('请先启用视频渠道').isDisabled(), true);
+  await shot('video-off');
+  await button('图片工作台').click();
+  assert.deepEqual((await choices()).filter((c) => /Muse/.test(c)), ['Muse'], 'pictures still have it');
+  await button('视频工作台').click();
+  await button('去设置', form).click();
+  await turn('视频渠道').check();
+  await turn('生图渠道').uncheck();
+  await button('保存设置').click();
+  await group('生图渠道').locator('.channel').filter({ hasText: 'Muse' }).getByText('已停用').waitFor();
+  assert.deepEqual(writes.at(-1), { op: 'save_settings', params: { enabled: { muse: false }, enabledForVideo: { muse: true } } });
+  await button('图片工作台').click();
+  assert.equal((await choices()).some((c) => /Muse/.test(c)), false);
+  await button('视频工作台').click();
+  await page.getByText('还没有生成过视频').waitFor();
+  assert.deepEqual(await choices(), ['自动选择（仅用 Muse）', 'Muse']);
+  await provider.selectOption('muse');
+  // All channels for pictures off, too. What was written stays, and videos go on.
+  await button('设置').click();
+  const chatgpt = group('生图渠道').locator('.channel').first().getByRole('switch', { name: '启用' });
+  await chatgpt.uncheck();
+  await button('保存设置').click();
+  await group('生图渠道').locator('.channel').first().getByText('已停用').waitFor();
+  await shot('channels-off');
+  await button('图片工作台').click();
+  await form.getByText('生图渠道都已停用，启用后才能生成。').waitFor();
+  assert.equal(await button('请先启用生图渠道').isDisabled(), true);
+  assert.equal(await page.locator('.model-picker').count(), 0);
+  assert.equal(await page.locator('#wib-prompt').inputValue(), pictures.prompt);
+  await shot('pictures-off');
+  await button('去设置', form).click();
+  // Muse alone: nothing to choose from, and it is said when its login is missing.
+  await turn('生图渠道').check();
+  await button('保存设置').click();
+  await group('生图渠道').locator('.channel').filter({ hasText: 'Muse' }).getByText('已登录').waitFor();
+  await button('图片工作台').click();
+  await provider.selectOption('auto');
+  await form.getByText('Muse 会自己选用模型。').waitFor();
+  await button('设置').click();
+  await turn('生图渠道').uncheck();
+  await chatgpt.check();
+  await button('保存设置').click();
+  await group('生图渠道').locator('.channel').first().getByText('已登录').waitFor();
+  await button('图片工作台').click();
+  await provider.selectOption('chatgpt');
+  await button('视频工作台').click();
   // One starts from a picture. What is in the other form stays there.
   await button('图片工作台').click();
   await history.last().getByRole('button').click();
@@ -340,7 +423,7 @@ async function exercise(page) {
   await button('开始生成').click();
   await button('取消第 2 段').waitFor();
   assert.deepEqual(JSON.parse(JSON.stringify(writes.at(-1))), { op: 'generate', params: {
-    kind: 'video', durationSec: 6, prompt: '纸船漂过湖面，镜头慢慢拉远', aspectRatio: '9:16', references: [one.id], count: 2,
+    kind: 'video', provider: 'muse', durationSec: 6, prompt: '纸船漂过湖面，镜头慢慢拉远', aspectRatio: '9:16', references: [one.id], count: 2,
   } });
   for (const width of [400, 700, 1280]) {
     await page.setViewportSize({ width, height: 840 });

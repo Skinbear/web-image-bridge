@@ -1,7 +1,7 @@
 /** Small building blocks. */
 import { Component, h, type ComponentChildren, type FunctionComponent } from 'preact';
 import { useContext, useEffect, useRef, useState } from 'preact/hooks';
-import type { ChannelView, ImageSize, ImageView } from '../studio/types.js';
+import type { ChannelView, ImageSize, ImageView, Kind } from '../studio/types.js';
 import { ago, clock, HostContext, useApp } from './app.js';
 
 const ICONS = {
@@ -263,22 +263,22 @@ export function Toasts() {
   );
 }
 
-/** One short word about a channel, with its colour. */
-export function channelStatus(c: ChannelView): { tone: 'ok' | 'warn' | 'bad' | 'idle'; text: string } {
+/** One short word about a channel as a maker of pictures or of videos, with its colour. */
+export function channelStatus(c: ChannelView, kind: Kind): { tone: 'ok' | 'warn' | 'bad' | 'idle'; text: string } {
   if (c.busy === 'login') return { tone: 'warn', text: '登录窗口已打开' };
   if (c.busy === 'logout') return { tone: 'idle', text: '正在退出…' };
   if (c.busy === 'checking') return { tone: 'idle', text: '正在检查…' };
-  if (!c.enabled) return { tone: 'idle', text: '已停用' };
+  if (!c.on[kind]) return { tone: 'idle', text: '已停用' };
   if (c.needsConnection) return { tone: c.id === 'muse' ? 'idle' : 'warn', text: '未连接' };
   if (c.login === 'logged_out') return { tone: 'bad', text: '未登录' };
   if (c.login === 'captcha_required') return { tone: 'bad', text: '需要人机验证' };
-  if (c.cooldown) return { tone: 'warn', text: '额度用完' };
+  if (c.cooldown && kind === 'image') return { tone: 'warn', text: '额度用完' };
   if (c.login === 'logged_in') return { tone: 'ok', text: '已登录' };
   return { tone: 'idle', text: '未检查' };
 }
 
-export function Status({ channel, time }: { channel: ChannelView; time?: boolean }) {
-  const { tone, text } = channelStatus(channel);
+export function Status({ channel, kind, time }: { channel: ChannelView; kind: Kind; time?: boolean }) {
+  const { tone, text } = channelStatus(channel, kind);
   return <span class="status" data-tone={tone} data-busy={!!channel.busy || undefined}>{text}{time && channel.checkedAt && !channel.busy ? <small> · {ago(channel.checkedAt)}</small> : null}</span>;
 }
 

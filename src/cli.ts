@@ -23,12 +23,12 @@ import { heldLocks, lockKeyFor, runExclusive } from './browser/queue.js';
 import { anyVisible, simplifiedDom } from './providers/base.js';
 import { selectorGroups, selectorsFor, type ProviderConfig } from './providers/config.js';
 import { isProviderName, PROVIDERS, VIDEO_SECONDS, type MediaKind, type ProviderName } from './providers/types.js';
-import { PROVIDER_CHOICES, providerOrder, VIDEO_PROVIDER, type ProviderChoice } from './providers/router.js';
+import { PROVIDER_CHOICES, providerOrder, type ProviderChoice } from './providers/router.js';
 import { checkLogin, generate, quotaCooldowns, routingEnv } from './runner.js';
 import { cliCommand, describeError, formatErrorReport } from './errors.js';
 import { callStudio, stopStudio } from './studio/client.js';
 import { APP_HOME } from './utils/logger.js';
-import { defaultOutputDir, polishSetting, promptRule, readSettings, saveSettings, SETTINGS_FILE, type Settings } from './utils/settings.js';
+import { defaultOutputDir, polishSetting, promptRule, readSettings, routeEnv, saveSettings, SETTINGS_FILE, type Settings } from './utils/settings.js';
 
 const ONE = PROVIDER_CHOICES.slice(1).join('|');
 
@@ -71,7 +71,7 @@ Signing in to ChatGPT with Google alone does not connect Gemini.
 The browser runs headless (no window). BROWSER_VISIBILITY / CHATGPT_VISIBILITY / GEMINI_VISIBILITY / MUSE_VISIBILITY =
 headless|offscreen|minimized|visible change that; SHOW_BROWSER=1 shows it for debugging.
 
-Env: PROMPT_POLISH, DEFAULT_PROVIDER_ORDER, DISABLED_PROVIDERS, QUOTA_COOLDOWN_MINUTES, BROWSER_CDP_URL, BROWSER_PATH, BROWSER_CHANNEL, PROXY_SERVER,
+Env: PROMPT_POLISH, DEFAULT_PROVIDER_ORDER, DISABLED_PROVIDERS, DISABLED_VIDEO_PROVIDERS, QUOTA_COOLDOWN_MINUTES, BROWSER_CDP_URL, BROWSER_PATH, BROWSER_CHANNEL, PROXY_SERVER,
      BROWSER_IDLE_MS, WEB_IMAGE_OUTPUT_DIR, WIB_DEBUG, LOG_LEVEL
 `;
 
@@ -125,6 +125,7 @@ async function cmdStatus(argv: string[]): Promise<void> {
   const providers = parseProviders(values.provider, true);
   const target = resolveBrowser();
   const saved = readSettings();
+  const videos = providerOrder(routingEnv(saved), 'video');
   const info: Record<string, unknown> = {
     node: process.version,
     defaultBrowserProgId: readDefaultBrowserProgId() ?? null,
@@ -135,7 +136,7 @@ async function cmdStatus(argv: string[]): Promise<void> {
     sharedBrowser: target.cdpUrl ? '(BROWSER_CDP_URL)' : ((await liveRunInfo(target.id)) ?? 'not running'),
     visibility: Object.fromEntries(PROVIDERS.map((p) => [p, visibilityForProvider(p)])),
     providerOrder: providerOrder(routingEnv(saved)),
-    videoProvider: VIDEO_PROVIDER,
+    videoProviders: videos,
     promptPolish: polishSetting(process.env, saved) ?? false,
     promptRule: promptRule(polishSetting(process.env, saved)),
     quotaCooldown: quotaCooldowns(PROVIDERS),
@@ -148,10 +149,10 @@ async function cmdStatus(argv: string[]): Promise<void> {
     info.login = login;
     const broken = Object.keys(login).filter((p) => login[p] === 'logged_out' || login[p] === 'captcha_required');
     // Images work without Muse.
-    const optional = broken.filter((p) => providers.length > 1 && p === VIDEO_PROVIDER && login[p] === 'logged_out');
+    const optional = broken.filter((p) => providers.length > 1 && p === 'muse' && login[p] === 'logged_out');
     const fix = broken.filter((p) => !optional.includes(p));
     if (fix.length) info.fix = fix.map((p) => cliCommand(`login -P ${p}`)).join('  |  ');
-    if (optional.length) info.forVideos = cliCommand(`login -P ${VIDEO_PROVIDER}`);
+    if (optional.some((p) => videos.includes(p as ProviderName))) info.forVideos = cliCommand('login -P muse');
     if (!target.cdpUrl) info.sharedBrowser = (await liveRunInfo(target.id)) ?? 'not running';
   }
   if (values.json) return out(JSON.stringify(info, null, 2));
@@ -222,6 +223,7 @@ async function cmdConfig(argv: string[]): Promise<void> {
   out(`polish    ${s.promptPolish ? 'on' : 'off'}`);
   out(`          ${promptRule(polishSetting(process.env, s))}`);
   out(`fallback  ${s.allowFallback === false ? 'off' : 'on'}${s.disabledProviders ? ` (disabled: ${s.disabledProviders.join(', ')})` : ''}`);
+  out(`videos    ${providerOrder(routeEnv(process.env, s), 'video').join(', ') || 'off (switched on in the studio: settings)'}`);
   out(`output    ${defaultOutputDir(s)}`);
   out(`file      ${SETTINGS_FILE}`);
 }

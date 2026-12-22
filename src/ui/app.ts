@@ -4,9 +4,10 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, u
 import type { Channel, ChannelChoice, ChannelView, GenerateRequest, ImageView, Job, Kind, OpName, Ops, StudioState } from '../studio/types.js';
 import { failure, OpError, type Host } from './host.js';
 
-const KINDS = ['image', 'video'] as const satisfies readonly Kind[];
+export const KINDS = ['image', 'video'] as const satisfies readonly Kind[];
 export const NOUN: Record<Kind, string> = { image: '图片', video: '视频' };
 export const UNIT: Record<Kind, string> = { image: '张', video: '段' };
+export const CHANNELS: Record<Kind, string> = { image: '生图渠道', video: '视频渠道' };
 /** Of a library item, a request or a saved prompt. */
 export const kindOf = (x: { kind?: Kind }): Kind => x.kind ?? 'image';
 
@@ -311,9 +312,9 @@ export function useStudio(host: Host) {
         // The length of a finished video is measured: 4.04 seconds were four in the request.
         const seconds = from.durationSec && Math.min(LENGTHS.at(-1)!, Math.max(LENGTHS[0], Math.round(from.durationSec)));
         setDraft(kind, {
-          prompt, aspectRatio, references,
+          prompt, aspectRatio, references, provider: from.provider ?? 'auto',
           ...(kind === 'video' ? { durationSec: seconds } : {
-            provider: from.provider ?? 'auto', ...pickerValues(from), allowFallback: from.allowFallback, kind: ids.length ? 'image' : 'text',
+            ...pickerValues(from), allowFallback: from.allowFallback, kind: ids.length ? 'image' : 'text',
           }),
         });
         setTab(kind);
@@ -358,8 +359,10 @@ export const hints = (recovery: readonly string[]) => recovery.filter((l) => !/�
 
 export const isActive = (job: Job) => job.status === 'queued' || job.status === 'running';
 export const CHANNEL: Record<Channel, string> = { chatgpt: 'ChatGPT', gemini: 'Gemini', muse: 'Muse' };
-/** Muse is an addition: until the user has signed in to it, pictures do without it. */
-export const isUsable = (c: ChannelView) => c.enabled && !(c.id === 'muse' && c.needsConnection);
+/** Muse is an addition: until the user has signed in to it, pictures do without it, and nothing makes videos. */
+export const isUsable = (c: ChannelView, kind: Kind) => !!c.on[kind] && !(c.id === 'muse' && c.needsConnection);
+/** muse.ai */
+export const siteName = (c: ChannelView) => c.site.replace(/^https?:\/\/([^/]+).*$/, '$1');
 
 export function ago(time: number): string {
   const date = new Date(time);
