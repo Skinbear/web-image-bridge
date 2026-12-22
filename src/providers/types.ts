@@ -1,11 +1,13 @@
-/** Browser-independent contracts shared by the router, providers and entry points. */
-import type { SavedImage } from '../utils/image.js';
-import type { SavedVideo } from '../utils/video.js';
+/** Shared contracts and input limits. Keep this module independent of Node and the browser. */
 
 export const PROVIDERS = ['gemini', 'chatgpt', 'muse'] as const;
 export type ProviderName = typeof PROVIDERS[number];
+export const PROVIDER_LABEL: Record<ProviderName, string> = { chatgpt: 'ChatGPT', gemini: 'Gemini', muse: 'Muse' };
 
 export type MediaKind = 'image' | 'video';
+export const ASPECT_RATIO = /^[1-9]\d?:[1-9]\d?$/;
+export const MAX_REFERENCES = 10;
+export const VIDEO_RATIOS = ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'] as const;
 /** Lengths that Muse makes, in seconds. */
 export const VIDEO_SECONDS = { min: 4, max: 30 } as const;
 
@@ -31,6 +33,17 @@ export interface GenerateOptions {
   durationSec?: number;
   /** Default 240000ms, 900000ms for a video. */
   timeoutMs?: number;
+}
+
+export interface SavedImage {
+  path: string;
+  width: number | null;
+  height: number | null;
+  bytes: number;
+}
+
+export interface SavedVideo extends SavedImage {
+  durationSec: number | null;
 }
 
 export interface GenerateResult {

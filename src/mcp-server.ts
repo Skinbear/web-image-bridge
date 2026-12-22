@@ -20,13 +20,12 @@ import { stopSharedBrowser } from './browser/broker.js';
 import { closeSharedSession, resolveBrowser, sharedBrowserUsedHere } from './browser/session.js';
 import { describeError, formatErrorReport } from './errors.js';
 import { PROJECT_ROOT } from './providers/config.js';
-import { PROVIDERS, VIDEO_SECONDS, type ProviderName } from './providers/types.js';
+import { ASPECT_RATIO, MAX_REFERENCES, PROVIDERS, VIDEO_RATIOS, VIDEO_SECONDS, type ProviderName } from './providers/types.js';
 import { readJson } from './utils/json.js';
 import { PROVIDER_CHOICES } from './providers/router.js';
 import { authReport, generate, makePreview, type GeneratedResult } from './runner.js';
-import { callStudio, StudioError, studioImage } from './studio/client.js';
+import { callStudio, StudioError, studioImages } from './studio/client.js';
 import { READ_OPS, WRITE_OPS, type OpName, type Ops } from './studio/types.js';
-import { ASPECT_RATIO } from './utils/input.js';
 import { LongCalls } from './utils/long-calls.js';
 import { defaultOutputDir, promptRule, SETTINGS_FILE } from './utils/settings.js';
 
@@ -108,13 +107,22 @@ function progressTo(extra: RequestHandlerExtra<ServerRequest, ServerNotification
   };
 }
 
-async function preview(file: string | undefined): Promise<Content[]> {
-  if (!file) return [];
-  const small = await makePreview(file, 512, { shared: true }).catch((e) => {
+async function preview(file: string | undefined, deadline?: number): Promise<Content[]> {
+  if (!file || (deadline && Date.now() >= deadline)) return [];
+  const pending = makePreview(file, 512, { shared: true }).catch((e) => {
     log.warn('preview failed', e);
     return null;
   });
-  return small ? [{ type: 'image', ...small }] : [];
+  // An optional preview must not keep a finished video past the client's call deadline.
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const small = await (deadline ? Promise.race([pending, new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), deadline - Date.now());
+    })]) : pending);
+    return small ? [{ type: 'image', ...small }] : [];
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function failed(tool: string, e: unknown, provider?: ProviderName) {
@@ -162,7 +170,7 @@ const generateTool = server.registerTool(
       filename: filename.describe('文件名（不含后缀；带 .png/.jpg 也会自动按实际格式替换），多图自动加 _2、_3 / base file name'),
       reference_images: z
         .array(absPath('reference_images 中的路径'))
-        .max(10)
+        .max(MAX_REFERENCES)
         .optional()
         .describe('参考图本地绝对路径数组（改图 / 图生图）。只在用户要求改图或参考某张图时才传，不要自己拿以前的结果当参考 / absolute paths of local reference images, only when the user asks for it'),
       aspect_ratio: z
@@ -174,8 +182,8 @@ const generateTool = server.registerTool(
         .string()
         .max(40)
         .optional()
-        .describe('模式：ChatGPT 为 "instant" | "thinking"；Gemini 为模型菜单里的选项文字；Muse 没有可选模型 / model mode'),
-      timeout_ms: z.number().int().min(30_000).max(900_000).optional().describe('超时毫秒数，省略则按用户设置（默认 240000）/ timeout in ms, default 240000'),
+        .describe('ChatGPT 或 Gemini 网页菜单里的模型名称。ChatGPT 也接受 "instant" 和 "thinking"。Muse 没有可选模型 / web model label'),
+      timeout_ms: z.number().int().min(30_000).max(900_000).optional().describe('每个平台提交后等待图片的毫秒数，省略则按用户设置（默认 240000）/ wait per provider after submission'),
       return_preview: z.boolean().optional().describe('附带第一张图的 ≤512px JPEG 缩略图，默认 false / include a small preview image'),
     },
     outputSchema: {
@@ -243,14 +251,14 @@ const videoTool = server.registerTool(
       prompt: z.string().trim().min(1).max(8000).describe('视频提示词（任意语言），会原样发给网页。润色开启时填你扩写好的描述；关闭时填用户这次的原话，一字不改 / sent as it is: your expanded description while polishing is on, the user\'s exact words while it is off'),
       reference_files: z
         .array(absPath('reference_files 中的路径'))
-        .max(10)
+        .max(MAX_REFERENCES)
         .optional()
         .describe('参考图片或 MP4 / MOV 视频的本地绝对路径（图片会动起来，视频会被续写或修改）。只在用户要求时才传 / absolute paths of pictures or clips to animate, continue or edit'),
-      aspect_ratio: z.enum(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9']).optional().describe('画面比例，默认 16:9 / aspect ratio'),
+      aspect_ratio: z.enum(VIDEO_RATIOS).optional().describe('画面比例，默认 16:9 / aspect ratio'),
       duration_seconds: z.number().int().min(VIDEO_SECONDS.min).max(VIDEO_SECONDS.max).optional().describe(`时长（秒），${VIDEO_SECONDS.min}–${VIDEO_SECONDS.max}，省略则由 Muse 决定 / length in seconds`),
       output_dir: absPath('output_dir').optional().describe('保存目录（绝对路径），默认与图片相同 / absolute output directory'),
       filename: filename.describe('文件名（不含后缀）/ base file name'),
-      timeout_ms: z.number().int().min(60_000).max(1_800_000).optional().describe('整个生成最多等多少毫秒，默认 900000 / time limit of the whole generation'),
+      timeout_ms: z.number().int().min(60_000).max(1_800_000).optional().describe('提交后等待视频的毫秒数，默认 900000 / time to wait for the video after submission'),
       return_preview: z.boolean().optional().describe('附带一张 ≤512px 的视频截图，默认 false / include a small still'),
     },
     outputSchema: {
@@ -266,6 +274,7 @@ const videoTool = server.registerTool(
   },
   async ({ return_preview, ...args }, extra) => {
     try {
+      const deadline = Date.now() + VIDEO_CALL_MS;
       const call = await videos.call(JSON.stringify(args), (onProgress) => generate({}, {
         kind: 'video',
         prompt: args.prompt,
@@ -287,7 +296,7 @@ const videoTool = server.registerTool(
       const { savedFiles, markdown, durationMs, notes, videos: made = [] } = call.result;
       const payload = { status: 'done' as const, savedFiles, markdown, durationMs, ...(notes ? { notes } : {}), videos: made };
       return {
-        content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }, ...(return_preview ? await preview(savedFiles[0]) : [])],
+        content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }, ...(return_preview ? await preview(savedFiles[0], deadline) : [])],
         structuredContent: payload,
       };
     } catch (e) {
@@ -342,13 +351,18 @@ server.registerTool(
   },
   async ({ op, params = {} }) => {
     if (op !== 'images') return studioReply(op, () => callStudio(op, params as Ops[typeof op][0]));
-    const { ids, size, encoding } = IMAGES.parse(params);
-    const images = await Promise.all(ids.map((id) => studioImage(id, size)));
-    if (encoding === 'base64') {
-      return studioReply(op, async () => Object.fromEntries(ids.map((id, i) => [id, images[i] && `data:${images[i].mimeType};base64,${images[i].data}`])));
-    }
-    const { content } = await studioReply(op, async () => ({ ids: ids.filter((_, i) => images[i]) }));
-    return { content: [...content, ...images.filter((i) => i !== null).map((i) => ({ type: 'image' as const, ...i }))] };
+    const attachments: Content[] = [];
+    const reply = await studioReply(op, async () => {
+      const { ids, size, encoding } = IMAGES.parse(params);
+      const images = await studioImages(ids, size);
+      if (encoding === 'base64') {
+        return Object.fromEntries(ids.map((id, i) => [id, images[i] && `data:${images[i].mimeType};base64,${images[i].data}`]));
+      }
+      for (const image of images) if (image) attachments.push({ type: 'image', ...image });
+      return { ids: ids.filter((_, i) => images[i]) };
+    });
+    reply.content.push(...attachments);
+    return reply;
   },
 );
 

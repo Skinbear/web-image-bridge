@@ -7,7 +7,8 @@ import { loginLocks, runExclusiveAll } from '../browser/queue.js';
 import { acquireSharedSession, profileDirFor, releaseSharedSession } from '../browser/session.js';
 import { describeError } from '../errors.js';
 import { selectorsFor } from '../providers/config.js';
-import { MAKES, providerOrder, PROVIDER_LABEL } from '../providers/router.js';
+import { DEFAULT_ORDER as ALL, MAKES, providerOrder } from '../providers/router.js';
+import { PROVIDER_LABEL } from '../providers/types.js';
 import { checkLogin, quotaCooldowns } from '../runner.js';
 import { InvalidInputError } from '../utils/input.js';
 import { createLogger } from '../utils/logger.js';
@@ -16,8 +17,6 @@ import { JsonStore } from './store.js';
 import type { Channel, ChannelView, LoginStatus } from './types.js';
 
 const log = createLogger('channels');
-/** Muse last: pages show them in this order. */
-const ALL: readonly Channel[] = ['chatgpt', 'gemini', 'muse'];
 const KNOWN: readonly string[] = ['logged_in', 'logged_out', 'captcha_required', 'unknown'] satisfies LoginStatus[];
 
 // Sign out locally only. Never take the cookie filter from a page, custom selectors or MCP input.
@@ -114,6 +113,10 @@ export class Channels {
   /** Hold new jobs until the selected account is ready. */
   get changingSession(): boolean {
     return this.signingIn || [...this.busy.values()].includes('logout');
+  }
+
+  get working(): boolean {
+    return this.busy.size > 0;
   }
 
   /** A shared browser may still be in use by a CLI or MCP generation. Wait under its lock. */

@@ -116,6 +116,8 @@ export class MuseProvider extends BaseProvider {
     let quietSince = started;
     let lastReport = started;
     while (Date.now() < deadline) {
+      // Navigation briefly detaches the cards. A closed tab, including a canceled job, never comes back.
+      if (page.isClosed()) throw new ProviderError('NO_IMAGES', 'muse: page closed after submit');
       const busy = await anyVisible(page, this.cfg.busyIndicators);
       accepted ||= busy;
       const cards = await this.collectImages(page).catch(() => []); // the page changes its address

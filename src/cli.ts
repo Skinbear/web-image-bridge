@@ -46,14 +46,14 @@ Usage:
       -f, --filename NAME    base file name (no extension)
       -r, --ref PATH         reference image, repeatable (image-to-image / edit)
           --ar RATIO         aspect ratio, e.g. 1:1, 16:9, 9:16, 4:3
-      -m, --mode MODE        chatgpt: instant|thinking ; gemini: model/option label
-      -t, --timeout MS       default 240000
+      -m, --mode MODE        ChatGPT or Gemini model label. ChatGPT also accepts instant|thinking
+      -t, --timeout MS       wait after submission per provider, default 240000
           --json             print result as JSON; "markdown" shows the images in a chat, paste it unchanged
   web-image-bridge video   -p "prompt" [options]                Make a video with Muse (sign in once with "login -P muse")
       -r, --ref PATH         reference image or clip (.mp4, .mov), repeatable (image-to-video, change or extend a clip)
           --ar RATIO         16:9 (default), 9:16, 4:3, 3:4, 1:1, 21:9
       -d, --duration SEC     ${VIDEO_SECONDS.min} to ${VIDEO_SECONDS.max}; Muse decides when omitted (about 10)
-      -t, --timeout MS       default 900000
+      -t, --timeout MS       wait after submission, default 900000
       -o, -f, --json         as for "gen"
 
       The prompt is sent as written. For AI assistants: ${promptRule()}
@@ -218,10 +218,11 @@ async function cmdConfig(argv: string[]): Promise<void> {
     patch.promptPolish = values.polish.toLowerCase() === 'on';
   }
   const s = Object.keys(patch).length ? await saveSettings(patch) : readSettings();
-  if (values.json) return out(JSON.stringify(s, null, 2));
+  const polish = polishSetting(process.env, s) ?? false;
+  if (values.json) return out(JSON.stringify({ ...s, promptPolish: polish, promptRule: promptRule(polish) }, null, 2));
   out(`provider  ${s.preferredProvider ? `${s.preferredProvider} first` : 'auto (chatgpt first)'}`);
-  out(`polish    ${s.promptPolish ? 'on' : 'off'}`);
-  out(`          ${promptRule(polishSetting(process.env, s))}`);
+  out(`polish    ${polish ? 'on' : 'off'}`);
+  out(`          ${promptRule(polish)}`);
   out(`fallback  ${s.allowFallback === false ? 'off' : 'on'}${s.disabledProviders ? ` (disabled: ${s.disabledProviders.join(', ')})` : ''}`);
   out(`videos    ${providerOrder(routeEnv(process.env, s), 'video').join(', ') || 'off (switched on in the studio: settings)'}`);
   out(`output    ${defaultOutputDir(s)}`);

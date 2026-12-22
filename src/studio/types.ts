@@ -1,12 +1,15 @@
-/** Data and operations shared by the studio service and its pages (src/ui). No imports. */
+/** Data and operations shared by the studio service and its pages. No Node runtime dependencies. */
+import type { LoginState, MediaKind, ProviderName } from '../providers/types.js';
 
-export type Channel = 'chatgpt' | 'gemini' | 'muse';
+export type Channel = ProviderName;
 export type ChannelChoice = 'auto' | Channel;
 export const REASONING = ['instant', 'low', 'medium', 'high', 'max'] as const;
 export type Reasoning = typeof REASONING[number];
-export type Kind = 'image' | 'video';
+export type Kind = MediaKind;
 
 // ----- library ---------------------------------------------------------------------------
+
+export const MAX_SELECTION = 500;
 
 export interface LibraryItem {
   id: string;
@@ -119,9 +122,11 @@ export interface Job {
   error?: JobError;
 }
 
+export const isActive = (job: Job) => job.status === 'queued' || job.status === 'running';
+
 // ----- channels and settings ---------------------------------------------------------------
 
-export type LoginStatus = 'logged_in' | 'logged_out' | 'captcha_required' | 'unknown';
+export type LoginStatus = LoginState;
 
 export interface ChannelView {
   id: Channel;
@@ -148,13 +153,15 @@ export interface StudioSettings {
   preferredProvider: ChannelChoice;
   allowFallback: boolean;
   promptPolish: boolean;
+  /** For AI clients reading the setting. */
+  promptRule: string;
   /** null = the default of each platform. */
   timeoutMs: number | null;
   outputDir: string;
   /** The user chose the folder (undefined and false: the default one). */
   customOutputDir?: boolean;
   /** Settings that an environment variable overrides, with its name. */
-  fixedBy: Partial<Record<'preferredProvider' | 'promptPolish' | 'outputDir', string>>;
+  fixedBy: Partial<Record<'preferredProvider' | 'promptPolish' | 'outputDir' | 'enabled' | 'enabledForVideo', string>>;
 }
 
 export interface SettingsPatch {

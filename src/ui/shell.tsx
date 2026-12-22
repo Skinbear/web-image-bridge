@@ -42,8 +42,9 @@ function Studio({ host }: { host: Host }) {
     <HostContext.Provider value={host}><AppContext.Provider value={app}>
       <div class="app">
         <header class="top">
+          <div class="brand"><Icon name="draw" size={20} />生图工作室</div>
           <nav aria-label="页面">
-            {TABS.map(([t, label, icon]) => <button type="button" key={t} aria-current={t === tab ? 'page' : undefined} onClick={() => go(t)}><Icon name={icon} />{label}</button>)}
+            {TABS.map(([t, label, icon]) => <button type="button" key={t} aria-label={label} aria-current={t === tab ? 'page' : undefined} onClick={() => go(t)}><Icon name={icon} />{label}</button>)}
           </nav>
           {state && (
             <button type="button" class="channels-now" title="渠道状态" onClick={() => go('settings')}>

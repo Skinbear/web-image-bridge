@@ -160,6 +160,7 @@ async function exercise(page) {
   const [one, , three, four] = state.jobs.slice(0, 4).reverse();
   finish(one);
   await button('查看第 1 张').waitFor();
+  await page.locator('.progress').getByText('成功 1/4').waitFor();
   assert.equal(await page.locator('.drawing').count(), 2);
   await shot('partial');
   await button('查看第 1 张').click();

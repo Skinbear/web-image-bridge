@@ -13,9 +13,11 @@ import { Library, recordGenerated } from '../src/studio/library.js';
 import { Previews } from '../src/studio/previews.js';
 import { startService } from '../src/studio/service.js';
 import { JsonStore } from '../src/studio/store.js';
+import { Studio } from '../src/studio/studio.js';
 import type { ImageView, Job, SavedPrompt, StudioSettings, StudioState } from '../src/studio/types.js';
 import { Updates } from '../src/studio/updates.js';
 import { cancellable, CancelledError } from '../src/utils/cancel.js';
+import { readSettings, saveSettings } from '../src/utils/settings.js';
 import { mp4 } from './media.js';
 
 delete process.env.WIB_SERIAL;
@@ -84,6 +86,25 @@ describe('library', () => {
     await assert.rejects(library.import('x.heic', Buffer.from('0000ftypheic'), out), /不是可用的图片/);
   });
 
+  test('concurrent imports share one file and never point an old reference at new content', async () => {
+    const [home, out] = [newDir(), newDir()];
+    const a = new Library(home);
+    const b = new Library(home);
+    const [first, second] = await Promise.all([a.import('a.png', png(1), out), b.import('b.png', png(1), out)]);
+    assert.equal(first.id, second.id);
+    assert.equal(fs.readdirSync(path.join(out, 'imported')).length, 1);
+    assert.equal(a.get([first.id])[0].name, first.name);
+    fs.unlinkSync(first.path);
+    const next = await b.import(path.basename(first.path), png(2), out);
+    assert.notEqual(next.id, first.id);
+    assert.notEqual(next.path, first.path);
+    assert.equal(a.get([next.id])[0].path, next.path);
+    await b.update([next.id], (item) => { item.name = 'edited'; });
+    assert.equal(a.get([next.id])[0].name, 'edited');
+    await b.remove([next.id], true);
+    assert.deepEqual(a.get([next.id]), []);
+  });
+
   test('scan finds older images once and leaves other files alone', async () => {
     const library = new Library(newDir());
     const out = newDir();
@@ -101,6 +122,46 @@ describe('library', () => {
     assert.equal(library.size, 2, 'the automatic scan runs once');
     assert.equal(await library.scan(out), 1);
     assert.equal(await library.scan(out), 0);
+  });
+
+  test('scanning yields to the service, reads short PNG headers and tolerates a file disappearing', async (t) => {
+    const library = new Library(newDir());
+    const out = newDir();
+    const picture = path.join(out, 'kept.png');
+    const removed = path.join(out, 'gone.png');
+    fs.writeFileSync(picture, Buffer.concat([png(), Buffer.alloc(512 * 1024)]));
+    fs.writeFileSync(removed, png(2));
+    const open = fs.openSync;
+    const read = fs.readSync;
+    let fd: number | undefined;
+    let requested = 0;
+    t.mock.method(fs, 'openSync', (file: string, flags: string, mode?: number) => {
+      if (file === removed) throw Object.assign(new Error('moved during scan'), { code: 'ENOENT' });
+      const result = open(file, flags, mode);
+      if (file === picture) fd = result;
+      return result;
+    });
+    t.mock.method(fs, 'readSync', (file: number, buffer: Buffer, ...args: unknown[]) => {
+      if (file === fd) requested += buffer.length;
+      return Reflect.apply(read, fs, [file, buffer, ...args]);
+    });
+    const scanning = library.scan(out);
+    assert.equal(requested, 0);
+    assert.equal(await scanning, 1);
+    assert.ok(requested > 0 && requested <= 4096);
+    assert.equal(library.list().items[0].width, 1024);
+  });
+
+  test('a JPEG with a long metadata block keeps its dimensions on scan', async () => {
+    const library = new Library(newDir());
+    const out = newDir();
+    const jpg = Buffer.alloc(4096);
+    Buffer.from('ffd8ffe10800', 'hex').copy(jpg); // 2048 bytes including the length field
+    Buffer.from('ffc000110803000400', 'hex').copy(jpg, 4 + 2048);
+    fs.writeFileSync(path.join(out, 'large-header.jpg'), jpg);
+    assert.equal(await library.scan(out), 1);
+    const [item] = library.list().items;
+    assert.deepEqual([item.width, item.height], [1024, 768]);
   });
 
   test('videos: generated, imported and found in the folder, with their size and length', async () => {
@@ -177,6 +238,25 @@ test('previews of one moment are made together, once, and failures are not repea
   assert.ok(await retried.get({ id: 'a', path: 'a' }, 'view'));
 });
 
+test('removing an item discards pending and in-flight previews', async () => {
+  const dir = newDir();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let started = false;
+  const previews = new Previews(dir, async (files) => {
+    started = true;
+    await held;
+    return files.map(() => ({ data: 'AAAA', mimeType: 'image/jpeg' }));
+  });
+  const waiting = previews.get({ id: 'a', path: 'a.png' }, 'thumb');
+  await until(() => started);
+  previews.remove(['a']);
+  release();
+  assert.equal(await waiting, undefined);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
 test('previews: a page never waits long, what is looked at comes before what was prepared, each is there at once', async () => {
   const calls: string[][] = [];
   let go = () => {};
@@ -191,9 +271,8 @@ test('previews: a page never waits long, what is looked at comes before what was
   const item = (id: string) => ({ id, path: id });
   previews.prepare(Array.from({ length: 60 }, (_, i) => item('p' + i)), 'thumb');
   assert.ok(await previews.get(item('p0'), 'thumb'), 'ready before the others of its group');
-  const started = Date.now();
-  assert.equal(await previews.get(item('p50'), 'thumb', 30), undefined);
-  assert.ok(Date.now() - started < 1000);
+  const immediate = await Promise.race([previews.get(item('p50'), 'thumb', false), new Promise((resolve) => setImmediate(resolve, 'waited'))]);
+  assert.equal(immediate, undefined);
   go();
   assert.ok(await previews.get(item('p59'), 'thumb'));
   assert.equal(calls[0].length, 24);
@@ -218,9 +297,21 @@ describe('jobs', () => {
       onHold,
       onDone: (job) => ended.push(job.request.prompt),
     };
-    return { queue: new JobQueue(deps), ended, file };
+    return { queue: new JobQueue(deps), ended, file, deps };
   }
   const states = (q: JobQueue) => Object.fromEntries(q.list().map((j) => [j.request.prompt, j.status]));
+
+  test('a library or preview error after saving is not a generation failure', async () => {
+    const { queue: q, deps } = queue(async () => ['picture.png']);
+    deps.onDone = () => { throw new Error('preview offline'); };
+    const [picture] = await q.submit({ prompt: 'saved' });
+    await until(() => !q.active);
+    assert.deepEqual([picture.status, picture.images], ['done', ['id-picture.png']]);
+    deps.idsOf = () => { throw new Error('index offline'); };
+    const [missing] = await q.submit({ prompt: 'also saved' });
+    await until(() => !q.active);
+    assert.deepEqual([missing.status, missing.images, missing.error], ['done', [], undefined]);
+  });
 
   test('one at a time per platform, stages, results and errors', async () => {
     const running: string[] = [];
@@ -360,6 +451,16 @@ describe('jobs', () => {
     assert.deepEqual([saved.length, saved[0].id, saved[3].id, saved.at(-1)!.id], [203, 'video0', 'image49', 'image248']);
   });
 
+  test('the history limit never hides active work or cuts a batch in half', async () => {
+    const { queue: q } = queue(async () => [], undefined, () => true);
+    const active = await q.submit({ prompt: 'old' });
+    const batch = await q.submit({ prompt: 'batch', count: 3 });
+    for (const job of batch) await q.cancel(job.id);
+    assert.deepEqual(q.list(1).map((job) => job.id), [...active, ...batch].reverse().map((job) => job.id));
+    await q.cancel(active[0].id);
+    assert.deepEqual(q.list(1).map((job) => job.id), [...batch].reverse().map((job) => job.id));
+  });
+
   test('WIB_SERIAL=1 also limits a multi-image studio submission to one page', async (t) => {
     const env = process.env;
     t.after(() => { process.env = env; });
@@ -435,7 +536,10 @@ test('updates: the setup script reports, the studio shows it', async () => {
   updates.checkIfDue();
   assert.equal(updates.view().checking, false, 'not again so soon');
 
-  await updates.start(true);
+  const starting = updates.start(true);
+  assert.equal(updates.running, true, 'busy even before the child publishes its PID');
+  assert.equal(updates.start(false), starting, 'two clicks share one update');
+  await starting;
   assert.equal(updates.running, true);
   assert.equal(updates.view().step, '--reopen');
   const seen = changes;
@@ -448,6 +552,33 @@ test('updates: the setup script reports, the studio shows it', async () => {
   // The computer was switched off in the middle of it.
   fs.writeFileSync(file, JSON.stringify({ run: { pid: 2 ** 22 + 1, status: 'running', at: Date.now(), step: 'x' } }), 'utf-8');
   assert.match(updates.view().failed!, /中途停止/);
+});
+
+test('simultaneous studio changes merge switches against the latest settings', async () => {
+  const studio = new Studio(() => '', newDir());
+  await saveSettings({ preferredProvider: 'chatgpt' });
+  try {
+    await Promise.all([
+      studio.call('save_settings', { enabled: { chatgpt: false } }),
+      studio.call('save_settings', { enabled: { gemini: false } }),
+    ]);
+    assert.deepEqual(new Set(readSettings().disabledProviders), new Set(['chatgpt', 'gemini']));
+    assert.equal(readSettings().preferredProvider, undefined);
+    await studio.call('save_settings', { preferredProvider: 'gemini' });
+    assert.equal(readSettings().preferredProvider, undefined, 'a stale form cannot prefer an off channel');
+  } finally {
+    studio.stop();
+    await saveSettings({ disabledProviders: undefined, preferredProvider: undefined });
+  }
+});
+
+test('idle state polls release their listeners without waiting for another change', async () => {
+  const studio = new Studio(() => '', newDir());
+  const { rev } = await studio.call('state') as StudioState;
+  const result = await studio.call('state', { since: rev, waitMs: 15 }) as StudioState;
+  assert.equal(result.rev, rev);
+  assert.equal([...studio['waiting']].length, 0);
+  studio.stop();
 });
 
 test('service: access, uploads, images, parameters, long polling', async () => {
@@ -566,6 +697,10 @@ test('service: access, uploads, images, parameters, long polling', async () => {
   assert.match((await api('generate', { prompt: 'a', references: [clip.id] })).body.error!.reason, /图片不能用视频作参考/);
   assert.equal((await api<{ total: number }>('list_images', { filter: 'video' })).body.total, 1);
   await api('delete_images', { ids: [clip.id], keepFiles: true });
+  const bytes = Buffer.concat([Buffer.from('1a45dfa3', 'hex'), Buffer.from('....webm....')]);
+  const [webm] = (await (await fetch(`${base}/upload?name=boat.webm`, { method: 'POST', headers: auth, body: bytes })).json()) as ImageView[];
+  assert.match((await api('generate', { kind: 'video', prompt: 'a', references: [webm.id] })).body.error!.reason, /WebM/);
+  await api('delete_images', { ids: [webm.id], keepFiles: true });
 
   // Library and prompts
   const { body: changed } = await api<ImageView[]>('update_images', { ids: [image.id], favorite: true, addTags: ['动物', '动物'], name: '小猫' });
@@ -589,6 +724,9 @@ test('service: access, uploads, images, parameters, long polling', async () => {
   fs.writeFileSync(updating, JSON.stringify({ run: { pid: process.pid, status: 'running', at: Date.now(), step: '正在编译' } }), 'utf-8');
   assert.equal((await api<StudioState>('state')).body.update!.step, '正在编译');
   assert.match((await api('generate', { prompt: 'a' })).body.error!.reason, /正在更新/);
+  for (const op of ['check_login', 'list_models', 'login', 'logout']) {
+    assert.match((await api(op, { provider: 'muse' })).body.error!.reason, /正在更新/);
+  }
   assert.equal((await api('update')).status, 200, 'a second click changes nothing');
   assert.equal((await fetch(`${base}/shutdown`, { method: 'POST', headers: auth })).status, 409);
   fs.rmSync(updating);

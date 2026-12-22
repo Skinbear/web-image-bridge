@@ -66,10 +66,11 @@ export function readSettings(file = SETTINGS_FILE): Settings {
   }
 }
 
-/** Merge into the saved settings; an explicit undefined removes the key. */
-export function saveSettings(patch: Settings, file = SETTINGS_FILE): Promise<Settings> {
+/** Derive partial changes under the same lock as the write. An explicit undefined removes the key. */
+export function saveSettings(patch: Settings | ((saved: Settings) => Settings), file = SETTINGS_FILE): Promise<Settings> {
   return withFileLock(file + '.lock', async () => {
-    const next = { ...settingsObject(file), ...patch };
+    const original = settingsObject(file);
+    const next = { ...original, ...(typeof patch === 'function' ? patch(knownSettings(original)) : patch) };
     writeJsonAtomic(file, next);
     return knownSettings(next);
   }, 8000);

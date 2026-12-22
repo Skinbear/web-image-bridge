@@ -90,14 +90,13 @@ test('a failed video is explained as a video, with what Muse said', () => {
 
 test('a call that outlasts the client goes on, and the same call fetches its result: nothing is made twice', async () => {
   const quiet = () => undefined;
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   let made = 0;
   let finish!: (file: string) => void;
   const work = (report: (m: string) => void) => {
     made++;
     return new Promise<string>((resolve) => (finish = (file) => (report('ready'), resolve(file))));
   };
-  const calls = new LongCalls<string>(40, 60);
+  const calls = new LongCalls<string>(40);
   const heard: string[] = [];
   assert.equal((await calls.call('a', work, () => heard.push('first'))).done, false);
   // The client gave up: a cancelled call leaves the result to the next one.
@@ -116,14 +115,29 @@ test('a call that outlasts the client goes on, and the same call fetches its res
   finish('a2.mp4');
   assert.deepEqual([await again, made], [{ done: true, result: 'a2.mp4' }, 2]);
 
-  // A failure is told once, too, and a result that nobody fetched is dropped after a while.
+  // A failed or successful result belongs to the next live caller, even if a canceled call arrives first.
   await assert.rejects(calls.call('c', async () => { throw new Error('quota'); }, quiet), /quota/);
   assert.equal((await calls.call('d', work, quiet)).done, false);
   finish('d.mp4');
-  await sleep(120);
-  const fresh = calls.call('d', work, quiet);
-  finish('d2.mp4');
-  assert.deepEqual(await fresh, { done: true, result: 'd2.mp4' });
+  await Promise.resolve();
+  assert.equal((await calls.call('d', work, quiet, cancelled.signal)).done, false);
+  assert.deepEqual(await calls.call('d', work, quiet), { done: true, result: 'd.mp4' });
+  assert.equal(made, 3);
+  await assert.rejects(calls.call('never', work, quiet, cancelled.signal), { name: 'AbortError' });
+  assert.equal(made, 3, 'an already canceled request must not start a video');
+});
+
+test('an unclaimed video remains available even after a long pause between calls', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = new LongCalls<string>(210_000);
+  let finish!: (file: string) => void;
+  const first = calls.call('a', () => new Promise((resolve) => { finish = resolve; }), () => {});
+  t.mock.timers.tick(210_000);
+  assert.equal((await first).done, false);
+  finish('first.mp4');
+  await Promise.resolve();
+  t.mock.timers.tick(60 * 60_000);
+  assert.deepEqual(await calls.call('a', async () => 'duplicate.mp4', () => {}), { done: true, result: 'first.mp4' });
 });
 
 test('the rule for prompts says what a video needs, and nothing more when polishing is off', () => {

@@ -2,12 +2,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Page } from 'playwright-core';
-import { ProviderError, VIDEO_SECONDS, type GenerateOptions, type ProviderName, type RunHooks } from './providers/types.js';
+import { ASPECT_RATIO, PROVIDER_LABEL, ProviderError, VIDEO_SECONDS, type GenerateOptions, type ProviderName, type RunHooks } from './providers/types.js';
 import { selectorsFor } from './providers/config.js';
 import { createProvider } from './providers/index.js';
 import { cooldownLeft, cooldownMs, FileQuotaStore } from './providers/quota-state.js';
 import {
-  candidatesFor, clockZh, MAKES, PROVIDER_LABEL, providerOrder, routeGenerate, type RoutedResult, type RouteRequest,
+  candidatesFor, clockZh, MAKES, providerOrder, routeGenerate, type RoutedResult, type RouteRequest,
 } from './providers/router.js';
 import { lockKeyFor, runExclusive, runGeneration, videosOf } from './browser/queue.js';
 import { acquireSharedSession, displayEndpoint, openSession, profileDirFor, releaseSharedSession, resolveBrowser, type OpenSessionOptions, type Session } from './browser/session.js';
@@ -18,7 +18,7 @@ import { cliCommand } from './errors.js';
 import { recordGenerated } from './studio/library.js';
 import { cancellable } from './utils/cancel.js';
 import { imageMarkdown, videoMarkdown } from './utils/image.js';
-import { ASPECT_RATIO, InvalidInputError, outputPath, referencePaths } from './utils/input.js';
+import { InvalidInputError, outputPath, referencePaths } from './utils/input.js';
 import { createLogger } from './utils/logger.js';
 import { defaultOutputDir, readSettings, routeEnv, type Settings } from './utils/settings.js';
 import { VIDEO_FILE } from './utils/video.js';
@@ -182,6 +182,8 @@ export async function generate(
             video ? videosOf(provider) : provider,
             run.parallel,
             () => {
+              // A login, another job or an entire batch may have held this lock while settings changed.
+              checkSwitchedOn({ provider, kind: opts.kind });
               hooks.onProvider?.(provider);
               // The requested model and reasoning controls belong to the selected site.
               const options = route.provider && route.provider !== 'auto' && route.provider !== provider
@@ -386,7 +388,8 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
   // Muse is an addition. Without it pictures work as before, so its missing login is not a fault to repair.
   const without = providers.length > 1 && status.muse === 'logged_out';
   if (without) delete status.muse;
-  const videoLogin = without && providerOrder(routeEnv(), 'video').includes('muse') ? cliCommand('login -P muse') : undefined;
+  const env = routeEnv();
+  const videoLogin = without && providerOrder(env, 'video').includes('muse') ? cliCommand('login -P muse') : undefined;
   const quotaCooldown = quotaCooldowns(providers);
   const fix: Record<string, string> = {};
   for (const [p, st] of Object.entries(status)) {
@@ -394,13 +397,14 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
     else if (st !== 'logged_in') fix[p] = cliCommand('status --check');
   }
   const parts = Object.entries(status).map(([p, st]) => `${p} ${STATUS_ZH[st] ?? st}`);
-  const pictures = !providerOrder(routeEnv()).length
-    ? `${parts.join('；')}。生图渠道都已停用，用户在生图工作室的「设置 → 生图渠道」里启用后才能生图。`
-    : Object.keys(fix).length === 0
-      ? `${parts.join('；')}。可以直接生图。`
-      : Object.values(status).includes('logged_in')
-        ? `${parts.join('；')}。可以直接生图（自动路由会使用已登录的平台）；修复其他平台后，额度用完时才能自动切换。`
-      : `${parts.join('；')}。请在终端运行对应的修复命令${Object.values(fix).some((c) => c.includes(' login ')) ? '，在弹出的窗口中手动登录 / 完成验证后关闭窗口' : ''}，然后再生图。`;
+  const enabled = providerOrder(env);
+  const signedIn = enabled.filter((p) => status[p] === 'logged_in');
+  let pictures = parts.join('；') + '。';
+  if (!enabled.length) pictures += '生图渠道都已停用，请在生图工作室的「设置 → 生图渠道」里启用后再生图。';
+  else if (signedIn.length) pictures += `已启用并登录的生图渠道有 ${signedIn.map((p) => PROVIDER_LABEL[p]).join('、')}。`;
+  else if (!providers.some((p) => enabled.includes(p))) pictures += '本次检查的渠道已停用生图，请检查其他已启用的渠道。';
+  else if (enabled.some((p) => fix[p])) pictures += '请在终端运行对应的修复命令，如需登录或验证，请手动完成后关闭窗口。';
+  else pictures += '请先登录已启用的生图渠道。';
   const summary = videoLogin ? `${pictures}生成视频需要另外登录 Muse（只在用户要视频时才需要）：${videoLogin}` : pictures;
   return {
     browser: {

@@ -12,11 +12,11 @@ import { heldLocks, serialMode } from '../browser/queue.js';
 import { PROJECT_ROOT } from '../providers/config.js';
 import { FileQuotaStore, QUOTA_STATE_FILE } from '../providers/quota-state.js';
 import { candidatesFor, MAKES, type RouteRequest } from '../providers/router.js';
-import { ProviderError, PROVIDERS, VIDEO_SECONDS } from '../providers/types.js';
+import { ASPECT_RATIO, MAX_REFERENCES, ProviderError, PROVIDERS, VIDEO_SECONDS } from '../providers/types.js';
 import { checkSwitchedOn, generate, listModels, makePreviews, quotaCooldowns, routingEnv } from '../runner.js';
-import { ASPECT_RATIO, InvalidInputError, outputPath } from '../utils/input.js';
+import { InvalidInputError, outputPath } from '../utils/input.js';
 import { readJson } from '../utils/json.js';
-import { defaultOutputDir, polishSetting, readSettings, saveSettings, SETTINGS_FILE, TIMEOUT_MS, type Settings } from '../utils/settings.js';
+import { defaultOutputDir, polishSetting, promptRule, readSettings, saveSettings, SETTINGS_FILE, TIMEOUT_MS, type Settings } from '../utils/settings.js';
 import { Channels } from './channels.js';
 import { JobQueue } from './jobs.js';
 import { Library, newId, STUDIO_DIR } from './library.js';
@@ -24,14 +24,14 @@ import { Previews } from './previews.js';
 import { openFile, openFolder, openUrl, revealFile } from './shell.js';
 import { fileStamp, JsonStore } from './store.js';
 import { Updates } from './updates.js';
-import { REASONING, type Channel, type ImageSize, type ImageView, type LibraryItem, type OpName, type Ops, type SavedPrompt, type StudioSettings, type StudioState } from './types.js';
+import { MAX_SELECTION, REASONING, type Channel, type ImageSize, type ImageView, type LibraryItem, type OpName, type Ops, type SavedPrompt, type StudioSettings, type StudioState } from './types.js';
 
 const VERSION = (readJson(path.join(PROJECT_ROOT, 'package.json')) as { version: string }).version;
 
 // ----- parameters ------------------------------------------------------------------------
 
 const id = z.string().regex(/^[a-z0-9]{8,40}$/, '编号格式不对');
-const ids = z.array(id).min(1).max(500);
+const ids = z.array(id).min(1).max(MAX_SELECTION);
 const channel = z.enum(PROVIDERS);
 const videoChannel = z.enum(PROVIDERS.filter((p) => MAKES[p].includes('video')));
 const choice = z.enum(['auto', ...PROVIDERS]);
@@ -64,7 +64,7 @@ const PARAMS: { [K in OpName]: z.ZodType<Ops[K][0]> } = {
     mode: z.string().trim().max(40).optional(),
     reasoning: z.enum(REASONING).optional(),
     polish: z.boolean().optional(),
-    references: z.array(id).max(10, '最多 10 个参考文件').optional(),
+    references: z.array(id).max(MAX_REFERENCES, `最多 ${MAX_REFERENCES} 个参考文件`).optional(),
     count: z.number().int().min(1).max(4).optional(),
   }),
   cancel_job: z.object({ id }),
@@ -121,7 +121,8 @@ export class Studio {
   private changes = 0;
   /** The images that a page has been given last. */
   private listed: LibraryItem[] = [];
-  private waiting: (() => void)[] = [];
+  private readonly waiting = new Set<() => void>();
+  private updateTimer?: NodeJS.Timeout;
   /** Looked up once: it starts a program that reads the registry. */
   private readonly browser = browserInfo();
 
@@ -135,14 +136,13 @@ export class Studio {
       this.jobs.start();
     }, this.browser.profileDir);
     this.previews = new Previews(path.join(dir, 'previews'), async (files, side, each) => {
-      if (this.channels.signingIn) throw new Error('the sign-in window is open');
+      if (this.channels.signingIn || this.updates.running) throw new Error('the browser is unavailable during sign-in or updates');
       return makePreviews(files, side, { shared: true }, each);
     });
     this.jobs = new JobQueue({
       file: path.join(dir, 'jobs.json'),
       generate: (route, request, hooks, batchId) => {
-        const references = this.library.get(request.references ?? []).map((i) => i.path);
-        if (references.length < (request.references?.length ?? 0)) throw new InvalidInputError('有参考图已不在素材库里，请重新选择参考图。');
+        const references = this.references(request).map((i) => i.path);
         const { kind, prompt, aspectRatio, durationSec, mode, reasoning } = request;
         const input = { kind, prompt, referenceImages: references, aspectRatio, durationSec, mode, reasoning };
         return generate(route, input, { ...hooks, requireSelection: true, onAttempt: (channel, error) => this.attempted(channel, error) },
@@ -163,7 +163,7 @@ export class Studio {
   /** Images made before the library existed appear in it once. */
   async start(): Promise<void> {
     this.updates.checkIfDue();
-    setInterval(() => this.updates.checkIfDue(), 3600_000).unref();
+    this.updateTimer ??= setInterval(() => this.updates.checkIfDue(), 3600_000).unref();
     await this.library.firstScan(defaultOutputDir());
     this.changed();
   }
@@ -174,16 +174,20 @@ export class Studio {
   }
 
   private get working(): boolean {
-    return this.jobs.active > 0 || this.modelReads.size > 0 || this.channels.view().some((c) => c.busy);
+    return this.jobs.active > 0 || this.modelReads.size > 0 || this.channels.working;
   }
 
   stop(): void {
+    clearInterval(this.updateTimer);
     this.jobs.abortAll();
     this.changed();
   }
 
   async call(op: string, params: unknown = {}): Promise<unknown> {
     if (!Object.hasOwn(PARAMS, op)) throw new InvalidInputError(`没有「${op}」这个操作。`);
+    if (['generate', 'check_login', 'login', 'logout', 'list_models'].includes(op) && this.updates.running) {
+      throw new InvalidInputError('正在更新程序，请等更新完成后再试。');
+    }
     const parsed = PARAMS[op as OpName].safeParse(params);
     if (!parsed.success) {
       throw new InvalidInputError(parsed.error.issues.map((i) => (i.path.length ? `${i.path.join('.')}：` : '') + i.message).join('；'));
@@ -204,14 +208,14 @@ export class Studio {
 
   /**
    * File to send for an image. A picture that cannot be scaled is sent in full (`instead`), a video never in place of one.
-   * 'later': the scaled copy was not ready within `waitMs`. Never the original then: a page full of them stops everything.
+   * 'later': the scaled copy is not ready. Never the original then: a page full of them stops everything.
    */
-  async image(imageId: string, size: ImageSize, waitMs?: number): Promise<{ file: string; mime: string; name: string; instead: boolean } | 'later' | null> {
+  async image(imageId: string, size: ImageSize, wait: boolean): Promise<{ file: string; mime: string; name: string; instead: boolean } | 'later' | null> {
     const [item] = this.library.get([imageId]);
     if (!item || !fs.existsSync(item.path)) return null;
     let file = item.path;
     if (size !== 'full') {
-      const asked = this.previews.get(item, size, waitMs);
+      const asked = this.previews.get(item, size, wait);
       // Somebody looks at this list: the others in it are next.
       if (size === 'thumb' && this.listed.some((i) => i.id === imageId)) this.previews.prepare(this.listed.splice(0), size);
       const scaled = await asked;
@@ -237,11 +241,24 @@ export class Studio {
     return items.map(this.view);
   }
 
+  /** Validate before accepting a request, then resolve again at execution in case a file was removed. */
+  private references({ references = [], kind }: Ops['generate'][0]): LibraryItem[] {
+    const items = this.library.get(references);
+    if (items.length < new Set(references).size || items.some((i) => !fs.existsSync(i.path))) {
+      throw new InvalidInputError('有参考图或视频已不在素材库里，或原文件已被移动，请重新选择。');
+    }
+    if (kind !== 'video' && items.some((i) => i.kind === 'video')) throw new InvalidInputError('图片不能用视频作参考。请移除参考里的视频，或改为生成视频。');
+    if (items.some((i) => i.kind === 'video' && /\.webm$/i.test(i.path))) {
+      throw new InvalidInputError('WebM 可以在素材库里播放。生成视频时请用图片、MP4 或 MOV 作参考。');
+    }
+    return items;
+  }
+
   // ----- state -----------------------------------------------------------------------------
 
   private readonly changed = (): void => {
     this.changes++;
-    for (const wake of this.waiting.splice(0)) wake();
+    for (const wake of this.waiting) wake();
   };
 
   private rev(): { rev: string; libraryRev: string } {
@@ -256,14 +273,18 @@ export class Studio {
     const env = process.env;
     const fixed = (name: string) => (env[name]?.trim() ? name : undefined);
     const outputDir = fixed('WEB_IMAGE_OUTPUT_DIR') ?? fixed('WIB_OUTPUT_DIR');
+    const promptPolish = polishSetting(env, saved) ?? false;
     return {
       preferredProvider: saved.preferredProvider ?? 'auto',
       allowFallback: saved.allowFallback ?? true,
-      promptPolish: polishSetting(env, saved) ?? false,
+      promptPolish,
+      promptRule: promptRule(promptPolish),
       timeoutMs: saved.timeoutMs ?? null,
       outputDir: defaultOutputDir(saved),
       customOutputDir: !!saved.outputDir,
       fixedBy: {
+        ...(fixed('DISABLED_PROVIDERS') ? { enabled: 'DISABLED_PROVIDERS' } : {}),
+        ...(fixed('DISABLED_VIDEO_PROVIDERS') ? { enabledForVideo: 'DISABLED_VIDEO_PROVIDERS' } : {}),
         ...(fixed('DEFAULT_PROVIDER_ORDER') ? { preferredProvider: 'DEFAULT_PROVIDER_ORDER' } : {}),
         ...(fixed('PROMPT_POLISH') ? { promptPolish: 'PROMPT_POLISH' } : {}),
         ...(outputDir ? { outputDir } : {}),
@@ -306,8 +327,13 @@ export class Studio {
       const until = Date.now() + waitMs;
       while (since === this.rev().rev && Date.now() < until) {
         await new Promise<void>((resolve) => {
-          this.waiting.push(resolve);
-          setTimeout(resolve, Math.min(1000, until - Date.now()));
+          const wake = () => {
+            clearTimeout(timer);
+            this.waiting.delete(wake);
+            resolve();
+          };
+          const timer = setTimeout(wake, Math.min(1000, until - Date.now()));
+          this.waiting.add(wake);
         });
       }
       return this.snapshot(muse);
@@ -335,7 +361,6 @@ export class Studio {
       return this.updates.view();
     },
     generate: async (request) => {
-      if (this.updates.running) throw new InvalidInputError('正在更新程序，请等更新完成后再生成。');
       const video = request.kind === 'video';
       const { provider } = request;
       // A page can still submit a stale draft or retry a channel that has been switched off since.
@@ -346,9 +371,7 @@ export class Studio {
       if (request.provider === 'gemini' && (request.reasoning === 'instant' || request.reasoning === 'max')) {
         throw new InvalidInputError('Gemini 的推理强度可选低、中、高。');
       }
-      const known = this.library.get(request.references ?? []);
-      if (known.length < (request.references?.length ?? 0)) throw new InvalidInputError('有参考图已不在素材库里，请重新选择参考图。');
-      if (!video && known.some((i) => i.kind === 'video')) throw new InvalidInputError('图片不能用视频作参考。请移除参考里的视频，或改为生成视频。');
+      if (request.references?.length) request.references = this.references(request).map((item) => item.id);
       return this.jobs.submit(request);
     },
     cancel_job: async ({ id: job }) => {
@@ -374,7 +397,9 @@ export class Studio {
         return { deleted: await this.library.remove(images, keepFiles) };
       } finally {
         const left = new Set(this.library.get(images).map((i) => i.id));
-        this.previews.remove(images.filter((i) => !left.has(i)));
+        const gone = new Set(images.filter((i) => !left.has(i)));
+        this.listed = this.listed.filter((i) => !gone.has(i.id));
+        this.previews.remove([...gone]);
         this.changed();
       }
     },
@@ -404,7 +429,6 @@ export class Studio {
       return null;
     },
     save_settings: async ({ enabled, enabledForVideo, preferredProvider, outputDir, timeoutMs, ...rest }) => {
-      const saved = readSettings();
       const patch: Settings = { ...rest };
       if (preferredProvider) patch.preferredProvider = preferredProvider === 'auto' ? undefined : preferredProvider;
       if (timeoutMs !== undefined) patch.timeoutMs = timeoutMs ?? undefined;
@@ -412,19 +436,18 @@ export class Studio {
         if (outputDir && !path.isAbsolute(outputDir)) throw new InvalidInputError('输出文件夹请填写完整路径，例如 D:\\图片。');
         patch.outputDir = outputDir ? outputPath(outputDir) : undefined;
       }
-      const switched = (off: Channel[] | undefined, change: Partial<Record<Channel, boolean>>) =>
-        new Set(PROVIDERS.filter((c) => !(change[c] ?? !off?.includes(c))));
-      if (enabledForVideo) {
-        const off = switched(saved.disabledVideoProviders, enabledForVideo);
-        patch.disabledVideoProviders = off.size ? [...off] : undefined;
-      }
-      if (enabled) {
-        const off = switched(saved.disabledProviders, enabled);
-        patch.disabledProviders = off.size ? [...off] : undefined;
+      const switched = (off: Channel[] | undefined, change: Partial<Record<Channel, boolean>>) => {
+        const disabled = PROVIDERS.filter((c) => !(change[c] ?? !off?.includes(c)));
+        return disabled.length ? disabled : undefined;
+      };
+      await saveSettings((saved) => {
+        if (enabledForVideo) patch.disabledVideoProviders = switched(saved.disabledVideoProviders, enabledForVideo);
+        if (enabled) patch.disabledProviders = switched(saved.disabledProviders, enabled);
+        const off = enabled ? patch.disabledProviders : saved.disabledProviders;
         const first = 'preferredProvider' in patch ? patch.preferredProvider : saved.preferredProvider;
-        if (first && off.has(first)) patch.preferredProvider = undefined;
-      }
-      await saveSettings(patch);
+        if (first && off?.includes(first)) patch.preferredProvider = undefined;
+        return patch;
+      });
       this.changed();
       return this.settings();
     },
@@ -457,12 +480,16 @@ export class Studio {
     },
     update: async ({ reopen }) => {
       if (this.updates.running) return null;
-      // Also those of chats and the command line: their program files are about to be replaced.
-      if (this.working || heldLocks().length) throw new InvalidInputError('还有任务在运行（生成、登录或检查状态）。请等它结束后再更新。');
+      const requireIdle = () => {
+        if (this.working || heldLocks().length) throw new InvalidInputError('还有任务在运行（生成、登录或检查状态）。请等它结束后再更新。');
+      };
+      requireIdle();
       // Never "update" to an older version, which a ZIP would do.
       const { latest, failed } = this.updates.view();
       if (!latest && !failed) {
         await this.updates.look();
+        // Another page, the CLI or a chat can start work during the version check.
+        requireIdle();
         const now = this.updates.view();
         if (!now.latest) throw new InvalidInputError(now.problem ? `没有查到新版本：${now.problem}。` : '已经是最新版。');
       }
@@ -475,11 +502,11 @@ export class Studio {
 /** Where a request starts: auto skips a platform that ran out of quota a moment ago (router.ts). */
 function firstPlace(route: RouteRequest, profileDir: string | null): string {
   if (route.kind === 'video') return 'video'; // Minutes long, and pictures of Muse need not wait for it.
-  const candidates = candidatesFor({ ...route, allowFallback: true }, routingEnv(undefined, profileDir));
-  if ((route.provider ?? 'auto') !== 'auto') return candidates[0];
+  const saved = readSettings();
+  const candidates = candidatesFor({ ...route, allowFallback: route.allowFallback ?? saved.allowFallback }, routingEnv(saved, profileDir));
+  if (candidates.length < 2 || (route.provider ?? 'auto') !== 'auto') return candidates[0] ?? 'none';
   const cooling = quotaCooldowns(candidates);
-  // None: all were switched off while this one waited. Its turn comes, and it is told so.
-  return candidates.find((p) => !cooling[p]) ?? candidates[0] ?? 'none';
+  return candidates.find((p) => !cooling[p]) ?? candidates[0];
 }
 
 function browserInfo(): { label: string; profileDir: string | null } {

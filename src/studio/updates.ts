@@ -33,25 +33,30 @@ export const isNewer = (a: string, b: string) => a.localeCompare(b, 'en', { nume
 
 export class Updates {
   private check?: Promise<void>;
+  private starting?: Promise<void>;
 
   constructor(readonly file: string, private readonly version: string, private readonly onChange: () => void, private readonly script = SETUP) {}
 
   private read(): UpdateFile {
     try {
-      return readJson(this.file) as UpdateFile;
+      const value = readJson(this.file);
+      return value && typeof value === 'object' ? value as UpdateFile : {};
     } catch {
       return {}; // never checked
     }
   }
 
   get running(): boolean {
-    const { run } = this.read();
-    return run?.status === 'running' && pidAlive(run.pid);
+    return this.active(this.read().run);
+  }
+
+  private active(run: UpdateFile['run']): boolean {
+    return !!this.starting || (run?.status === 'running' && pidAlive(run.pid));
   }
 
   view(): UpdateView {
     const { latest, checkedAt, problem, run } = this.read();
-    const running = this.running;
+    const running = this.active(run);
     return {
       ...(latest && isNewer(latest, this.version) ? { latest } : {}),
       checkedAt, problem,
@@ -65,10 +70,11 @@ export class Updates {
   /** In the background, now and then while the studio is in use. WIB_UPDATE_CHECK=0 turns it off. */
   checkIfDue(): void {
     if (/^(0|false|no|off)$/i.test(process.env.WIB_UPDATE_CHECK ?? '')) return;
-    if (!this.running && Date.now() - (this.read().checkedAt ?? 0) > CHECK_EVERY_MS) void this.look();
+    if (Date.now() - (this.read().checkedAt ?? 0) > CHECK_EVERY_MS) void this.look();
   }
 
   look(): Promise<void> {
+    if (this.running) return Promise.resolve();
     this.check ??= this.spawn(['check-update'], 'ignore')
       .then((child) => new Promise<void>((resolve) => child.once('exit', () => resolve())))
       .catch((e) => log.warn('could not look for a new version', e))
@@ -81,7 +87,19 @@ export class Updates {
   }
 
   /** Resolves once the update is on its way. `reopen`: open the studio in the browser afterwards. */
-  async start(reopen = false): Promise<void> {
+  start(reopen = false): Promise<void> {
+    if (this.starting) return this.starting;
+    if (this.running) return Promise.resolve();
+    // The detached process takes a moment to publish its PID. Reserve that gap, too.
+    this.starting = this.launch(reopen).finally(() => {
+      this.starting = undefined;
+      this.onChange();
+    });
+    this.onChange();
+    return this.starting;
+  }
+
+  private async launch(reopen: boolean): Promise<void> {
     fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
     const out = fs.openSync(LOG_FILE, 'w');
     let child: ChildProcess;
@@ -99,7 +117,7 @@ export class Updates {
       if (ended) throw new Error(`The update did not start (see ${LOG_FILE})`);
       await new Promise((r) => setTimeout(r, 100));
     }
-    this.onChange();
+    if (this.read().run?.pid !== child.pid) throw new Error(`The update did not report its status (see ${LOG_FILE})`);
   }
 
   /** Detached: it goes on when this service is replaced. npm lies next to Node, which need not be on this PATH. */

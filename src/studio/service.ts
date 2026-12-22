@@ -31,8 +31,6 @@ const JSON_LIMIT = 8 * 1024 * 1024;
 /** What Muse accepts of a video. */
 const UPLOAD_LIMIT = 100 * 1024 * 1024;
 const KEY_LIFETIME_MS = 2 * 60_000;
-/** A page asks again for a small copy that is not ready. */
-const IMAGE_WAIT_MS = 25;
 const PAGE_POLICY = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 class HttpError extends Error {
@@ -114,7 +112,7 @@ export async function startService({ dir, onShutdown }: { dir?: string; onShutdo
     if (!allowed(req) && !studio.validKey(id, url.searchParams.get('key') ?? '')) throw new HttpError(401, '没有访问权限。');
     if (!['thumb', 'view', 'full'].includes(size)) throw new HttpError(404, '地址不对。');
     // An <img> has the key in its address. The browser opens six connections: while pictures hold them, every click waits.
-    const image = await studio.image(id, size as ImageSize, url.searchParams.has('key') ? IMAGE_WAIT_MS : undefined);
+    const image = await studio.image(id, size as ImageSize, !url.searchParams.has('key'));
     if (!image) throw new HttpError(404, '图片不存在，可能已被移动或删除。');
     if (image === 'later') throw new HttpError(503, '缩略图还没有准备好，请稍后再试。');
     const { size: bytes } = await fs.promises.stat(image.file);

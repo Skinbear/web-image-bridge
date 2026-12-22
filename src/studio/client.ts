@@ -163,10 +163,17 @@ export async function callStudio<K extends OpName>(op: K, params: Ops[K][0]): Pr
   return reply;
 }
 
-/** A scaled image. null when there is none: the service then sends the original, which is too large for a tool result. */
-export async function studioImage(id: string, size: 'thumb' | 'view'): Promise<{ data: string; mimeType: string } | null> {
-  const res = await studioRequest(await ensureStudio(), 'GET', `/image/${encodeURIComponent(id)}/${size}`);
-  const data = await readBody(res);
-  const fits = data.length <= (size === 'thumb' ? 150 : 2500) * 1024;
-  return res.statusCode === 200 && fits ? { data: data.toString('base64'), mimeType: res.headers['content-type'] ?? 'image/jpeg' } : null;
+/** One service lookup per batch. A missing preview may fall back to a full-size file, too large for MCP. */
+export async function studioImages(ids: string[], size: 'thumb' | 'view') {
+  const info = await ensureStudio();
+  const limit = (size === 'thumb' ? 150 : 2500) * 1024;
+  return Promise.all(ids.map(async (id) => {
+    const res = await studioRequest(info, 'GET', `/image/${encodeURIComponent(id)}/${size}`);
+    if (res.statusCode !== 200 || Number(res.headers['content-length']) > limit) {
+      res.destroy();
+      return null;
+    }
+    const data = await readBody(res);
+    return data.length <= limit ? { data: data.toString('base64'), mimeType: res.headers['content-type'] ?? 'image/jpeg' } : null;
+  }));
 }

@@ -1,8 +1,11 @@
 /** State and actions that all parts of the page share. */
 import { createContext } from 'preact';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { MAX_REFERENCES, PROVIDER_LABEL } from '../providers/types.js';
 import type { Channel, ChannelChoice, ChannelView, GenerateRequest, ImageView, Job, Kind, OpName, Ops, StudioState } from '../studio/types.js';
 import { failure, OpError, type Host } from './host.js';
+export { MAX_REFERENCES, PROVIDER_LABEL as CHANNEL };
+export { isActive } from '../studio/types.js';
 
 export const KINDS = ['image', 'video'] as const satisfies readonly Kind[];
 export const NOUN: Record<Kind, string> = { image: '图片', video: '视频' };
@@ -10,6 +13,7 @@ export const UNIT: Record<Kind, string> = { image: '张', video: '段' };
 export const CHANNELS: Record<Kind, string> = { image: '生图渠道', video: '视频渠道' };
 /** Of a library item, a request or a saved prompt. */
 export const kindOf = (x: { kind?: Kind }): Kind => x.kind ?? 'image';
+export const canReference = (item: ImageView) => !item.missing && !(item.kind === 'video' && /\.webm$/i.test(item.path));
 
 /** Pictures and videos have a workbench each, with its own form, history and canvas. */
 export type Tab = 'library' | Kind | 'favorites' | 'settings';
@@ -31,7 +35,6 @@ export interface Draft {
 }
 const EMPTY: Draft = { kind: 'text', prompt: '', provider: 'auto', references: [], count: 1 };
 const DRAFT_KEY: Record<Kind, string> = { image: 'web-image-studio:draft', video: 'web-image-studio:draft-video' };
-export const MAX_REFERENCES = 10;
 /** Of a video, in seconds. The first and the last are the limits of Muse. */
 export const LENGTHS = [4, 5, 6, 8, 10, 12, 15, 20, 25, 30];
 
@@ -116,7 +119,12 @@ function pickerValues({ provider, mode, reasoning }: Pick<GenerateRequest, 'prov
 function readDraft(kind: Kind): Draft {
   try {
     const saved = JSON.parse(localStorage.getItem(DRAFT_KEY[kind]) ?? '{}') as Partial<Draft>;
-    return { ...EMPTY, ...saved, ...pickerValues(saved), references: Array.isArray(saved.references) ? saved.references : [] };
+    const references = Array.isArray(saved.references) ? saved.references.filter((i) => i && typeof i.id === 'string') : [];
+    return {
+      ...EMPTY, ...saved, ...pickerValues(saved), references,
+      prompt: typeof saved.prompt === 'string' ? saved.prompt : '',
+      count: [1, 2, 3, 4].includes(saved.count ?? 0) ? saved.count! : 1,
+    };
   } catch {
     return EMPTY;
   }
@@ -141,12 +149,25 @@ function useStudioState(host: Host) {
     void (async () => {
       while (!gone) {
         // A hidden browser page goes on asking: the service ends when nobody does, and the page with it.
-        if (rev && document.hidden && host.kind !== 'web') await new Promise((resolve) => document.addEventListener('visibilitychange', resolve, { once: true }));
+        if (rev && document.hidden && host.kind !== 'web') await new Promise<void>((resolve) => {
+          const resume = () => {
+            document.removeEventListener('visibilitychange', resume);
+            resolve();
+          };
+          wake.current = resume;
+          document.addEventListener('visibilitychange', resume);
+        });
         if (gone) return;
         try {
           const next = await host.call('state', { muse: true, ...(rev ? { since: rev, waitMs: 25_000 } : {}) });
           if (gone) return;
-          if (next.rev !== rev) setState((old) => keepState(old, next));
+          setState((old) => {
+            if (!old || old.rev !== next.rev) return keepState(old, next);
+            // Cooldowns and the update notice expire without a file change.
+            const channels = old.channels.some((c) => c.cooldown) ? keepAll(old.channels, next.channels) : old.channels;
+            const update = old.update?.done ? keep(old.update, next.update) : old.update;
+            return channels === old.channels && update === old.update ? old : { ...old, channels, update };
+          });
           rev = next.rev;
           wait = 0;
           setProblem(null);
@@ -194,17 +215,30 @@ export function useStudio(host: Host) {
   useEffect(() => {
     const stops = KINDS.map((kind) => {
       const draft = values.drafts[kind];
-      let timer: ReturnType<typeof setTimeout>;
-      return draft.watch(() => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const save = () => {
+        timer = undefined;
+        try {
+          localStorage.setItem(DRAFT_KEY[kind], JSON.stringify(draft.get()));
+        } catch {
+          /* no storage here: the draft lives as long as the page */
+        }
+      };
+      const stop = draft.watch(() => {
         clearTimeout(timer);
-        timer = setTimeout(() => {
-          try {
-            localStorage.setItem(DRAFT_KEY[kind], JSON.stringify(draft.get()));
-          } catch {
-            /* no storage here: the draft lives as long as the page */
-          }
-        }, 300);
+        timer = setTimeout(save, 300);
       });
+      const flush = () => {
+        if (!timer) return;
+        clearTimeout(timer);
+        save();
+      };
+      window.addEventListener('pagehide', flush);
+      return () => {
+        window.removeEventListener('pagehide', flush);
+        stop();
+        flush();
+      };
     });
     return () => stops.forEach((stop) => stop());
   }, [values]);
@@ -214,7 +248,8 @@ export function useStudio(host: Host) {
     const closeToast = (id: number) => setToasts((all) => all.filter((t) => t.id !== id));
     function toast(t: Omit<Toast, 'id'> | string) {
       const added = { ...(typeof t === 'string' ? { text: t } : t), id: ++lastToast.current };
-      setToasts((all) => [...all.filter((o) => o.text !== added.text).slice(-2), added]);
+      // Keep actionable errors, but do not stack old confirmations over the next controls.
+      setToasts((all) => [...all.filter((o) => o.bad && o.text !== added.text).slice(-1), added]);
       setTimeout(() => closeToast(added.id), added.bad ? 12_000 : 4000);
     }
     function fail(e: unknown, again?: () => void) {
@@ -244,8 +279,12 @@ export function useStudio(host: Host) {
     const show = (kind: Kind, next: Shown) => setShown((all) => ({ ...all, [kind]: next }));
     const eachShown = (change: (s: Shown) => Shown) => setShown((all) => ({ image: change(all.image), video: change(all.video) }));
     function setReferences(kind: Kind, images: ImageView[]) {
-      if (images.length > MAX_REFERENCES) toast({ text: `参考最多 ${MAX_REFERENCES} 个，多出的没有加入。`, bad: true });
-      setDraft(kind, { kind: 'image', references: images.slice(0, MAX_REFERENCES) });
+      const unique = [...new Map(images.map((i) => [i.id, i])).values()];
+      const usable = unique.filter(canReference);
+      if (usable.length !== unique.length) toast({ text: '已跳过缺失的文件或 WebM 视频。参考文件支持图片、MP4 和 MOV。', bad: true });
+      if (!usable.length) return;
+      if (usable.length > MAX_REFERENCES) toast({ text: `参考最多 ${MAX_REFERENCES} 个，多出的没有加入。`, bad: true });
+      setDraft(kind, { kind: 'image', references: usable.slice(0, MAX_REFERENCES) });
       setTab(kind);
     }
     /** To those a workbench has already. */
@@ -254,7 +293,7 @@ export function useStudio(host: Host) {
       const to = images.some((i) => i.kind === 'video') ? 'video' : kind;
       if (to !== kind) toast('视频只能用来生成视频，已放到视频工作台。');
       const { references } = values.drafts[to].get();
-      setReferences(to, [...references, ...images.filter((i) => !references.some((r) => r.id === i.id))]);
+      setReferences(to, [...references, ...images]);
     }
     async function upload(files: Iterable<File>): Promise<ImageView[]> {
       const list = [...files];
@@ -305,8 +344,8 @@ export function useStudio(host: Host) {
         const ids = from.references ?? [];
         // Library results are newest first. "First picture" in the prompt must keep its meaning.
         const items = ids.length ? (await run('list_images', { ids }))?.items ?? [] : [];
-        const references = ids.map((id) => items.find((item) => item.id === id)).filter((item) => item !== undefined);
-        if (references.length < ids.length) toast({ text: '有参考文件已不在素材库里。', bad: true });
+        const references = ids.map((id) => items.find((item) => item.id === id && canReference(item))).filter((item) => item !== undefined);
+        if (references.length < ids.length) toast({ text: '有参考文件已不可用，请重新选择。', bad: true });
         const { prompt, aspectRatio } = from;
         const kind = kindOf(from);
         // The length of a finished video is measured: 4.04 seconds were four in the request.
@@ -339,6 +378,25 @@ export function useStudio(host: Host) {
     };
   }, [host, submitted, wake, values]);
 
+  // A saved draft outlives the service that issued the image keys. Refresh both drafts in one request.
+  useEffect(() => {
+    if (!state) return;
+    const drafts = KINDS.map((kind) => values.drafts[kind]);
+    const ids = [...new Set(drafts.flatMap((d) => d.get().references.map((r) => r.id)))];
+    if (!ids.length) return;
+    let gone = false;
+    void host.call('list_images', { ids }).then(({ items }) => {
+      if (gone) return;
+      const byId = new Map(items.map((i) => [i.id, i]));
+      for (const draft of drafts) draft.set((d) => {
+        const references = d.references.map((r) => byId.get(r.id) ?? (ids.includes(r.id) ? { ...r, missing: true } : r));
+        const next = keepAll(d.references, references);
+        return next === d.references ? d : { ...d, references: next };
+      });
+    }, (e) => { if (!gone) actions.fail(e); });
+    return () => { gone = true; };
+  }, [!!state, host, values, actions]);
+
   return useMemo(() => ({ host, state, problem, tab, shown, picking, values, ...actions }), [host, state, problem, tab, shown, picking, values, actions]);
 }
 
@@ -357,8 +415,6 @@ export function useReady(): App & { state: StudioState } {
 /** Error reports also serve the command line. A page has buttons for those steps. */
 export const hints = (recovery: readonly string[]) => recovery.filter((l) => !/终端运行|PowerShell|CLI|config\/|timeout_ms/.test(l));
 
-export const isActive = (job: Job) => job.status === 'queued' || job.status === 'running';
-export const CHANNEL: Record<Channel, string> = { chatgpt: 'ChatGPT', gemini: 'Gemini', muse: 'Muse' };
 /** Muse is an addition: until the user has signed in to it, pictures do without it, and nothing makes videos. */
 export const isUsable = (c: ChannelView, kind: Kind) => !!c.on[kind] && !(c.id === 'muse' && c.needsConnection);
 /** muse.ai */

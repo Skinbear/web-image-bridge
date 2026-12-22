@@ -15,15 +15,14 @@
  * No browser code here: the caller supplies `run`, so the rules are unit-tested with mocks.
  */
 import { createLogger } from '../utils/logger.js';
-import { ProviderError, type GenerateResult, type MediaKind, type ProviderErrorCode, type ProviderName } from './types.js';
+import { ProviderError, PROVIDER_LABEL, type GenerateResult, type MediaKind, type ProviderErrorCode, type ProviderName } from './types.js';
 import { cooldownLeft, cooldownMs, type QuotaEntry, type QuotaStore } from './quota-state.js';
 
 const log = createLogger('router');
 
 export type ProviderChoice = 'auto' | ProviderName;
-const DEFAULT_ORDER = ['chatgpt', 'gemini', 'muse'] as const satisfies readonly ProviderName[];
+export const DEFAULT_ORDER = ['chatgpt', 'gemini', 'muse'] as const satisfies readonly ProviderName[];
 export const PROVIDER_CHOICES = ['auto', ...DEFAULT_ORDER] as const;
-export const PROVIDER_LABEL: Record<ProviderName, string> = { chatgpt: 'ChatGPT', gemini: 'Gemini', muse: 'Muse' };
 /** What each platform can make. The user switches it on or off for each kind. */
 export const MAKES: Record<ProviderName, readonly MediaKind[]> = { chatgpt: ['image'], gemini: ['image'], muse: ['image', 'video'] };
 

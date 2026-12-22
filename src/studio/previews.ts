@@ -38,13 +38,14 @@ export class Previews {
     return path.join(this.dir, `${id}-${size}.jpg`);
   }
 
-  /** Path of the scaled copy. null: there is none, and there will be none. undefined: not yet (after `waitMs`), or not now. */
-  async get(item: Item, size: Scaled, waitMs = Infinity): Promise<string | null | undefined> {
+  /** null means unscalable, undefined means not ready. A page retries, MCP waits. */
+  async get(item: Item, size: Scaled, wait = true): Promise<string | null | undefined> {
     const file = this.file(item.id, size);
-    if (!fs.existsSync(file) && !this.failed.has(file)) {
-      const { done } = this.want(item, size, 'now');
-      await (waitMs === Infinity ? done : Promise.race([done, new Promise((resolve) => setTimeout(resolve, waitMs))]));
-    }
+    if (fs.existsSync(file)) return file;
+    if (this.failed.has(file)) return null;
+    const { done } = this.want(item, size, 'now');
+    if (!wait) return undefined;
+    await done;
     return fs.existsSync(file) ? file : this.failed.has(file) ? null : undefined;
   }
 
@@ -79,21 +80,22 @@ export class Previews {
     for (;;) {
       const group = [...queue.now.values(), ...queue.later.values()].slice(0, GROUP);
       if (!group.length) break;
-      const stored = new Set<number>();
       const store = (i: number, preview: Preview | null) => {
-        if (stored.has(i)) return;
-        stored.add(i);
+        const wanted = group[i];
+        const id = wanted.item.id;
+        // Already delivered by `each`, or removed while the browser decoded it.
+        if ((queue.now.get(id) ?? queue.later.get(id)) !== wanted) return;
         if (preview) {
           fs.mkdirSync(this.dir, { recursive: true });
-          fs.writeFileSync(group[i].file, preview.data, 'base64');
-        } else this.failed.add(group[i].file);
-        this.finish(group[i], size);
+          fs.writeFileSync(wanted.file, preview.data, 'base64');
+        } else this.failed.add(wanted.file);
+        this.finish(wanted, size);
       };
       try {
         (await this.make(group.map((w) => w.item.path), MAX_SIDE[size], store)).forEach((p, i) => store(i, p));
       } catch (e) {
         // The browser is busy or missing. The next request tries again, the others would fail, too.
-        log.warn(`could not make ${group.length - stored.size} preview(s)`, e);
+        log.warn(`could not make ${size} previews`, e);
         for (const w of [...queue.now.values(), ...queue.later.values()]) this.finish(w, size);
       }
     }
@@ -107,6 +109,15 @@ export class Previews {
   }
 
   remove(ids: readonly string[]): void {
-    for (const id of ids) for (const size of Object.keys(MAX_SIDE) as Scaled[]) fs.rmSync(this.file(id, size), { force: true });
+    for (const size of Object.keys(MAX_SIDE) as Scaled[]) {
+      const queue = this.queues[size];
+      for (const id of ids) {
+        const wanted = queue.now.get(id) ?? queue.later.get(id);
+        if (wanted) this.finish(wanted, size);
+        const file = this.file(id, size);
+        this.failed.delete(file);
+        fs.rmSync(file, { force: true });
+      }
+    }
   }
 }

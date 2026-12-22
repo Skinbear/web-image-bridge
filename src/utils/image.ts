@@ -2,16 +2,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { SavedImage } from '../providers/types.js';
 
 const MIN_IMAGE_BYTES = 2048;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]);
-
-export interface SavedImage {
-  path: string;
-  width: number | null;
-  height: number | null;
-  bytes: number;
-}
 
 export function detectImageExt(buf: Buffer): string | null {
   if (buf.length < 12) return null;
@@ -73,9 +67,10 @@ function timestamp(): string {
 }
 
 /** Reserve and write in one operation. Another provider or process may use the same base. */
-export function writeUnique(dir: string, base: string, ext: string, buf: Buffer): string {
+export function writeUnique(dir: string, base: string, ext: string, buf: Buffer, reserved?: (file: string) => boolean): string {
   for (let i = 0; ; i++) {
     const file = path.resolve(dir, base + (i ? '-' + i : '') + '.' + ext);
+    if (reserved?.(file)) continue;
     let fd: number;
     try {
       fd = fs.openSync(file, 'wx');

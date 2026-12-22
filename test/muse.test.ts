@@ -27,6 +27,7 @@ function fakeClock(t: TestContext) {
 
 /** What the page shows at a given second after sending. */
 interface Moment {
+  closed?: boolean;
   /** The answer is being written, with a stop button. */
   writing?: boolean;
   /** The sign next to the avatar. Neither: Muse works on something. */
@@ -45,7 +46,7 @@ function scenario(kind: MediaKind, at: (second: number) => Moment) {
     return cfg.idleIndicators!.includes(selector) && m.sign === 'idle';
   };
   const page = Object.assign(new EventEmitter(), {
-    isClosed: () => false,
+    isClosed: () => !!now().closed,
     evaluate: async () => [],
     locator: (selector: string) => ({
       filter() { return this; }, first() { return this; },
@@ -66,6 +67,12 @@ function scenario(kind: MediaKind, at: (second: number) => Moment) {
 }
 
 describe('waiting for Muse', () => {
+  it('stops polling a closed video page without waiting out the video timeout', async (t) => {
+    fakeClock(t);
+    await assert.rejects(scenario('video', (s) => ({ closed: s >= 3 })).run(), { code: 'NO_IMAGES' });
+    assert.ok(Date.now() < 110_000);
+  });
+
   it('goes on through the silent minutes between "I will send it here" and the finished clip', async (t) => {
     fakeClock(t);
     const muse = scenario('video', (s) => (s < 3 ? {} : s < 10 ? { writing: true } : s < 95 ? { text: '好的，做好了发给你。' } : { text: '做好了', cards: [card(0)] }));

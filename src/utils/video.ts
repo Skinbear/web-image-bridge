@@ -1,17 +1,10 @@
 /** Video files: detection, and size and length from their header. Naming and saving are shared with images. */
 import fs from 'node:fs';
+import type { SavedVideo } from '../providers/types.js';
 import { detectImageExt, Saver } from './image.js';
 
 const MIN_VIDEO_BYTES = 10 * 1024;
 export const VIDEO_FILE = /\.(mp4|webm|mov|m4v)$/i;
-
-export interface SavedVideo {
-  path: string;
-  width: number | null;
-  height: number | null;
-  bytes: number;
-  durationSec: number | null;
-}
 
 export type VideoInfo = Pick<SavedVideo, 'width' | 'height' | 'durationSec'>;
 

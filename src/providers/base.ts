@@ -265,6 +265,7 @@ export abstract class BaseProvider {
     let guestSince = 0;
     let readySince = 0;
     while (Date.now() < deadline) {
+      if (page.isClosed()) throw new ProviderError('PROMPT_NOT_FOUND', `${this.name}: page closed before prompt`);
       const input = await firstVisible(page, this.cfg.promptInput, 0);
       if (input) {
         captchaSince = 0;
@@ -503,6 +504,7 @@ export abstract class BaseProvider {
   private async waitSubmitted(page: Page, input: Locator, urlBefore: string, responsesBefore: number, ms: number): Promise<boolean> {
     const deadline = Date.now() + ms;
     while (Date.now() < deadline) {
+      if (page.isClosed()) throw new ProviderError('SUBMIT_FAILED', `${this.name}: page closed during submit`);
       if (page.url() !== urlBefore) return true;
       if (await anyVisible(page, this.cfg.busyIndicators)) return true;
       if ((await this.responseCount(page)) > responsesBefore) return true;

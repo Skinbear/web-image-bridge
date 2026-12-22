@@ -1,13 +1,11 @@
 /** The form of a workbench. Pictures and videos have one each: what is written in one does not touch the other. */
 import { useCallback, useEffect, useState } from 'preact/hooks';
+import { ASPECT_RATIO, VIDEO_RATIOS } from '../providers/types.js';
 import type { Channel, ChannelChoice, ChannelView, ImageView, Kind, Reasoning } from '../studio/types.js';
-import { CHANNELS, isActive, isUsable, LENGTHS, MAX_REFERENCES, siteName, UNIT, useDraft, useReady, type Draft } from './app.js';
-import { Button, channelStatus, Choice, FileButton, mediaFiles, memo, Submit, Switch, Thumb } from './parts.js';
+import { canReference, CHANNELS, isActive, isUsable, LENGTHS, MAX_REFERENCES, siteName, UNIT, useDraft, useReady, type Draft } from './app.js';
+import { Button, channelStatus, Choice, FileButton, mediaFiles, memo, Submit, Switch, Thumb, useWorking } from './parts.js';
 
 const RATIOS = ['1:1', '4:3', '3:4', '3:2', '2:3', '16:9', '9:16'];
-/** All that Muse makes. */
-const VIDEO_RATIOS = ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'];
-const RATIO = /^[1-9]\d?:[1-9]\d?$/;
 
 // Available immediately, even in an offline sidebar. Refresh reads the signed-in web picker.
 const MODELS: Record<Channel, string[]> = {
@@ -85,14 +83,14 @@ const ModelPicker = memo(function ModelPicker({ provider, mode, reasoning }: Pic
 });
 
 const Ratio = memo(function Ratio({ value, video, onChange }: { value?: string; video?: boolean; onChange: (v?: string) => void }) {
-  const custom = !!value && !video && !RATIOS.includes(value);
   const [typing, setTyping] = useState(false);
-  const [text, setText] = useState(custom ? value : '');
-  const open = typing || custom;
+  // Keep the input mounted through intermediate values like "1:1" on the way to "1:12".
+  const open = !video && (typing || (value !== undefined && !RATIOS.includes(value)));
+  const bad = open && value !== undefined && !ASPECT_RATIO.test(value);
   return (
     <fieldset class="field">
-      <legend>比例</legend>
-      <div class="ratios">
+      <legend>画面比例</legend>
+      <div class="ratios" data-video={video || undefined}>
         <button type="button" aria-pressed={!value && !open} onClick={() => {
           setTyping(false);
           onChange(undefined);
@@ -104,14 +102,11 @@ const Ratio = memo(function Ratio({ value, video, onChange }: { value?: string; 
           }}><i style={{ aspectRatio: r.replace(':', '/'), [Number(r.split(':')[0]) >= Number(r.split(':')[1]) ? 'width' : 'height']: '14px' }} />{r}</button>
         ))}
         {video ? null : open
-          ? <input class="ratio-input" aria-label="自定义比例" placeholder="21:9" value={text} maxLength={5} aria-invalid={(!!text && !RATIO.test(text)) || undefined}
-              onInput={(e) => {
-                const v = e.currentTarget.value.replace('：', ':').trim();
-                setText(v);
-                onChange(RATIO.test(v) ? v : undefined);
-              }} />
-          : <button type="button" onClick={() => setTyping(true)}>其他</button>}
+          ? <input class="ratio-input" aria-label="自定义比例" placeholder="21:9" value={value ?? ''} maxLength={5} aria-invalid={bad || undefined}
+              autofocus={value === ''} onInput={(e) => onChange(e.currentTarget.value.replace('：', ':').trim())} />
+          : <button type="button" onClick={() => { setTyping(true); onChange(''); }}>其他</button>}
       </div>
+      {bad && <small class="note" data-bad role="status">宽和高都应为 1 到 99 的整数，例如 21:9。</small>}
     </fieldset>
   );
 });
@@ -134,9 +129,9 @@ const References = memo(function References({ kind, images }: { kind: Kind; imag
           ))}
         </ul>
       )}
-      <div class="row">
-        <FileButton videos={videos} onFiles={(files) => upload(files).then((added) => added.length && addReferences(kind, added))}>从电脑选择</FileButton>
-        <Button icon="library" onClick={() => setPicking(kind)}>从素材库选择</Button>
+      <div class="row reference-choices">
+        <FileButton videos={videos} references onFiles={(files) => upload(files).then((added) => added.length && addReferences(kind, added))}>从电脑选择</FileButton>
+        <Button icon="library" disabled={images.length >= MAX_REFERENCES} onClick={() => setPicking(kind)}>从素材库选择</Button>
       </div>
     </fieldset>
   );
@@ -165,7 +160,7 @@ export function Composer({ kind }: { kind: Kind }) {
   const { count, references } = draft;
   const setDraft = useCallback((patch: Partial<Draft>) => app.setDraft(kind, patch), []);
   const setRatio = useCallback((aspectRatio?: string) => setDraft({ aspectRatio }), []);
-  const [sending, setSending] = useState(false);
+  const [sending, track] = useWorking();
   const enabled = channels.filter((c) => c.on[kind]);
   const usable = channels.filter((c) => isUsable(c, kind));
   const video = kind === 'video';
@@ -181,20 +176,23 @@ export function Composer({ kind }: { kind: Kind }) {
   const plain = video || channel?.id === 'muse' ? channel : undefined;
   const allowFallback = usable.length > 1 && (draft.allowFallback ?? settings.allowFallback);
   // The command line takes any ratio for a video. What Muse does not make cannot be chosen here.
-  const aspectRatio = video && !VIDEO_RATIOS.includes(draft.aspectRatio ?? '') ? undefined : draft.aspectRatio;
+  const aspectRatio = video && !VIDEO_RATIOS.some((r) => r === draft.aspectRatio) ? undefined : draft.aspectRatio;
+  const badRatio = aspectRatio !== undefined && !ASPECT_RATIO.test(aspectRatio);
   const lengths = !draft.durationSec || LENGTHS.includes(draft.durationSec) ? LENGTHS : [...LENGTHS, draft.durationSec].sort((a, b) => a - b);
-  const missing = !enabled.length ? `请先启用${CHANNELS[kind]}`
+  const missing = state.update?.step ? '请等待更新完成'
+    : !enabled.length ? `请先启用${CHANNELS[kind]}`
     : unavailable ? '请重新选择渠道'
     : plain?.needsConnection ? `请先登录 ${plain.label}`
-      : !draft.prompt.trim() ? '先写提示词' : withImages && !references.length ? '先添加参考图' : '';
+    : badRatio ? '请检查画面比例'
+    : (video || withImages) && references.some((r) => !canReference(r)) ? '请移除失效的参考文件'
+    : !draft.prompt.trim() ? '先写提示词' : withImages && !references.length ? '先添加参考图' : '';
   const placeholder = video
     ? references.length ? '说明画面怎样动起来，或怎样续写、修改这段视频…' : '描述主体和动作、镜头怎样移动、风格和声音…'
     : withImages ? '说明要怎样改这张图，例如换背景、改风格、加入某个物体…' : '描述主体、构图、风格、光线，以及要出现的文字…';
 
-  async function generate() {
+  function generate() {
     if (missing || sending) return;
-    setSending(true);
-    await app.generate({
+    track(app.generate({
       prompt: draft.prompt.trim(),
       provider: draft.provider,
       ...(video ? { kind, durationSec: draft.durationSec } : {
@@ -205,8 +203,7 @@ export function Composer({ kind }: { kind: Kind }) {
       aspectRatio,
       references: video || withImages ? references.map((r) => r.id) : [],
       count,
-    });
-    setSending(false);
+    }));
   }
 
   return (
@@ -223,11 +220,11 @@ export function Composer({ kind }: { kind: Kind }) {
         {!video && <Choice name="生成方式" value={draft.kind} options={[['text', '文生图'], ['image', '图生图']]} onChange={(kind) => setDraft({ kind })} />}
         <div class="field">
           <div class="field-head">
-            <label for="wib-prompt">提示词</label>
-            <Button look="plain" disabled={!draft.prompt.trim()} onClick={() => app.run('save_prompt', { kind, text: draft.prompt.trim(), aspectRatio }, '提示词已收藏')}>收藏</Button>
+            <label for="wib-prompt">提示词 <small class="counter">{draft.prompt.length} / 8000</small></label>
+            <Button icon="star" look="plain" disabled={badRatio || !draft.prompt.trim()} onClick={() => app.run('save_prompt', { kind, text: draft.prompt.trim(), aspectRatio }, '提示词已收藏')}>收藏</Button>
             <Button look="plain" disabled={!draft.prompt && !references.length} onClick={() => setDraft({ prompt: '', references: [] })}>清空</Button>
           </div>
-          <textarea id="wib-prompt" rows={7} maxLength={8000} value={draft.prompt} placeholder={placeholder}
+          <textarea id="wib-prompt" rows={5} maxLength={8000} value={draft.prompt} placeholder={placeholder}
             onInput={(e) => setDraft({ prompt: e.currentTarget.value })}
             onKeyDown={(e) => {
               if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey) || e.isComposing) return;
@@ -255,7 +252,7 @@ export function Composer({ kind }: { kind: Kind }) {
         ) : unavailable ? <p class="note" data-warn role="status">该渠道已停用，请重新选择渠道。</p>
           : plain ? <ChannelNote channel={plain} video={video} />
             : <ModelPicker provider={draft.provider} mode={draft.mode} reasoning={draft.reasoning} />}
-        <Ratio key={aspectRatio && !RATIOS.includes(aspectRatio) ? 'custom' : 'listed'} value={aspectRatio} video={video} onChange={setRatio} />
+        <Ratio value={aspectRatio} video={video} onChange={setRatio} />
         {video && (
           <div class="field">
             <label for="wib-length">时长</label>

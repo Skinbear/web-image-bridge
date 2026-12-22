@@ -27,7 +27,8 @@ const Entry = memo(function Entry({ jobs, images, when, current, show }: { jobs:
   const failed = jobs.filter((j) => j.status === 'failed').length;
   const channel = first.provider && jobs.every((j) => j.provider === first.provider) && CHANNEL[first.provider];
   let status = jobs.every((j) => j.status === 'canceled') ? '已取消' : channel;
-  if (failed) status = jobs.length > 1 ? `${failed} ${unit}失败` : '失败';
+  if (jobs.some(isActive)) status = jobs.some((j) => j.status === 'running') ? '生成中' : '排队中';
+  else if (failed) status = jobs.length > 1 ? `${failed} ${unit}失败` : '失败';
   const info = [jobs.length > 1 && `${jobs.length} ${unit}`, status, when].filter(Boolean).join(' · ');
   return (
     <li>
@@ -50,16 +51,15 @@ function History({ kind, groups, current }: { kind: Kind; groups: Map<string, Jo
   // Keep partially completed batches intact when clearing past submissions.
   const finished = [...groups.values()].filter((jobs) => !jobs.some(isActive)).flat();
   async function clear() {
-    await ask({ title: `清空${NOUN[kind]}的生成历史？`, text: `只清除这里的记录。${NOUN[kind]}仍在素材库里。`, ok: '清空', work: () => run('delete_jobs', { ids: finished.map((j) => j.id) }) });
+    await ask({ title: `清空${NOUN[kind]}的生成历史？`, text: `只清除当前列出的已结束任务，较早的记录可能会重新显示。${NOUN[kind]}仍在素材库里。`, ok: '清空', work: () => run('delete_jobs', { ids: finished.map((j) => j.id) }) });
   }
   return (
     <aside class="history" data-open={open || undefined} aria-label="生成历史">
       <header>
         <Button icon={open ? 'left' : 'right'} label={open ? '收起历史' : '展开历史'} look="plain" pressed={open} onClick={() => setOpen(!open)} />
-        <h2>历史</h2>
+        <h2>历史 <small>{groups.size}</small></h2>
         {finished.length > 0 && <Button icon="trash" label="清空历史" look="plain" onClick={() => void clear()} />}
       </header>
-      {!groups.size && <p class="note">暂无生成历史</p>}
       <ul>
         {[...groups].map(([id, jobs]) => <Entry key={id} jobs={jobs} images={jobs.map((j) => state.images[j.images[0]])} when={ago(jobs[0].createdAt)} current={id === current} show={show} />)}
       </ul>
@@ -87,8 +87,8 @@ export function Workbench({ kind }: { kind: Kind }) {
   // In a narrow sidebar the form sits below the canvas. Bring a new submission into view.
   useEffect(() => bench.current?.scrollTo({ top: 0 }), [current]);
   return (
-    <div class="workbench" ref={bench} {...drop}>
-      <History kind={kind} current={current} groups={groups} />
+    <div class="workbench" ref={bench} data-history={!!groups.size || undefined} {...drop}>
+      {groups.size > 0 && <History kind={kind} current={current} groups={groups} />}
       <Canvas kind={kind} image={image} job={job} index={index} overview={overview} canGoBack={!!detail && !!batch && batch.length > 1} />
       <Composer kind={kind} />
       {drop['data-over'] && <div class="drop-hint">松开鼠标，作为参考加入</div>}

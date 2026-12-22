@@ -1,7 +1,7 @@
 /** The middle of the workbench: a batch in progress, or a single picture or video to inspect. */
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { ChannelView, ImageView, Job, JobStage, Kind } from '../studio/types.js';
-import { ago, CHANNEL, CHANNELS, clock, hints, isActive, isUsable, kindOf, NOUN, siteName, UNIT, useApp, useReady } from './app.js';
+import { ago, canReference, CHANNEL, CHANNELS, clock, hints, isActive, isUsable, kindOf, NOUN, siteName, UNIT, useApp, useReady } from './app.js';
 import { Button, Empty, Icon, Thumb, useImage } from './parts.js';
 
 type Zoom = 'fit' | number;
@@ -156,11 +156,11 @@ function ImageActions({ image, job }: { image: ImageView; job?: Job }) {
         <strong title={image.name}>{image.name}</strong>
         <small>{[image.width && image.height ? `${image.width} × ${image.height}` : '', image.durationSec ? clock(image.durationSec) : '', image.provider ? CHANNEL[image.provider] : '导入', ago(image.createdAt)].filter(Boolean).join(' · ')}</small>
       </div>
-      <Button icon="star" filled={image.favorite} pressed={!!image.favorite} label={image.favorite ? '取消收藏' : '收藏'} look="plain" onClick={() => void app.update([image], { favorite: !image.favorite }, image.favorite ? '已取消收藏' : '已加入收藏')} />
-      {!video && <Button icon="reference" label="设为参考图" look="plain" onClick={() => app.addReferences('image', [image])} />}
-      <Button icon={video ? 'reference' : 'film'} label={video ? '续写或修改这个视频' : '用这张图生成视频'} look="plain" onClick={() => app.videoFrom([image])} />
+      <Button icon="star" filled={image.favorite} pressed={!!image.favorite} label={image.favorite ? '取消收藏' : '收藏'} look="plain" onClick={() => app.update([image], { favorite: !image.favorite }, image.favorite ? '已取消收藏' : '已加入收藏')} />
+      {!video && <Button icon="reference" disabled={image.missing} label="设为参考图" look="plain" onClick={() => app.addReferences('image', [image])} />}
+      <Button icon={video ? 'reference' : 'film'} disabled={!canReference(image)} label={video ? '续写或修改这个视频' : '用这张图生成视频'} look="plain" onClick={() => app.videoFrom([image])} />
       {prompt && <Button icon="again" label={`沿用这${video ? '个视频' : '张图'}的提示词和参数`} look="plain" onClick={() => app.reuse(job?.request ?? { ...image, prompt })} />}
-      {prompt && <Button icon="copy" label="复制提示词" look="plain" onClick={() => void app.copy(prompt)} />}
+      {prompt && <Button icon="copy" label="复制提示词" look="plain" onClick={() => app.copy(prompt)} />}
       {app.host.download && !image.missing && <a class="button plain round" href={app.host.download(image)} download title="下载" aria-label="下载"><Icon name="download" /></a>}
       <Button icon="folder" label="打开所在文件夹" look="plain" onClick={() => app.run('open', { target: 'image', id: image.id })} />
       <Button icon="trash" label="删除" look="plain" onClick={() => void app.remove([image])} />
@@ -171,6 +171,19 @@ function ImageActions({ image, job }: { image: ImageView; job?: Job }) {
 const STAGES: Record<JobStage, string> = {
   queued: '排队中', opening: '打开网页', uploading: '上传参考文件', typing: '填写提示词', drawing: '正在生成', saving: '正在保存',
 };
+
+function Progress({ jobs }: { jobs: Job[] }) {
+  const active = jobs.filter(isActive);
+  const current = active.find((j) => j.status === 'running') ?? active[0];
+  const done = jobs.filter((j) => j.status === 'done').length;
+  const stage = current ? STAGES[current.stage ?? 'drawing'] : '已结束';
+  return (
+    <span class="progress" role="status" data-active={!!current || undefined}>
+      {current && <span class="spinner small" />}
+      {stage}{jobs.length > 1 && <span>成功 {done}/{jobs.length}</span>}
+    </span>
+  );
+}
 
 /** Try each column count so e.g. two portraits can sit side by side and two landscapes can stack. */
 function tileSize(width: number, height: number, count: number, ratio: number, gap: number) {
@@ -204,7 +217,7 @@ function Generation({ kind, jobs, thirds }: { kind: Kind; jobs: Job[]; thirds: b
         const label = `第 ${i + 1} ${UNIT[kind]}`;
         const image = state.images[job.images[0]];
         const failed = job.status === 'failed';
-        const reason = failed ? '生成失败' : job.status === 'canceled' ? '已取消' : `${NOUN[kind]}已移除`;
+        const reason = failed ? '生成失败' : job.status === 'canceled' ? '已取消' : job.images.length ? `${NOUN[kind]}已移除` : '已保存，未收录';
         return (
           <div class="generation-tile" key={job.id} style={{ ...size, '--delay': `${-i * 1.3}s` }}>
             {isActive(job) ? <>
@@ -282,10 +295,12 @@ export function Canvas({ kind, image, job, index, overview, canGoBack }: {
   // Background, lines and zoom are for judging a picture. A video has the controls of its player.
   const video = kind === 'video';
   const thirds = view.thirds && !video;
+  const empty = !image && !job;
+  const progress = overview ?? (job && isActive(job) ? [job] : undefined);
 
   return (
     <section class="canvas" ref={frame} data-large={large || undefined} aria-label="画布" onKeyDown={(e) => e.key === 'Escape' && setLarge(false)}>
-      <div class="tools">
+      {!empty && <div class="tools">
         {canGoBack && job && <Button icon="library" label={`返回本批${NOUN[kind]}`} look="plain" onClick={() => app.show(kind, { job: job.id, index: 0 })} />}
         {!video && <div class="grounds" role="group" aria-label="背景">
           {GROUNDS.map(([g, label]) => <button type="button" key={g} class="ground" data-ground={g} title={`背景：${label}`} aria-label={`背景：${label}`} aria-pressed={view.ground === g} onClick={() => setView({ ground: g })} />)}
@@ -295,6 +310,7 @@ export function Canvas({ kind, image, job, index, overview, canGoBack }: {
         </div>}
         {!video && <Button icon="thirds" label="九宫格构图线" look="plain" pressed={view.thirds} onClick={() => setView({ thirds: !view.thirds })} />}
         <span class="gap" />
+        {progress && <Progress jobs={progress} />}
         {image && !video && <>
           <Button icon="minus" label="缩小" look="plain" disabled={!smaller} onClick={() => setZoom(smaller!)} />
           <select aria-label="缩放" value={zoom === 'fit' ? 'fit' : 'now'} onChange={(e) => setZoom(e.currentTarget.value === 'fit' ? 'fit' : Number(e.currentTarget.value))}>
@@ -305,13 +321,17 @@ export function Canvas({ kind, image, job, index, overview, canGoBack }: {
           <Button icon="plus" label="放大" look="plain" disabled={!larger} onClick={() => setZoom(larger!)} />
         </>}
         <Button icon={large ? 'shrink' : 'expand'} label={large ? '退出全屏' : '全屏'} look="plain" onClick={toggleLarge} />
-      </div>
-      <div class="frame" data-ground={video ? 'plain' : view.ground.startsWith('#') ? 'color' : view.ground} style={{ '--ground': view.ground }}>
+      </div>}
+      <div class="frame" data-ground={empty ? 'empty' : video ? 'plain' : view.ground.startsWith('#') ? 'color' : view.ground} style={{ '--ground': view.ground }}>
         {image && video ? <Film key={image.id} video={image} />
           : image ? <Picture key={image.id} image={image} zoom={zoom} view={view} onZoom={setZoom} onScale={setScale} />
           : overview ? <Generation kind={kind} jobs={overview} thirds={thirds} />
           : job && isActive(job) ? <Generation kind={kind} jobs={[job]} thirds={thirds} />
             : job && job.status !== 'done' ? <Failure kind={kind} job={job} />
+              : job && !job.images.length ? <Empty icon="folder" title={`${NOUN[kind]}已保存，素材库暂未收录`}>
+                <p>可在素材库里点「扫描文件夹」重新收录。</p>
+                <Button icon="folder" onClick={() => app.run('open', { target: 'folder' })}>打开保存文件夹</Button>
+              </Empty>
               : job ? <Empty icon={video ? 'film' : 'image'} title={`${NOUN[kind]}已不在素材库里`}><p>它可能已被删除。</p></Empty>
                 : <Welcome kind={kind} />}
       </div>
@@ -328,7 +348,7 @@ export function Canvas({ kind, image, job, index, overview, canGoBack }: {
 
 /** Nothing made here yet. */
 function Welcome({ kind }: { kind: Kind }) {
-  const { state, login, run, go } = useReady();
+  const { state, login, run, go, setPicking } = useReady();
   const video = kind === 'video';
   const icon = video ? 'film' : 'image';
   const channels = state.channels.filter((c) => c.on[kind]);
@@ -345,7 +365,18 @@ function Welcome({ kind }: { kind: Kind }) {
     );
   }
   if (ready) {
-    return <Empty icon={icon} title={`还没有生成过${NOUN[kind]}`}><p>写好提示词，点「开始生成」。{video ? '也可以加入图片，让它动起来。' : ''}</p></Empty>;
+    return (
+      <Empty icon={icon} title={`还没有生成过${NOUN[kind]}`}>
+        <p>{video ? '描述镜头和动作，或拖入图片让它动起来。' : '描述想要的画面，或拖入图片作为参考。'}</p>
+        <div class="row">
+          <Button icon="edit" look="primary" onClick={(event) => {
+            const root = (event.currentTarget as HTMLElement).getRootNode() as ShadowRoot;
+            root.querySelector<HTMLTextAreaElement>('#wib-prompt')?.focus();
+          }}>写提示词</Button>
+          <Button icon="library" onClick={() => setPicking(kind)}>{video ? '选择参考文件' : '选择参考图'}</Button>
+        </div>
+      </Empty>
+    );
   }
   return (
     <Empty icon={icon} title={`先登录${only ? ` ${only.label}` : '一个渠道'}`}>

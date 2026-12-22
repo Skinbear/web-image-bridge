@@ -10,7 +10,7 @@ import { CancelledError } from '../utils/cancel.js';
 import { createLogger } from '../utils/logger.js';
 import { newId } from './library.js';
 import { JsonStore } from './store.js';
-import type { GenerateRequest, Job, JobError, JobStage } from './types.js';
+import { isActive, type GenerateRequest, type Job, type JobError, type JobStage } from './types.js';
 
 const log = createLogger('jobs');
 const HISTORY = 200;
@@ -43,10 +43,19 @@ function stageOf(message: string): JobStage | undefined {
   return undefined;
 }
 
-/** Newest first. Counted for each kind: many pictures must not push the videos out of their own history. */
+/** Limit each kind independently. Always show active jobs and keep their batches intact. */
 function newest(jobs: readonly Job[], limit: number): Job[] {
   const seen = { image: 0, video: 0 };
-  return [...jobs].reverse().filter((j) => ++seen[j.request.kind ?? 'image'] <= limit);
+  const batches = new Set<string>();
+  const recent = [...jobs].reverse();
+  for (const j of recent) {
+    if (j.batchId && isActive(j)) batches.add(j.batchId);
+  }
+  return recent.filter((j) => {
+    const keep = ++seen[j.request.kind ?? 'image'] <= limit || isActive(j);
+    if (keep && j.batchId) batches.add(j.batchId);
+    return keep || (j.batchId && batches.has(j.batchId));
+  });
 }
 
 export class JobQueue {
@@ -60,7 +69,7 @@ export class JobQueue {
     this.store = new JsonStore<Job[]>(deps.file, []);
     this.jobs = structuredClone(this.store.read()) as Job[];
     for (const job of this.jobs) {
-      if (job.status === 'queued' || job.status === 'running') {
+      if (isActive(job)) {
         // The previous service ended (shutdown, power loss) in the middle of it.
         const what = job.request.kind === 'video' ? '视频' : '图片';
         this.finish(job, 'failed', { code: 'INTERRUPTED', reason: '工作室服务中途退出，任务没有完成。', recovery: [`${what}可能已经在网页里生成，先到网页历史里看看，再决定是否重试。`] });
@@ -73,7 +82,7 @@ export class JobQueue {
   }
 
   get active(): number {
-    return this.jobs.filter((j) => j.status === 'queued' || j.status === 'running').length;
+    return this.jobs.filter(isActive).length;
   }
 
   list(limit = 60): Job[] {
@@ -100,7 +109,8 @@ export class JobQueue {
 
   /** Forget finished jobs. Their images stay in the library. */
   async remove(ids: readonly string[]): Promise<void> {
-    this.jobs = this.jobs.filter((j) => !ids.includes(j.id) || j.status === 'queued' || j.status === 'running');
+    const gone = new Set(ids);
+    this.jobs = this.jobs.filter((j) => !gone.has(j.id) || isActive(j));
     await this.changed();
   }
 
@@ -112,12 +122,14 @@ export class JobQueue {
   /** Independent pages in a batch can draw together. Other batches wait until their place is free. */
   start(): void {
     if (this.stopping || this.deps.onHold?.()) return;
+    const serial = serialMode();
     let started = false;
     for (const job of this.jobs) {
+      if (serial && this.runningJobs.size) break;
       if (job.status !== 'queued') continue;
       const running = [...this.runningJobs.values()];
       const { batchId, request: { kind = 'image' } } = job;
-      if (serialMode() ? running.length : running.filter((r) => r.kind === kind).length >= MAX_PARALLEL) continue;
+      if (running.filter((r) => r.kind === kind).length >= MAX_PARALLEL) continue;
       const place = this.deps.firstPlace(this.route(job));
       if (running.some((r) => r.place === place && (!batchId || r.batchId !== batchId))) continue;
       const abort = new AbortController();
@@ -152,10 +164,15 @@ export class JobQueue {
         },
       }, job.batchId);
       job.provider = result.actualProvider;
-      job.images = this.deps.idsOf(result.savedFiles);
       job.fallbackReason = result.fallbackReason;
       this.finish(job, 'done');
-      this.deps.onDone?.(job);
+      // A file already saved by the provider must never invite a second generation.
+      try {
+        job.images = this.deps.idsOf(result.savedFiles);
+        this.deps.onDone?.(job);
+      } catch (e) {
+        log.warn(`job ${job.id} saved, but the library or previews could not be updated`, e);
+      }
     } catch (e) {
       if (signal.aborted) this.finish(job, 'canceled');
       else {
@@ -176,10 +193,7 @@ export class JobQueue {
 
   private async changed(): Promise<void> {
     this.deps.onChange();
-    if (this.jobs.length > HISTORY) {
-      const kept = new Set(newest(this.jobs, HISTORY));
-      this.jobs = this.jobs.filter((j) => kept.has(j) || !j.finishedAt);
-    }
+    if (this.jobs.length > HISTORY) this.jobs = newest(this.jobs, HISTORY).reverse();
     try {
       await this.store.update((saved) => {
         saved.splice(0, saved.length, ...this.jobs);

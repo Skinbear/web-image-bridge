@@ -1,7 +1,7 @@
 /** The library of pictures and videos: search, filters, details, several images at once. */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import type { Channel, ImageView, Kind, LibraryPage, LibraryQuery } from '../studio/types.js';
-import { ago, CHANNEL, clock, fileSize, keepAll, kindOf, MAX_REFERENCES, NOUN, UNIT, useApp, useDraft, useReady } from './app.js';
+import { MAX_SELECTION, type Channel, type ImageView, type Kind, type LibraryPage, type LibraryQuery } from '../studio/types.js';
+import { ago, canReference, CHANNEL, clock, fileSize, keepAll, kindOf, MAX_REFERENCES, NOUN, UNIT, useApp, useDraft, useReady } from './app.js';
 import type { Host } from './host.js';
 import { Button, Choice, Dialog, Empty, FileButton, Icon, memo, Spinner, Submit, Thumb, useDrop, useWorking } from './parts.js';
 
@@ -64,7 +64,8 @@ function useLibrary(query: LibraryQuery) {
       clearTimeout(timer);
     };
   }, [key, size, rev]);
-  const shown = known ?? result;
+  // A new filter must not leave the previous search selectable during the debounce.
+  const shown = known ?? (result?.key === key ? result : undefined);
   return {
     items: shown?.items ?? [], total: shown?.total ?? 0, tags: shown?.tags ?? [], ready: !!shown, loading, known,
     more: () => setWanted({ key, size: (shown?.items.length ?? 0) + PAGE }),
@@ -84,12 +85,12 @@ function End({ onSeen }: { onSeen: () => void }) {
   return <div class="end" ref={ref}><Spinner />正在加载更多…</div>;
 }
 
-const Cell = memo(function Cell({ image, chosen, pressed, onClick }: { image: ImageView; chosen: boolean; pressed: boolean; onClick: (i: ImageView, e: MouseEvent) => void }) {
+const Cell = memo(function Cell({ image, chosen, pressed, unavailable, onClick }: { image: ImageView; chosen: boolean; pressed: boolean; unavailable?: string; onClick: (i: ImageView, e: MouseEvent) => void }) {
   return (
     <li data-chosen={chosen || undefined}>
-      <button type="button" class="cell" aria-pressed={pressed} title={image.prompt ?? image.name} onClick={(e) => onClick(image, e)}>
+      <button type="button" class="cell" aria-pressed={pressed} disabled={!!unavailable} title={unavailable ?? image.prompt ?? image.name} onClick={(e) => onClick(image, e)}>
         <Thumb image={image} />
-        <span class="name">{image.name}</span>
+        <span class="name">{unavailable ?? image.name}</span>
       </button>
       {chosen && <span class="mark"><Icon name="check" size={14} /></span>}
       {image.favorite && <span class="fav"><Icon name="star" size={14} filled /></span>}
@@ -97,13 +98,13 @@ const Cell = memo(function Cell({ image, chosen, pressed, onClick }: { image: Im
   );
 });
 
-function Grid({ items, chosen, current, onClick }: { items: ImageView[]; chosen?: ReadonlySet<string>; current?: string; onClick: (i: ImageView, e: MouseEvent) => void }) {
+function Grid({ items, chosen, current, unavailable, onClick }: { items: ImageView[]; chosen?: ReadonlySet<string>; current?: string; unavailable?: (i: ImageView) => string | undefined; onClick: (i: ImageView, e: MouseEvent) => void }) {
   const latest = useRef(onClick);
   latest.current = onClick;
   const click = useCallback((i: ImageView, e: MouseEvent) => latest.current(i, e), []);
   return (
     <ul class="grid">
-      {items.map((i) => <Cell key={i.id} image={i} chosen={!!chosen?.has(i.id)} pressed={chosen?.size ? chosen.has(i.id) : i.id === current} onClick={click} />)}
+      {items.map((i) => <Cell key={i.id} image={i} chosen={!!chosen?.has(i.id)} pressed={chosen?.size ? chosen.has(i.id) : i.id === current} unavailable={unavailable?.(i)} onClick={click} />)}
     </ul>
   );
 }
@@ -111,18 +112,20 @@ function Grid({ items, chosen, current, onClick }: { items: ImageView[]; chosen?
 /** In place of the pictures while the first of them are on their way. */
 const Placeholders = () => <ul class="grid" aria-hidden="true">{Array.from({ length: 12 }, (_, i) => <li key={i}><span class="cell"><span class="thumb" data-wait /></span></li>)}</ul>;
 
+const parseTags = (text: string) => [...new Set(text.split(/[,，、\s]+/).filter(Boolean).map((t) => t.slice(0, 30)))];
+
 function Tags({ image }: { image: ImageView }) {
   const { update } = useApp();
   const [text, setText] = useState('');
   const tags = image.tags ?? [];
   function add() {
-    const added = text.split(/[,，、\s]+/).filter(Boolean).map((t) => t.slice(0, 30));
+    const added = parseTags(text);
     setText('');
     if (added.length) void update([image], { addTags: added });
   }
   return (
     <div class="tags">
-      {tags.map((t) => <span class="tag" key={t}>{t}<button type="button" aria-label={`移除标签 ${t}`} onClick={() => void update([image], { tags: tags.filter((o) => o !== t) })}><Icon name="close" size={12} /></button></span>)}
+      {tags.map((t) => <span class="tag" key={t}>{t}<Button look="plain" icon="close" label={`移除标签 ${t}`} onClick={() => update([image], { tags: tags.filter((o) => o !== t) })} /></span>)}
       <input aria-label="添加标签" placeholder="加标签，回车确认" value={text} onInput={(e) => setText(e.currentTarget.value)} onBlur={add} onKeyDown={(e) => {
         if (e.key !== 'Enter' || e.isComposing) return;
         e.preventDefault();
@@ -139,7 +142,10 @@ function Details({ image, onClose, onOther }: { image: ImageView; onClose: () =>
   useEffect(() => {
     let gone = false;
     setFrom([]);
-    if (image.references?.length) void app.host.call('list_images', { ids: image.references }).then((p) => gone || setFrom(p.items), () => undefined);
+    const ids = image.references;
+    if (ids?.length) void app.host.call('list_images', { ids }).then((p) => {
+      if (!gone) setFrom(ids.map((id) => p.items.find((i) => i.id === id)).filter((i) => i !== undefined));
+    }, () => undefined);
     return () => {
       gone = true;
     };
@@ -161,20 +167,20 @@ function Details({ image, onClose, onOther }: { image: ImageView; onClose: () =>
       {image.missing && <p class="note" data-bad>找不到这个文件，它可能已被移动或删除。</p>}
       <div class="row">
         <Button icon="open" look="primary" onClick={() => app.openImage(image)}>在工作台打开</Button>
-        {!video && <Button icon="reference" onClick={() => app.addReferences('image', [image])}>设为参考图</Button>}
-        <Button icon={video ? 'reference' : 'film'} onClick={() => app.videoFrom([image])}>{video ? '续写或修改' : '生成视频'}</Button>
+        {!video && <Button icon="reference" disabled={image.missing} onClick={() => app.addReferences('image', [image])}>设为参考图</Button>}
+        <Button icon={video ? 'reference' : 'film'} disabled={!canReference(image)} onClick={() => app.videoFrom([image])}>{video ? '续写或修改' : '生成视频'}</Button>
       </div>
       <div class="row icons">
-        <Button icon="star" filled={image.favorite} pressed={!!image.favorite} label={image.favorite ? '取消收藏' : '收藏'} onClick={() => void app.update([image], { favorite: !image.favorite })} />
+        <Button icon="star" filled={image.favorite} pressed={!!image.favorite} label={image.favorite ? '取消收藏' : '收藏'} onClick={() => app.update([image], { favorite: !image.favorite })} />
         {app.host.download && !image.missing && <a class="button round" href={app.host.download(image)} download title="下载" aria-label="下载"><Icon name="download" /></a>}
         <Button icon="folder" label="打开所在文件夹" onClick={() => app.run('open', { target: 'image', id: image.id })} />
-        <Button icon="copy" label="复制文件路径" onClick={() => void app.copy(image.path)} />
+        <Button icon="copy" label="复制文件路径" onClick={() => app.copy(image.path)} />
         <Button icon="trash" label="删除" onClick={() => void app.remove([image]).then((gone) => gone && onClose())} />
       </div>
       {prompt && (
         <section>
           <div class="field-head"><h3>提示词</h3>
-            <Button look="plain" onClick={() => void app.copy(prompt)}>复制</Button>
+            <Button look="plain" onClick={() => app.copy(prompt)}>复制</Button>
             <Button look="plain" onClick={() => app.reuse({ ...image, prompt })}>沿用</Button>
           </div>
           <p class="quote long">{prompt}</p>
@@ -199,7 +205,6 @@ type Filter = NonNullable<LibraryQuery['filter']>;
 export function Library({ favorites }: { favorites?: boolean }) {
   const app = useReady();
   const [query, setQuery] = useState<LibraryQuery>({ filter: favorites ? 'favorite' : 'all', sort: 'newest' });
-  const change = (patch: LibraryQuery) => setQuery((q) => ({ ...q, ...patch }));
   const { items, total, tags, ready, loading, known, more } = useLibrary(query);
   const list = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -210,10 +215,20 @@ export function Library({ favorites }: { favorites?: boolean }) {
   const [open, setOpen] = useState<ImageView | null>(null);
   const [tagging, setTagging] = useState(false);
   const last = useRef<string | null>(null);
-  const picked = items.filter((i) => chosen.has(i.id));
+  // Preserve click order when a prompt refers to "the first picture".
+  const visible = chosen.size ? new Map(items.map((i) => [i.id, i])) : undefined;
+  const picked = [...chosen].map((id) => visible?.get(id)).filter((i) => i !== undefined);
   const shown = open && (items.find((i) => i.id === open.id) ?? open);
   const drop = useDrop(add);
 
+  function change(patch: LibraryQuery) {
+    setOpen(null);
+    leave();
+    setQuery((q) => ({ ...q, ...patch }));
+  }
+  function reset() {
+    change({ filter: favorites ? 'favorite' : 'all', provider: undefined, query: undefined, tag: undefined });
+  }
   async function add(files: File[]) {
     const added = await app.upload(files);
     if (added.length) app.toast(`已导入 ${added.length} 个文件`);
@@ -224,12 +239,14 @@ export function Library({ favorites }: { favorites?: boolean }) {
     const [a, b] = [items.findIndex((o) => o.id === last.current), items.indexOf(i)];
     if (e.shiftKey && a >= 0) for (const o of items.slice(Math.min(a, b), Math.max(a, b) + 1)) next.add(o.id);
     else next.has(i.id) ? next.delete(i.id) : next.add(i.id);
+    if (next.size > MAX_SELECTION) return app.toast({ text: `一次最多选择 ${MAX_SELECTION} 个文件`, bad: true });
     last.current = i.id;
     setSeveral(true);
     setOpen(null);
     setChosen(next);
   }
   function leave() {
+    last.current = null;
     setSeveral(false);
     setChosen(new Set());
   }
@@ -243,8 +260,8 @@ export function Library({ favorites }: { favorites?: boolean }) {
     <div class="library" {...drop}>
       <div class="browse">
         <div class="bar">
-          <label class="search" data-busy={(loading && ready) || undefined}>{loading && ready ? <Spinner /> : <Icon name="search" />}<input type="search" aria-label="搜索素材" placeholder="搜索名称、提示词、标签" value={query.query ?? ''} onInput={(e) => change({ query: e.currentTarget.value || undefined })} /></label>
-          {!favorites && <Choice<Filter> name="来源" value={query.filter ?? 'all'} options={[['all', '全部'], ['generated', '生成'], ['imported', '导入'], ['video', '视频'], ['favorite', '收藏']]} onChange={(filter) => change({ filter })} />}
+          <label class="search">{loading && ready ? <Spinner /> : <Icon name="search" />}<input type="search" aria-label="搜索素材" placeholder="搜索名称、提示词、标签" maxLength={200} value={query.query ?? ''} onInput={(e) => change({ query: e.currentTarget.value || undefined })} /></label>
+          {!favorites && <Choice<Filter> name="来源" value={query.filter ?? 'all'} options={[['all', '全部'], ['picture', '图片'], ['video', '视频'], ['generated', '生成'], ['imported', '导入'], ['favorite', '收藏']]} onChange={(filter) => change({ filter })} />}
           <select aria-label="渠道" value={query.provider ?? ''} onChange={(e) => change({ provider: (e.currentTarget.value || undefined) as Channel | undefined })}>
             <option value="">所有渠道</option>{Object.entries(CHANNEL).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
@@ -264,9 +281,11 @@ export function Library({ favorites }: { favorites?: boolean }) {
         {several && (
           <div class="bar chosen">
             <strong>已选 {picked.length} 个</strong>
-            <Button look="plain" onClick={() => setChosen(new Set(items.map((i) => i.id)))}>全选</Button>
+            <Button look="plain" onClick={() => setChosen(new Set(items.slice(0, MAX_SELECTION).map((i) => i.id)))}>
+              {items.length > MAX_SELECTION ? `选前 ${MAX_SELECTION} 个` : items.length < total ? '全选已加载' : '全选'}
+            </Button>
             <span class="gap" />
-            <Button icon="star" disabled={!picked.length} onClick={() => app.update(picked, { favorite: !picked.every((i) => i.favorite) }).then(leave)}>{picked.length && picked.every((i) => i.favorite) ? '取消收藏' : '收藏'}</Button>
+            <Button icon="star" disabled={!picked.length} onClick={() => app.update(picked, { favorite: !picked.every((i) => i.favorite) }).then((ok) => ok && leave())}>{picked.length && picked.every((i) => i.favorite) ? '取消收藏' : '收藏'}</Button>
             <Button icon="tag" disabled={!picked.length} onClick={() => setTagging(true)}>加标签</Button>
             <Button icon="reference" disabled={!picked.length || picked.some((i) => i.kind === 'video')} onClick={() => app.addReferences('image', picked)}>设为参考图</Button>
             <Button icon="film" disabled={!picked.length} onClick={() => app.videoFrom(picked)}>生成视频</Button>
@@ -279,12 +298,12 @@ export function Library({ favorites }: { favorites?: boolean }) {
           {items.length > 0 && <Grid items={items} chosen={several ? chosen : undefined} current={shown?.id} onClick={click} />}
           {items.length > 0 && items.length < total && <End onSeen={more} key={items.length} />}
           {ready && !items.length && (filtered
-            ? <Empty icon="search" title="没有符合条件的内容"><Button onClick={() => setQuery({ filter: favorites ? 'favorite' : 'all', sort: query.sort })}>清除筛选</Button></Empty>
+            ? <Empty icon="search" title="没有符合条件的内容"><Button onClick={reset}>清除筛选</Button></Empty>
             : favorites
               ? <Empty icon="star" title="还没有收藏"><p>在工作台或素材库里点星标，图片和视频就会出现在这里。</p></Empty>
               : <Empty icon="library" title="素材库还是空的"><p>生成的图片和视频会自动出现在这里。也可以拖入文件，或点「导入」。</p></Empty>)}
         </div>
-        {items.length > 0 && <p class="note bar">共 {total} 个</p>}
+        {items.length > 0 && <div class="note bar">共 {total} 个{filtered && <Button look="plain" icon="close" onClick={reset}>清除筛选</Button>}</div>}
       </div>
       {shown && <Details image={shown} onClose={() => setOpen(null)} onOther={setOpen} />}
       {drop['data-over'] && <div class="drop-hint">松开鼠标，导入到素材库</div>}
@@ -300,7 +319,7 @@ function TagDialog({ images, onClose }: { images: ImageView[]; onClose: (done: b
   const { update } = useApp();
   const [text, setText] = useState('');
   const [saving, track] = useWorking();
-  const tags = [...new Set(text.split(/[,，、\s]+/).filter(Boolean).map((t) => t.slice(0, 30)))];
+  const tags = parseTags(text);
   return (
     <Dialog title={`给 ${images.length} 个文件加标签`} onClose={() => onClose(false)}>
       <form onSubmit={(e) => {
@@ -326,10 +345,12 @@ export function Picker({ kind }: { kind: Kind }) {
   const free = MAX_REFERENCES - draft.references.length;
   return (
     <Dialog title={video ? '从素材库选择参考' : '从素材库选择参考图'} wide onClose={() => setPicking(null)}>
-      <label class="search"><Icon name="search" /><input type="search" aria-label="搜索素材" placeholder="搜索名称、提示词、标签" value={query.query ?? ''} onInput={(e) => setQuery({ ...query, query: e.currentTarget.value || undefined })} /></label>
+      <label class="search"><Icon name="search" /><input type="search" aria-label="搜索素材" placeholder="搜索名称、提示词、标签" maxLength={200} value={query.query ?? ''} onInput={(e) => setQuery({ ...query, query: e.currentTarget.value || undefined })} /></label>
       <div class="scroll">
         {!ready && <Placeholders />}
-        <Grid items={items} chosen={new Set(chosen.keys())} onClick={(i) => {
+        <Grid items={items} chosen={new Set(chosen.keys())} unavailable={(i) =>
+          draft.references.some((r) => r.id === i.id) ? '已加入参考' : !canReference(i) ? '不可用作参考'
+            : chosen.size >= free && !chosen.has(i.id) ? '已达参考上限' : undefined} onClick={(i) => {
           const next = new Map(chosen);
           if (!next.delete(i.id) && next.size < free) next.set(i.id, i);
           setChosen(next);

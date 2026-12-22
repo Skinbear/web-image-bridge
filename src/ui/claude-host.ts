@@ -55,14 +55,18 @@ async function encode(file: File, limit: number): Promise<{ name: string; data: 
     throw failure('INVALID_INPUT', `「${file.name}」不是可用的图片。支持 PNG、JPG、WebP、GIF、AVIF。`);
   });
   let blob: Blob = file;
-  for (let side = UPLOAD_SIDE, quality = 0.9; blob.size > limit; side = Math.round(side * 0.8), quality = 0.82) {
-    const scale = Math.min(1, side / Math.max(picture.width, picture.height));
-    const canvas = new OffscreenCanvas(Math.round(picture.width * scale), Math.round(picture.height * scale));
-    const g = canvas.getContext('2d')!;
-    g.fillStyle = '#fff';
-    g.fillRect(0, 0, canvas.width, canvas.height);
-    g.drawImage(picture, 0, 0, canvas.width, canvas.height);
-    blob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+  try {
+    for (let side = UPLOAD_SIDE, quality = 0.9; blob.size > limit; side = Math.round(side * 0.8), quality = 0.82) {
+      const scale = Math.min(1, side / Math.max(picture.width, picture.height));
+      const canvas = new OffscreenCanvas(Math.max(1, Math.round(picture.width * scale)), Math.max(1, Math.round(picture.height * scale)));
+      const g = canvas.getContext('2d')!;
+      g.fillStyle = '#fff';
+      g.fillRect(0, 0, canvas.width, canvas.height);
+      g.drawImage(picture, 0, 0, canvas.width, canvas.height);
+      blob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+    }
+  } finally {
+    picture.close();
   }
   const url = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -91,6 +95,8 @@ export async function claudeHost(): Promise<Host | null> {
     tool<T>((READ_OPS as readonly string[]).includes(op) ? 'query_web_image_studio' : 'update_web_image_studio', { op, params });
 
   const loaded = new Map<string, Promise<string | null>>();
+  // Only one large picture is open at a time. Keep a few neighbours for going back and forth.
+  const views: string[] = [];
   /** Pictures as data URLs. When Claude asks for a pause they come later instead of not at all. */
   async function pictures(ids: string[], size: 'thumb' | 'view'): Promise<Record<string, string | null>> {
     for (let attempt = 1; ; attempt++) {
@@ -133,6 +139,10 @@ export async function claudeHost(): Promise<Host | null> {
         url = size === 'view'
           ? pictures([id], size).then((urls) => {
               if (!urls[id]) forgetLater(id + size);
+              else {
+                views.push(id + size);
+                if (views.length > 8) loaded.delete(views.shift()!);
+              }
               return urls[id] ?? null;
             })
           : new Promise((resolve) => {

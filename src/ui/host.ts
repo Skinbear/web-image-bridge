@@ -27,7 +27,7 @@ export interface Host {
 }
 
 /** The browser page and the DeepSeek Harness plugin talk HTTP to the service. */
-export function httpHost(kind: 'web' | 'dsh', base: string, headers: Record<string, string>, onDenied?: () => void): Host {
+export function httpHost(kind: 'web' | 'dsh', base: string, headers: Record<string, string>): Host {
   async function send<T>(url: string, body: BodyInit): Promise<T> {
     let res: Response;
     try {
@@ -37,7 +37,6 @@ export function httpHost(kind: 'web' | 'dsh', base: string, headers: Record<stri
     }
     const reply = await res.json().catch(() => null);
     if (res.ok) return reply as T;
-    if (res.status === 401) onDenied?.();
     throw new OpError(reply?.error ?? { code: 'HTTP_' + res.status, reason: `工作室服务没有正常回应（HTTP ${res.status}）。`, recovery: [] });
   }
   const image = (i: ImageView, size: ImageSize) => `${base}/image/${i.id}/${size}?key=${i.key}`;

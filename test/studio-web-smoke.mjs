@@ -25,7 +25,11 @@ async function exercise(page) {
   };
   const answers = {
     state: () => state,
-    list_images: ({ offset = 0, limit }) => ({ items: images.slice(offset, offset + limit), total: images.length, tags: [] }),
+    list_images: ({ ids, filter, offset = 0, limit = 60 }) => {
+      const matches = images.filter((i) => (!ids || ids.includes(i.id))
+        && (filter !== 'picture' || i.kind !== 'video') && (filter !== 'video' || i.kind === 'video'));
+      return { items: matches.slice(offset, offset + limit), total: matches.length, tags: [] };
+    },
     check_update: () => (state.update = { checkedAt: Date.now() }),
     check_login: () => null,
     open: () => null,
@@ -84,6 +88,34 @@ async function exercise(page) {
 
   await page.setViewportSize({ width: 1280, height: 840 });
   await page.goto(site);
+  await button('写提示词').waitFor();
+  for (const width of [400, 700, 1280]) {
+    await page.setViewportSize({ width, height: 840 });
+    for (const colorScheme of ['dark', 'light']) {
+      await page.emulateMedia({ colorScheme });
+      for (const selector of ['.workbench', '.composer .fields', '.top nav']) {
+        assert.ok(await page.locator(selector).evaluate((el) => el.scrollWidth <= el.clientWidth), selector + ' at ' + width);
+      }
+      await shot(`web-empty-${width}-${colorScheme}`);
+    }
+  }
+  await button('写提示词').click();
+  const prompt = page.locator('#wib-prompt');
+  assert.ok(await prompt.evaluate((el) => el.matches(':focus')));
+  await prompt.fill('示例');
+  await button('其他').click();
+  const ratio = page.getByLabel('自定义比例');
+  await ratio.fill('21:');
+  assert.ok(await button('请检查画面比例').isDisabled());
+  await prompt.press('Control+Enter');
+  assert.equal(count('generate'), 0);
+  await ratio.press('End');
+  await page.keyboard.type('10');
+  assert.equal(await ratio.inputValue(), '21:10');
+  assert.ok(await ratio.evaluate((el) => el.matches(':focus')));
+  assert.ok(await button('开始生成').isEnabled());
+  await button('不限').click();
+  await prompt.fill('');
 
   // Small pictures: "later" three times, then there.
   await button('素材库').click();
@@ -132,6 +164,22 @@ async function exercise(page) {
   await still.getByText('1:04', { exact: true }).waitFor();
   await still.locator('.thumb:not([data-wait])').waitFor();
   await shot('web-video-library');
+  for (const width of [400, 700, 1280]) {
+    await page.setViewportSize({ width, height: 840 });
+    for (const colorScheme of ['dark', 'light']) {
+      await page.emulateMedia({ colorScheme });
+      assert.ok(await page.locator('.library').evaluate((el) => el.scrollWidth <= el.clientWidth), 'library at ' + width);
+      await shot(`web-library-${width}-${colorScheme}`);
+    }
+  }
+  await button('图片').click();
+  await page.locator('button.cell').first().waitFor();
+  await still.waitFor({ state: 'detached' });
+  await button('视频').click();
+  await still.waitFor();
+  assert.equal(await page.locator('.grid .cell').count(), 1);
+  await button('清除筛选').click();
+  await page.locator('button.cell').nth(1).waitFor();
   await still.click();
   const details = page.getByRole('complementary', { name: '视频详情' });
   await details.getByText('1:04').first().waitFor();
@@ -161,13 +209,18 @@ async function exercise(page) {
   await button('设为参考图', page.locator('.details')).click();
   assert.equal(await current('图片工作台'), 'page');
   assert.deepEqual(await references(), ['图片 1']);
+  await button('从素材库选择').click();
+  const picked = dialog.locator('button.cell').filter({ hasText: '已加入参考' });
+  await picked.waitFor();
+  assert.ok(await picked.isDisabled());
+  await button('取消', dialog).click();
   await button('素材库').click();
   await button('多选').click();
-  await page.locator('.cell').nth(2).click();
   await page.locator('.cell').nth(3).click();
+  await page.locator('.cell').nth(2).click();
   await button('生成视频', page.locator('.chosen')).click();
   assert.equal(await current('视频工作台'), 'page');
-  assert.deepEqual(await references(), ['图片 2', '图片 3']);
+  assert.deepEqual(await references(), ['图片 3', '图片 2']);
   // A clip dropped among the pictures is of use only over there.
   await button('图片工作台').click();
   assert.deepEqual(await references(), ['图片 1']);
@@ -179,9 +232,15 @@ async function exercise(page) {
   await page.locator('.workbench').dispatchEvent('drop', { dataTransfer: clip });
   await page.getByText('视频只能用来生成视频，已放到视频工作台。').waitFor();
   assert.equal(await current('视频工作台'), 'page');
-  assert.deepEqual(await references(), ['图片 2', '图片 3', '纸船']);
+  assert.deepEqual(await references(), ['图片 3', '图片 2', '纸船']);
 
   await button('设置').click();
+  const seconds = page.locator('#wib-time');
+  await seconds.fill('2');
+  assert.equal(await seconds.getAttribute('aria-invalid'), 'true');
+  await button('放弃修改').click();
+  assert.equal(await seconds.inputValue(), '');
+  assert.equal(await seconds.getAttribute('aria-invalid'), null);
   const check = button('检查更新');
   await check.scrollIntoViewIfNeeded();
   await works(check, 'check_update', () => shot('web-checking'));
@@ -199,10 +258,15 @@ async function exercise(page) {
   await page.emulateMedia({ reducedMotion: 'no-preference' });
 
   // The service itself says that a login is being checked.
+  state.channels[0].cooldown = '冷却剩余约 1 分钟';
   state.channels[1].busy = 'checking';
   state.rev = String(+state.rev + 1);
   const card = page.locator('.channel').filter({ hasText: 'Gemini' });
   await card.locator('button[aria-busy=true]').waitFor();
+  const cooldown = page.getByText(/冷却剩余约 1 分钟/);
+  await cooldown.waitFor();
+  delete state.channels[0].cooldown;
+  await cooldown.waitFor({ state: 'detached' }); // Time passes without changing rev.
   for (const width of [400, 700, 1280]) {
     await page.setViewportSize({ width, height: 840 });
     for (const colorScheme of ['light', 'dark']) {
@@ -212,6 +276,15 @@ async function exercise(page) {
       await shot(`web-busy-${width}-${colorScheme}`);
     }
   }
+  // The page can close before the draft debounce expires. The next service issues different keys.
+  await button('视频工作台').click();
+  await prompt.fill('未发送的草稿');
+  for (const item of images) item.key = 'new';
+  await page.reload();
+  await button('视频工作台').click();
+  assert.equal(await prompt.inputValue(), '未发送的草稿');
+  await page.locator('.references img[src*="key=new"]').first().waitFor();
+  assert.deepEqual(await references(), ['图片 3', '图片 2', '纸船']);
   assert.deepEqual(errors, []);
 }
 

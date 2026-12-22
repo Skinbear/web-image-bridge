@@ -156,7 +156,7 @@ cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Gi
 </picture>
 </p>
 
-**图片工作台**：写提示词，选渠道、模型、比例和张数，点「开始生成」。也可以上传图片当参考图，在原图上修改。
+在**图片工作台**写提示词，选渠道、模型、比例和张数，点「开始生成」或在提示词框里按 `Ctrl + Enter`。也可以上传参考图，在原图上修改。
 
 <p align="center">
 <picture>
@@ -165,7 +165,7 @@ cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Gi
 </picture>
 </p>
 
-**视频工作台**：写提示词，选渠道、比例和时长。也可以加一张图让它动起来，或者加一段视频接着改。
+在**视频工作台**写提示词，选渠道、比例和时长。也可以加一张图让它动起来，或者加一段视频接着改。
 
 <p align="center">
 <picture>
@@ -174,7 +174,7 @@ cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Gi
 </picture>
 </p>
 
-**素材库**：对话、工作室和命令行生成的图片、视频都在这里。可以搜索、打标签、收藏，或者直接沿用以前的提示词。
+**素材库**会收录对话、工作室和命令行生成的图片和视频。可以按类型筛选、搜索、打标签、收藏，或者直接沿用以前的提示词。
 
 <sub>标志、横幅和界面里的图片、视频都是用本工具通过 ChatGPT、Gemini 和 Muse 生成的，名称和历史记录是为截图准备的示例。</sub>
 

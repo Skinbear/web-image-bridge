@@ -283,13 +283,14 @@ export function Status({ channel, kind, time }: { channel: ChannelView; kind: Ki
 }
 
 /** A hidden file field behind a normal button. */
-export function FileButton({ children, icon = 'upload', look, videos, onFiles }: { children: ComponentChildren; icon?: IconName; look?: 'primary'; videos?: boolean; onFiles: (files: File[]) => unknown }) {
+export function FileButton({ children, look, videos, references, onFiles }: { children: ComponentChildren; look?: 'primary'; videos?: boolean; references?: boolean; onFiles: (files: File[]) => unknown }) {
   const input = useRef<HTMLInputElement>(null);
   const [working, track] = useWorking();
+  const clips = videos ? ',video/mp4,video/quicktime' + (references ? '' : ',video/webm') : '';
   return (
     <>
-      <Button icon={icon} look={look} busy={working} onClick={() => input.current!.click()}>{children}</Button>
-      <input ref={input} type="file" accept={`image/png,image/jpeg,image/webp,image/gif,image/avif${videos ? ',video/mp4,video/quicktime,video/webm' : ''}`} multiple hidden onChange={(e) => {
+      <Button icon="upload" look={look} busy={working} onClick={() => input.current!.click()}>{children}</Button>
+      <input ref={input} type="file" accept={`image/png,image/jpeg,image/webp,image/gif,image/avif${clips}`} multiple hidden onChange={(e) => {
         const files = [...(e.currentTarget.files ?? [])];
         e.currentTarget.value = '';
         if (files.length) track(onFiles(files));

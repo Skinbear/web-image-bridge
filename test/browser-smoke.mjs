@@ -183,6 +183,7 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
     }), 'utf-8');
     const status = async () => JSON.parse(await cli('status', '--json'));
     const info = await status();
+    assert.match(JSON.parse(await cli('config', '--json')).promptRule, /已关闭.*原话一字不改/);
     assert.equal(info.appHome, path.join(home, '.web-image-bridge'));
     assert.equal(info.sharedBrowser, 'not running');
     isolated = true;
@@ -245,9 +246,11 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
       job = state.jobs.find((j) => j.id === id);
     } while (['queued', 'running'].includes(job.status));
     assert.equal(job.status, 'done', JSON.stringify(job.error));
+    assert.match(state.settings.promptRule, /已关闭.*原话一字不改/);
     assert.equal(state.images[job.images[0]].width, 1024);
     assert.equal(state.channels.find((c) => c.id === 'gemini').login, 'logged_in');
-    const thumbs = await studio('query', 'images', { ids: job.images, size: 'thumb', encoding: 'base64' });
+    const thumbs = await studio('query', 'images', { ids: [...job.images, 'missing000'], size: 'thumb', encoding: 'base64' });
+    assert.equal(thumbs.missing000, null);
     assert.match(thumbs[job.images[0]], /^data:image\/jpeg;base64,/);
     await studio('update', 'delete_images', { ids: job.images, keepFiles: true });
     assert.equal((await studio('query', 'list_images', { query: 'studio' })).total, 0);
@@ -313,9 +316,12 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
       client.setNotificationHandler(ToolListChangedNotificationSchema, resolve);
       setTimeout(reject, 10_000, new Error('no notice about the changed tool')).unref();
     });
-    await studio('update', 'save_settings', { promptPolish: true });
+    const saved = await studio('update', 'save_settings', { promptPolish: true, enabled: { chatgpt: false } });
+    assert.match(saved.promptRule, /已开启.*扩写/);
     await told;
     assert.equal(await rule(), '已开启');
+    const off = await client.callTool({ name: 'check_web_image_auth', arguments: { provider: 'chatgpt' } });
+    assert.match(JSON.parse(off.content[0].text).summary, /已登录.*已停用生图/);
 
     await client.close();
     assert.equal((await status()).sharedBrowser, 'not running');

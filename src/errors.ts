@@ -4,8 +4,8 @@
  */
 import path from 'node:path';
 import { PROJECT_ROOT } from './providers/config.js';
-import { ProviderError, PROVIDERS } from './providers/types.js';
-import { clockZh, namesZh, PROVIDER_LABEL, RouteError, type FailedAttempt } from './providers/router.js';
+import { PROVIDER_LABEL, ProviderError, PROVIDERS } from './providers/types.js';
+import { clockZh, namesZh, RouteError, type FailedAttempt } from './providers/router.js';
 import { APP_HOME } from './utils/logger.js';
 import { InvalidInputError } from './utils/input.js';
 

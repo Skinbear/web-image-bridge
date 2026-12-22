@@ -49,10 +49,37 @@ function readHead(file: string): { head: Buffer; stat: fs.Stats } {
   const fd = fs.openSync(file, 'r');
   try {
     const stat = fs.fstatSync(fd);
-    const head = Buffer.alloc(Math.min(stat.size, 256 * 1024));
-    return { head: head.subarray(0, fs.readSync(fd, head)), stat };
+    // Most sizes are in the first few bytes. Only JPEG can have a long block of metadata first.
+    const first = Buffer.allocUnsafe(Math.min(stat.size, 1024));
+    const head = first.subarray(0, fs.readSync(fd, first));
+    if (head.length >= stat.size || detectImageExt(head) !== 'jpg' || imageSize(head)) return { head, stat };
+    const longer = Buffer.allocUnsafe(Math.min(stat.size, 256 * 1024));
+    head.copy(longer);
+    const read = fs.readSync(fd, longer.subarray(head.length));
+    return { head: longer.subarray(0, head.length + read), stat };
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+/** Compare in chunks: a clip can be 100 MB. A missing file is never a duplicate. */
+function sameFile(file: string, bytes: Buffer): boolean {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      if (fs.fstatSync(fd).size !== bytes.length) return false;
+      const chunk = Buffer.allocUnsafe(Math.min(bytes.length, 256 * 1024));
+      for (let start = 0; start < bytes.length;) {
+        const n = fs.readSync(fd, chunk);
+        if (!n || !chunk.subarray(0, n).equals(bytes.subarray(start, start + n))) return false;
+        start += n;
+      }
+      return true;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
   }
 }
 
@@ -79,6 +106,7 @@ function passes(i: LibraryItem, filter: LibraryQuery['filter'] = 'all'): boolean
 
 export class Library {
   private readonly store: JsonStore<Index>;
+  private lookup?: { items: LibraryItem[]; byId: Map<string, LibraryItem> };
 
   constructor(dir = STUDIO_DIR) {
     this.store = new JsonStore<Index>(path.join(dir, 'library.json'), { items: [] });
@@ -92,9 +120,12 @@ export class Library {
 
   /** Known items in the order of `ids`. */
   get(ids: readonly string[]): LibraryItem[] {
-    const wanted = new Set(ids);
-    const byId = new Map(this.store.read().items.filter((i) => wanted.has(i.id)).map((i) => [i.id, i]));
-    return [...wanted].map((id) => byId.get(id)).filter((i) => i !== undefined);
+    if (!ids.length) return [];
+    // One index per cached document, shared by all thumbnail requests. External writes replace the document.
+    const { items } = this.store.read();
+    if (this.lookup?.items !== items) this.lookup = { items, byId: new Map(items.map((i) => [i.id, i])) };
+    const { byId } = this.lookup;
+    return [...new Set(ids)].map((id) => byId.get(id)).filter((i) => i !== undefined);
   }
 
   byPath(files: readonly string[]): LibraryItem[] {
@@ -104,18 +135,19 @@ export class Library {
 
   list(q: LibraryQuery = {}): { items: LibraryItem[]; total: number; tags: { name: string; count: number }[] } {
     const all = this.store.read().items;
+    const source = q.ids ? this.get(q.ids) : all;
     const words = (q.query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
     const wanted = (i: LibraryItem) => {
-      if (q.ids && !q.ids.includes(i.id)) return false;
       if (!passes(i, q.filter)) return false;
       if ((q.provider && i.provider !== q.provider) || (q.tag && !i.tags?.includes(q.tag))) return false;
+      if (!words.length) return true;
       const text = [i.name, i.prompt, ...(i.tags ?? [])].join('\n').toLowerCase();
       return words.every((w) => text.includes(w));
     };
     const direction = q.sort === 'oldest' ? 1 : -1;
-    const items = all.filter(wanted).sort((a, b) => direction * (a.createdAt - b.createdAt));
+    const items = source.filter(wanted).sort((a, b) => direction * (a.createdAt - b.createdAt));
     const counts = new Map<string, number>();
-    for (const tag of all.flatMap((i) => i.tags ?? [])) counts.set(tag, (counts.get(tag) ?? 0) + 1);
+    for (const item of all) for (const tag of item.tags ?? []) counts.set(tag, (counts.get(tag) ?? 0) + 1);
     const offset = q.offset ?? 0;
     return {
       items: items.slice(offset, offset + (q.limit ?? 60)),
@@ -148,24 +180,30 @@ export class Library {
     if (!ext || !(IMAGE_FILE.test('.' + ext) || VIDEO_FILE.test('.' + ext))) {
       throw new InvalidInputError(`「${name}」不是可用的图片或视频。支持 PNG、JPG、WebP、GIF、AVIF 和 MP4、MOV、WebM。`);
     }
-    const twin = this.store.read().items.find((i) => {
-      try {
-        return i.bytes === bytes.length && fs.readFileSync(i.path).equals(bytes);
-      } catch {
-        return false;
-      }
+    // A page can upload several files concurrently. Decide and reserve inside one index write.
+    let twin: LibraryItem | undefined;
+    const added = await this.store.update(({ items }) => {
+      twin = items.find((i) => i.bytes === bytes.length && sameFile(i.path, bytes));
+      if (twin) return false;
+      const dir = path.join(outputDir, IMPORT_FOLDER);
+      fs.mkdirSync(dir, { recursive: true });
+      // A missing item may still be a reference in someone's draft.
+      const reserved = new Set(items.map((i) => pathKey(i.path)));
+      const file = writeUnique(dir, sanitizeBaseName(name), ext, bytes, (f) => reserved.has(pathKey(f)));
+      const item: LibraryItem = {
+        id: newId(), createdAt: Date.now(), name: displayName(file), path: file,
+        source: 'imported', bytes: bytes.length, ...facts(bytes, bytes)!,
+      };
+      items.push(item);
+      return item;
     });
-    if (twin) return twin;
-    const dir = path.join(outputDir, IMPORT_FOLDER);
-    fs.mkdirSync(dir, { recursive: true });
-    const file = writeUnique(dir, sanitizeBaseName(name), ext, bytes);
-    const [item] = await this.add([{ path: file, source: 'imported', bytes: bytes.length, ...facts(bytes, bytes)! }]);
-    return item;
+    return added || twin!;
   }
 
   update(ids: readonly string[], change: (item: LibraryItem) => void): Promise<LibraryItem[]> {
+    const wanted = new Set(ids);
     return this.store.update((index) => {
-      const items = index.items.filter((i) => ids.includes(i.id));
+      const items = index.items.filter((i) => wanted.has(i.id));
       items.forEach(change);
       return items;
     });
@@ -187,26 +225,37 @@ export class Library {
   async scan(dir: string): Promise<number> {
     const known = new Set(this.store.read().items.map((i) => pathKey(i.path)));
     const found: NewItem[] = [];
-    const walk = (folder: string, depth: number) => {
-      for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
-        const file = path.join(folder, entry.name);
-        if (entry.isDirectory() && depth < 3 && !entry.name.startsWith('.')) walk(file, depth + 1);
+    const walk = async (folder: string, depth: number): Promise<void> => {
+      // opendir streams batches, letting the service answer clicks between them.
+      const entries = await fs.promises.opendir(folder).catch((e) => {
+        if (e.code !== 'ENOENT') throw e;
+      });
+      if (!entries) return;
+      for await (const entry of entries) {
         if (found.length >= SCAN_LIMIT) return;
+        const file = path.join(folder, entry.name);
+        if (entry.isDirectory() && depth < 3 && !entry.name.startsWith('.')) await walk(file, depth + 1);
         if (!entry.isFile() || !(IMAGE_FILE.test(entry.name) || VIDEO_FILE.test(entry.name)) || known.has(pathKey(file))) continue;
-        const { head, stat } = readHead(file);
-        const about = facts(head, file);
-        if (!about) continue;
-        found.push({
-          path: file,
-          source: path.basename(folder) === IMPORT_FOLDER ? 'imported' : 'generated',
-          createdAt: Math.round(stat.mtimeMs),
-          bytes: stat.size,
-          ...about,
-          ...(AUTO_NAME.test(entry.name) ? { provider: AUTO_NAME.exec(entry.name)![1] as Channel } : {}),
-        });
+        try {
+          const { head, stat } = readHead(file);
+          const about = facts(head, file);
+          if (!about) continue;
+          const provider = AUTO_NAME.exec(entry.name)?.[1] as Channel | undefined;
+          found.push({
+            path: file,
+            source: path.basename(folder) === IMPORT_FOLDER ? 'imported' : 'generated',
+            createdAt: Math.round(stat.mtimeMs),
+            bytes: stat.size,
+            ...about,
+            ...(provider ? { provider } : {}),
+          });
+        } catch (e) {
+          // A file may have been renamed or removed since the directory was read.
+          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+        }
       }
     };
-    if (fs.existsSync(dir)) walk(dir, 0);
+    await walk(dir, 0);
     if (found.length) await this.add(found);
     return found.length;
   }

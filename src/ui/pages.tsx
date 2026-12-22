@@ -1,5 +1,5 @@
 /** Favourites and settings. */
-import { useEffect, useState } from 'preact/hooks';
+import { useState } from 'preact/hooks';
 import type { Channel, ChannelView, Kind, SavedPrompt, SettingsPatch } from '../studio/types.js';
 import { ago, CHANNELS, isUsable, KINDS, kindOf, NOUN, siteName, useReady } from './app.js';
 import { Library } from './library.js';
@@ -35,7 +35,7 @@ function Prompt({ prompt }: { prompt: SavedPrompt }) {
           app.setDraft(kind, { prompt: prompt.text, ...(prompt.aspectRatio ? { aspectRatio: prompt.aspectRatio } : {}) });
           app.go(kind);
         }}>使用</Button>
-        <Button icon="copy" label="复制" onClick={() => void app.copy(prompt.text)} />
+        <Button icon="copy" label="复制" onClick={() => app.copy(prompt.text)} />
         <Button icon="edit" label="编辑" onClick={() => setEdit({ title: prompt.title ?? '', text: prompt.text })} />
         <Button icon="trash" label="删除" onClick={() => void app.ask({ title: '删除这条提示词？', text: prompt.title ?? prompt.text.slice(0, 60), ok: '删除', danger: true, work: () => app.run('delete_prompts', { ids: [prompt.id] }, '已删除') })} />
       </div>
@@ -79,10 +79,10 @@ function ChannelCard({ channel, kind, enabled, onEnabled }: { channel: ChannelVi
   const elsewhere = KINDS.find((k) => k !== kind && k in channel.on);
   const shared = elsewhere ? `登录和${CHANNELS[elsewhere]}共用，启用分开设置。` : '';
   return (
-    <li class="channel">
+    <li class="channel" data-off={!enabled || undefined}>
       <div class="head">
         <strong>{channel.label}</strong><Status channel={channel} kind={kind} time />
-        <label class="check"><input type="checkbox" role="switch" checked={enabled} onChange={(e) => onEnabled(e.currentTarget.checked)} />启用</label>
+        <label class="check"><input type="checkbox" role="switch" checked={enabled} disabled={!!state.settings.fixedBy[SWITCHES[kind]]} onChange={(e) => onEnabled(e.currentTarget.checked)} />启用</label>
       </div>
       <p class="note">{busy === 'login' ? '请在弹出的浏览器窗口里登录，完成后关掉那个窗口，这里会自动更新。'
         : !channel.needsConnection ? `使用你在 ${site} 的网页账号，不需要 API Key。${shared}`
@@ -93,7 +93,7 @@ function ChannelCard({ channel, kind, enabled, onEnabled }: { channel: ChannelVi
       <div class="row">
         <Button icon="login" look={channel.login === 'logged_in' ? undefined : 'primary'} busy={busy === 'login'} disabled={wait} onClick={() => login(id)}>{channel.login === 'logged_in' ? '重新登录' : channel.login === 'captcha_required' ? '完成验证' : '登录'}</Button>
         {!channel.needsConnection && <Button icon="again" busy={busy === 'checking'} disabled={wait} onClick={() => run('check_login', { provider: id })}>{busy === 'checking' ? '正在检查…' : '检查状态'}</Button>}
-        {channel.login !== 'logged_out' && <Button icon="logout" look="plain" busy={busy === 'logout'} disabled={wait} onClick={() => void logout()}>退出登录</Button>}
+        {channel.login !== 'logged_out' && <Button icon="logout" label="退出登录" look="plain" busy={busy === 'logout'} disabled={wait} onClick={() => void logout()} />}
         {cooldown && <Button onClick={() => run('clear_cooldown', { provider: id }, '已解除，下次会先试这个渠道')}>额度已恢复</Button>}
       </div>
     </li>
@@ -113,51 +113,57 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
   const isOn = (c: ChannelView, kind: Kind) => patch[SWITCHES[kind]]?.[c.id] ?? !!c.on[kind];
   /** Those that pictures can come from. */
   const on = channels.filter((c) => isUsable({ ...c, on: { image: isOn(c, 'image') } }, 'image'));
-  const dirty = JSON.stringify({ ...settings, ...patch, enabled: undefined, enabledForVideo: undefined }) !== JSON.stringify(settings)
+  const savedFolder = settings.customOutputDir || settings.fixedBy.outputDir ? settings.outputDir : '';
+  const folder = patch.outputDir === undefined ? savedFolder : patch.outputDir ?? '';
+  const [typed, setTyped] = useState<string>();
+  const seconds = typed ?? (settings.timeoutMs === null ? '' : String(Math.round(settings.timeoutMs / 1000)));
+  const badTime = !!seconds && !(Number(seconds) >= 30 && Number(seconds) <= 900);
+  const dirty = badTime || folder !== savedFolder || now.timeoutMs !== settings.timeoutMs
+    || now.preferredProvider !== settings.preferredProvider || now.allowFallback !== settings.allowFallback || now.promptPolish !== settings.promptPolish
     || channels.some((c) => KINDS.some((kind) => isOn(c, kind) !== !!c.on[kind]));
-  // The folder field holds text until it is saved.
-  const folder = patch.outputDir === undefined ? (settings.customOutputDir ? settings.outputDir : '') : patch.outputDir ?? '';
-  const seconds = now.timeoutMs === null || now.timeoutMs === undefined ? '' : String(Math.round(now.timeoutMs / 1000));
-  const [typed, setTyped] = useState(seconds);
-  useEffect(() => setTyped(seconds), [seconds]);
-  const badTime = !!typed && !(Number(typed) >= 30 && Number(typed) <= 900);
-  const fixed = (name: keyof typeof settings.fixedBy) => settings.fixedBy[name] && <small>由环境变量 {settings.fixedBy[name]} 决定，在这里改不会生效。</small>;
+  const fixed = (name: keyof typeof settings.fixedBy) => settings.fixedBy[name] && <small>由环境变量 {settings.fixedBy[name]} 决定。</small>;
+
+  function discard() {
+    setTyped(undefined);
+    setPatch({});
+  }
 
   async function save() {
     setSaving(true);
-    if (await app.run('save_settings', patch, '设置已保存')) setPatch({});
+    if (await app.run('save_settings', patch, '设置已保存')) discard();
     setSaving(false);
   }
 
   return (
     <div class="page settings">
-      <section>
+      <fieldset disabled={saving} aria-label="渠道">
         <header>
           <h2>渠道</h2>
           <p class="note">登录你自己的网页账号，再启用要用的渠道。没有启用的渠道，工作台、AI 对话和命令行都不会用。登录信息只保存在这台电脑上。</p>
         </header>
         {KINDS.map((kind) => <div class="channel-group" key={kind}>
           <h3 id={`wib-channels-${kind}`}>{CHANNELS[kind]}</h3>
+          {fixed(SWITCHES[kind])}
           <ul class="channels" aria-labelledby={`wib-channels-${kind}`}>
             {channels.filter((c) => kind in c.on).map((c) => <ChannelCard key={c.id} channel={c} kind={kind} enabled={isOn(c, kind)}
               onEnabled={(v) => change({ [SWITCHES[kind]]: { ...patch[SWITCHES[kind]], [c.id]: v } })} />)}
           </ul>
         </div>)}
-      </section>
-      <section>
+      </fieldset>
+      <fieldset disabled={saving} aria-label="生成设置">
         <header><h2>生成设置</h2><p class="note">对工作室、AI 对话和命令行都有效。</p></header>
         <div class="field line">
           <label for="wib-first">图片默认渠道{fixed('preferredProvider')}</label>
-          <select id="wib-first" value={now.preferredProvider} onChange={(e) => change({ preferredProvider: e.currentTarget.value as Channel | 'auto' })}>
-            <option value="auto">自动（ChatGPT 优先）</option>
+          <select id="wib-first" disabled={!!settings.fixedBy.preferredProvider} value={on.some((c) => c.id === now.preferredProvider) ? now.preferredProvider : 'auto'} onChange={(e) => change({ preferredProvider: e.currentTarget.value as Channel | 'auto' })}>
+            <option value="auto">{on.length && !settings.fixedBy.preferredProvider ? `自动（${on[0].label} 优先）` : '自动'}</option>
             {channels.map((c) => <option key={c.id} value={c.id} disabled={!on.includes(c)}>{c.label}</option>)}
           </select>
         </div>
         <Switch checked={now.allowFallback!} disabled={on.length < 2} onChange={(allowFallback) => change({ allowFallback })} note={on.length < 2 ? '启用两个渠道后可用' : '图片：额度用完、未登录或要人机验证时，换其他渠道继续'}>自动换渠道</Switch>
-        <Switch checked={now.promptPolish!} onChange={(promptPolish) => change({ promptPolish })} note={<>只对 AI 对话有效：由对话里的 AI 先补充画面细节再出图。工作台总是原样发送你写的提示词。{fixed('promptPolish')}</>}>AI 对话润色提示词</Switch>
+        <Switch checked={now.promptPolish!} disabled={!!settings.fixedBy.promptPolish} onChange={(promptPolish) => change({ promptPolish })} note={<>只对 AI 对话有效。工作台会原样发送你写的提示词。{fixed('promptPolish')}</>}>AI 对话润色提示词</Switch>
         <div class="field line">
-          <label for="wib-time">图片最长等待时间<small>每个渠道等多少秒，30 到 900。留空为 240 秒。视频固定为最多 15 分钟。</small></label>
-          <input id="wib-time" inputMode="numeric" value={typed} placeholder="240" aria-invalid={badTime || undefined} onInput={(e) => {
+          <label for="wib-time">图片最长等待时间<small data-bad={badTime || undefined}>每个渠道可等 30 到 900 秒。留空使用渠道默认值，内置配置为 240 秒。</small></label>
+          <input id="wib-time" inputMode="numeric" value={seconds} placeholder="240" aria-invalid={badTime || undefined} onInput={(e) => {
             const v = e.currentTarget.value.replace(/\D/g, '').slice(0, 3);
             setTyped(v);
             if (!v) change({ timeoutMs: null });
@@ -167,15 +173,15 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
         <div class="field">
           <label for="wib-folder">保存位置{fixed('outputDir') || <small>留空时保存到：{settings.customOutputDir ? '「图片」里的 web-image-bridge 文件夹' : settings.outputDir}</small>}</label>
           <div class="row">
-            <input id="wib-folder" class="wide" value={folder} placeholder="例如 D:\图片\AI 生图" spellcheck={false} onInput={(e) => change({ outputDir: e.currentTarget.value.trim() ? e.currentTarget.value : null })} />
+            <input id="wib-folder" class="wide" value={folder} maxLength={400} disabled={!!settings.fixedBy.outputDir} placeholder="例如 D:\图片\AI 生图" spellcheck={false} onInput={(e) => change({ outputDir: e.currentTarget.value.trim() ? e.currentTarget.value : null })} />
             <Button icon="folder" onClick={() => app.run('open', { target: 'folder' })}>打开当前文件夹</Button>
           </div>
         </div>
-      </section>
+      </fieldset>
       <UpdateSection />
       <footer class="save">
         <Button look="primary" busy={saving} disabled={!dirty || badTime} onClick={save}>{saving ? '正在保存…' : '保存设置'}</Button>
-        {dirty && <Button onClick={() => setPatch({})}>放弃修改</Button>}
+        {dirty && <Button disabled={saving} onClick={discard}>放弃修改</Button>}
         <span class="gap" />
         {onOpen && <Button icon="image" onClick={onOpen}>打开工作室</Button>}
         {app.host.kind !== 'web' && <Button icon="open" onClick={() => app.run('open', { target: 'studio' })}>在浏览器里打开</Button>}
@@ -188,12 +194,11 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
   );
 }
 
-export function Offline({ icon = 'alert', title, steps, onRetry }: { icon?: 'alert' | 'login'; title: string; steps: string[]; onRetry?: () => void }) {
+export function Offline({ icon = 'alert', title, steps }: { icon?: 'alert' | 'login'; title: string; steps: string[] }) {
   return (
     <div class="page">
       <Empty icon={icon} title={title}>
         <ol>{steps.map((s) => <li key={s}>{s}</li>)}</ol>
-        {onRetry && <Button icon="again" look="primary" onClick={onRetry}>再试一次</Button>}
       </Empty>
     </div>
   );
