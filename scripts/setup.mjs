@@ -2,11 +2,12 @@
 /**
  * 一键部署菜单 / setup menu. Uses Node built-ins only: it runs before `npm install`.
  *
- *   node scripts/setup.mjs                 menu (first run: guided install)
+ *   node scripts/setup.mjs                 menu
  *   node scripts/setup.mjs install [--login chatgpt|gemini|all|none] [--polish on|off] [--connect claude,claude-code,dsh|none] [--no-shortcut]
- *   node scripts/setup.mjs studio | login | polish | connect | generate | status | check-update | update | uninstall
+ *   node scripts/setup.mjs uninstall [--yes] [--keep-data]
+ *   node scripts/setup.mjs studio | login | polish | connect | generate | status | check-update | update
  *
- * Options given on the command line are not asked for.
+ * "install" can be repeated at any time. It connects every client it finds and asks only which account to sign in to.
  */
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -16,7 +17,9 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import * as apps from './lib/apps.mjs';
 import * as clients from './lib/clients.mjs';
+import { installPlugin, pluginState, removePlugin } from './lib/dsh-plugin.mjs';
 import { sourceToRecycle } from './lib/source.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -24,6 +27,8 @@ const DIST = path.join(ROOT, 'dist');
 const CLI = path.join(DIST, 'cli.js');
 const SERVER = path.join(DIST, 'mcp-server.js');
 const HOME = os.homedir();
+/** The command that the README had before 0.6.0 was for PowerShell. In cmd.exe it made this folder, name and all. */
+const STRAY = path.join(HOME, '$HOME', 'web-image-bridge;');
 const APP_HOME = path.join(HOME, '.web-image-bridge');
 const WIN = process.platform === 'win32';
 const MIN_NODE = 20;
@@ -37,6 +42,8 @@ const UPDATE_FILE = path.join(APP_HOME, 'studio', 'update.json');
 const CHECK_EVERY_MS = 12 * 3600_000;
 /** Started by the studio, without a window of its own: its helpers must not open one either. */
 const windowsHide = !process.stdout.isTTY;
+/** Somebody is there: other programs are only opened or closed then. */
+const interactive = !!(process.stdin.isTTY && process.stdout.isTTY);
 
 // ---------------------------------------------------------------------------
 // console
@@ -188,7 +195,24 @@ function claudeDirs() {
     ...inside(path.join(local, 'Packages'), 'LocalCache', 'Roaming', 'Claude'),
   ];
 }
-const claudeFiles = () => claudeDirs().filter((d) => fs.existsSync(d)).map((d) => path.join(d, 'claude_desktop_config.json'));
+function claudeFiles() {
+  let dirs = claudeDirs().filter((d) => fs.existsSync(d));
+  // Installed, but never opened: every version still reads this folder.
+  if (WIN && !dirs.length) {
+    const local = process.env.LOCALAPPDATA ?? path.join(HOME, 'AppData', 'Local');
+    const store = exists(local, 'Packages') && fs.readdirSync(path.join(local, 'Packages')).some((d) => /^claude_/i.test(d));
+    if (store || exists(local, 'AnthropicClaude')) dirs = [path.join(process.env.APPDATA ?? path.join(HOME, 'AppData', 'Roaming'), 'Claude')];
+  }
+  return dirs.map((d) => path.join(d, 'claude_desktop_config.json'));
+}
+/** Claude keeps a log for each server. */
+function removeClaudeLogs() {
+  for (const dir of claudeDirs().map((d) => path.join(d, 'logs')).filter((d) => fs.existsSync(d))) {
+    for (const name of fs.readdirSync(dir).filter((n) => n.startsWith(`mcp-server-${clients.SERVER_NAME}`) && n.endsWith('.log'))) {
+      fs.rmSync(path.join(dir, name), { force: true });
+    }
+  }
+}
 const DSH_DIR = process.env.DSH_HOME || path.join(HOME, '.dsh');
 const DSH_FILE = path.join(DSH_DIR, 'cordis.patch.yml');
 const SKILL = path.join(ROOT, 'templates', 'SKILL.md');
@@ -197,26 +221,51 @@ const CLAUDE_CODE_SKILLS = path.join(HOME, '.claude', 'skills');
 
 /** Adds 「生图工作室」 to the sidebar of DeepSeek Harness. Only these two profiles have a window. */
 const DSH_PLUGIN = path.join(ROOT, 'dsh-plugin');
-const DSH_PLUGIN_NAME = 'dsh-web-image-bridge';
-const dshProfiles = () => ['desktop', 'web'].filter((p) => exists(DSH_DIR, 'profiles', p, 'package.json'));
-const hasDshPlugin = (profile) => !!readJson(path.join(DSH_DIR, 'profiles', profile, 'package.json'))?.dependencies?.[DSH_PLUGIN_NAME];
-/** Constant arguments, as with shell(). The package manager's output only matters when it fails. */
-function dshPlugin(profile, args) {
-  const r = spawnSync(`dsh plugin --profile ${profile} ${args}`, {
-    cwd: ROOT, shell: true, encoding: 'utf-8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, WIB_PLUGIN: DSH_PLUGIN },
-  });
-  if (r.status !== 0) say(dim(`${r.stdout ?? ''}${r.stderr ?? ''}`.trim()));
-  return r.status === 0;
+const dshProfile = (name) => path.join(DSH_DIR, 'profiles', name);
+const dshProfiles = () => ['desktop', 'web'].filter((p) => exists(dshProfile(p), 'package.json'));
+let harness;
+/** The installed program: { cli, exe }, or null. */
+const findHarness = () => (harness === undefined ? (harness = apps.findHarness()) : harness);
+/** Its command for one profile, as a function that tells whether it worked. null when there is no such command. */
+function dshCommand(profile, output = []) {
+  // The one that came with the program first: only it may change the profile of the program.
+  const program = findHarness()?.cli ?? (hasCommand('dsh') ? 'dsh' : null);
+  if (!program) return null;
+  return ([verb, what, ...rest]) => {
+    // Paths are given as variables: a .cmd file needs a shell, and the shell must not read them.
+    const [command, target] = WIN ? ['"%WIB_DSH%"', '"%WIB_TARGET%"'] : ['"$WIB_DSH"', '"$WIB_TARGET"'];
+    const r = spawnSync([command, 'plugin', '--profile', profile, verb, target, ...rest].join(' '), {
+      cwd: ROOT, shell: true, encoding: 'utf-8', windowsHide: true, timeout: 180_000, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, WIB_DSH: program, WIB_TARGET: what },
+    });
+    output.push(`${r.stdout ?? ''}${r.stderr ?? ''}`.trim());
+    return r.status === 0;
+  };
 }
+
+/** The profile is made when the program is opened for the first time. */
+async function openHarnessOnce() {
+  const exe = findHarness()?.exe;
+  if (!interactive || !exe || dshProfiles().length) return;
+  say(dim('DeepSeek Harness 还没有打开过，正在打开它来完成初始化（最多等 1 分钟）……'));
+  apps.launch(exe);
+  for (let i = 0; i < 60 && !dshProfiles().length; i++) await new Promise((r) => setTimeout(r, 1000));
+}
+
 /** Returns what the user should know. */
 function addDshPlugin() {
-  const byHand = `在 DeepSeek Harness 里打开「插件」→「添加插件」，填入 ${DSH_PLUGIN}`;
   const profiles = dshProfiles();
-  if (!profiles.length || !hasCommand('dsh')) return `左侧栏的「生图工作室」需要手动添加：${byHand}`;
-  if (!profiles.every((p) => dshPlugin(p, `add ${WIN ? '"%WIB_PLUGIN%"' : '"$WIB_PLUGIN"'}`))) {
-    throw new Error(`对话里的生图工具已接入，但侧栏插件没有装上（原因见上）。也可以手动添加：${byHand}`);
+  if (!profiles.length) return 'DeepSeek Harness 还没有打开过：打开一次，再运行一次安装，左侧栏就会有「生图工作室」。';
+  for (const profile of profiles) {
+    const output = [];
+    try {
+      installPlugin(dshProfile(profile), DSH_PLUGIN, dshCommand(profile, output));
+    } catch (e) {
+      say(dim(output.join('\n')));
+      throw new Error(`对话里的生图工具已接入，但侧栏插件没有装上（${e.message}）。可以在 DeepSeek Harness 里打开「插件」→「添加插件」，填入 ${DSH_PLUGIN}`);
+    }
   }
-  return '重启后，左侧栏会出现「生图工作室」。';
+  return '左侧栏会出现「生图工作室」。';
 }
 
 const CLIENTS = {
@@ -227,10 +276,16 @@ const CLIENTS = {
     connected: () => claudeFiles().length > 0 && claudeFiles().every(clients.jsonConnected),
     connect: () => {
       for (const f of claudeFiles()) clients.jsonConnect(f, process.execPath, SERVER);
-      return '想在左侧栏打开「生图工作室」：重新打开后，在 Claude 的 Code 页新建会话，对它说「把生图工作室放到侧栏」。';
+      return '想在左侧栏打开「生图工作室」：在 Claude 的 Code 页新建会话，说「把生图工作室放到侧栏」。';
     },
-    disconnect: () => claudeFiles().map(clients.jsonDisconnect).some(Boolean),
+    disconnect: () => {
+      const removed = claudeFiles().map(clients.jsonDisconnect).some(Boolean);
+      removeClaudeLogs();
+      return removed;
+    },
     after: '完全退出 Claude（右下角托盘图标 → 退出）再重新打开',
+    // It may be working on something for a long time: closing it is not the default.
+    restart: { yes: false, open: () => apps.openLink('claude://') },
     left: '如果 Claude 左侧栏里有「生图工作室」页面，请在 Claude 里取消固定或删除它。',
   },
   'claude-code': {
@@ -259,22 +314,27 @@ const CLIENTS = {
   },
   dsh: {
     label: 'DeepSeek Harness',
-    found: () => fs.existsSync(DSH_DIR),
+    found: () => fs.existsSync(DSH_DIR) || !!findHarness(),
     connected: () => clients.dshConnected(DSH_FILE),
-    noSidebar: () => dshProfiles().some((p) => !hasDshPlugin(p)),
-    connect: () => {
+    noSidebar: () => dshProfiles().some((p) => pluginState(dshProfile(p), DSH_PLUGIN) !== 'ready'),
+    connect: async () => {
+      await openHarnessOnce();
       clients.dshConnect(DSH_FILE, process.execPath, SERVER);
       clients.installSkill(path.join(DSH_DIR, 'skills'), SKILL);
       return addDshPlugin();
     },
     disconnect: () => {
-      const plugins = dshProfiles().filter(hasDshPlugin);
-      const stuck = plugins.filter((p) => !dshPlugin(p, `remove ${DSH_PLUGIN_NAME}`));
+      const plugins = dshProfiles().filter((p) => pluginState(dshProfile(p), DSH_PLUGIN) !== 'none');
       const removed = [clients.removeSkill(path.join(DSH_DIR, 'skills')), clients.dshDisconnect(DSH_FILE)].some(Boolean);
-      if (stuck.length) throw new Error('侧栏插件没有移除。请在 DeepSeek Harness 的「插件」里卸载「生图工作室」');
+      try {
+        for (const p of plugins) removePlugin(dshProfile(p), dshCommand(p));
+      } catch (e) {
+        throw new Error(`侧栏插件没有移除（${e.message}）。请在 DeepSeek Harness 的「插件」里卸载「生图工作室」`);
+      }
       return removed || plugins.length > 0;
     },
     after: '重启 DeepSeek Harness',
+    restart: { yes: true, folder: () => (findHarness() ? path.dirname(findHarness().exe) : null), open: () => apps.launch(findHarness().exe) },
   },
 };
 
@@ -293,58 +353,94 @@ function showManualConfig() {
   say(JSON.stringify({ mcpServers: { [clients.SERVER_NAME]: clients.jsonEntry(process.execPath, SERVER) } }, null, 2));
 }
 
-async function doConnect(preset) {
-  const ids = preset ?? Object.keys(CLIENTS).filter((id) => CLIENTS[id].found());
-  if (!preset) step('接入 AI 客户端');
+/** `ids`: these. `ask: false`: every client on this computer, without a question. */
+async function doConnect(ids, { ask = !ids } = {}) {
+  const preset = !!ids;
+  ids ??= Object.keys(CLIENTS).filter((id) => CLIENTS[id].found());
+  if (ask) step('接入 AI 客户端');
   if (!preset && !ids.length) {
-    warn('没有检测到 Claude 桌面版、Claude Code 或 DeepSeek Harness。不接入也可以直接用菜单里的「生成图片」。');
-    showManualConfig();
+    warn('没有检测到 Claude 桌面版、Claude Code 或 DeepSeek Harness。不接入也可以直接用「生图工作室」。以后装了客户端，再运行一次安装就会接上。');
+    if (ask) showManualConfig();
   }
   let complete = true;
+  const connected = [];
   for (const id of ids) {
     const c = CLIENTS[id];
-    if (!preset) {
-      const todo = !c.connected() ? `检测到 ${c.label}，要接入吗？` : c.noSidebar?.() ? `${c.label} 已接入，但左侧栏里还没有「生图工作室」。现在加上吗？` : '';
+    const isNew = !c.connected() || !!c.noSidebar?.();
+    if (ask) {
+      const todo = !c.connected() ? `检测到 ${c.label}，要接入吗？` : isNew ? `${c.label} 已接入，但左侧栏里还没有「生图工作室」。现在加上吗？` : '';
       if (!(await yes(todo || `${c.label} 已接入，重新写入配置？`, !!todo))) continue;
     }
     try {
       if (preset && !c.found()) throw new Error('没有检测到该客户端');
-      const note = c.connect();
-      ok(`已接入 ${c.label}。请${c.after}。`);
+      const note = await c.connect();
+      ok(`已接入 ${c.label}`);
       if (note) say(`  ${note}`);
+      connected.push({ id, isNew });
     } catch (e) {
       complete = bad(`接入 ${c.label} 失败：${e.message}`);
     }
   }
-  return complete;
+  return { complete, connected };
+}
+
+/** Clients read their configuration only when they start. */
+async function restartClients(ids, write) {
+  const current = [];
+  for (const id of ids) {
+    const c = CLIENTS[id];
+    const folder = c.restart?.folder?.();
+    const state = interactive && c.restart && folder !== null ? apps.appState(id, folder) : null;
+    if (state === 'stopped') {
+      current.push(id);
+      continue;
+    }
+    // 'inside': this window belongs to the program that would be closed.
+    if (state !== 'running' || !(await yes(`${c.label} 正在运行，重启后才会生效。现在重启它吗？（进行中的对话会中断）`, c.restart.yes))) {
+      warn(`请${c.after}，改动才会生效`);
+      continue;
+    }
+    say(dim(`正在关闭 ${c.label}……`));
+    if (!apps.closeApp(id, folder)) {
+      warn(`${c.label} 没有关掉，请手动${c.after}`);
+      continue;
+    }
+    // It may have saved its settings once more while it closed.
+    await write(c);
+    c.restart.open();
+    ok(`已重新打开 ${c.label}`);
+    current.push(id);
+  }
+  return current;
+}
+
+/** Only Claude itself can put a page into its sidebar. The link fills in the request, the user sends it. */
+const askClaude = (text) => apps.openLink(`claude://code/new?q=${encodeURIComponent(text)}`);
+
+async function finishClients(connected) {
+  const current = await restartClients(connected.map((c) => c.id), (c) => c.connect());
+  if (!connected.some((c) => c.id === 'claude' && c.isNew) || !current.includes('claude')) return;
+  if (!(await yes('把「生图工作室」放进 Claude 左侧栏吗？（会打开 Claude 并填好一句话，你按回车发送就行）'))) return;
+  askClaude('把生图工作室放到侧栏');
+  ok('已打开 Claude。在输入框里按一下回车，等它做好就会出现在左侧栏');
 }
 
 // ---------------------------------------------------------------------------
 // desktop shortcut (Windows)
 // ---------------------------------------------------------------------------
 
-function powershell(script, env = {}) {
-  const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', script], {
-    encoding: 'utf-8',
-    windowsHide: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, ...env },
-  });
-  return { ok: r.status === 0, out: (r.stdout ?? '').trim() };
-}
-
 /** WIB_DESKTOP replaces the real desktop folder in tests. */
 const DESKTOP_PS = "$d = if ($env:WIB_DESKTOP) { $env:WIB_DESKTOP } else { [Environment]::GetFolderPath('Desktop') }; $p = Join-Path $d $env:WIB_LNK;";
 
 function createShortcut() {
-  const r = powershell(
+  const r = apps.powershell(
     `${DESKTOP_PS} $s = (New-Object -ComObject WScript.Shell).CreateShortcut($p); $s.TargetPath = $env:WIB_BAT; $s.WorkingDirectory = $env:WIB_ROOT; $s.Save()`,
     { WIB_LNK: SHORTCUT, WIB_BAT: path.join(ROOT, 'install.bat'), WIB_ROOT: ROOT },
   );
   if (r.ok) ok(`桌面上已创建「${SHORTCUT.replace('.lnk', '')}」，以后双击它就能打开这个菜单`);
   else warn('桌面快捷方式创建失败，可以直接双击安装目录里的 install.bat');
 }
-const removeShortcut = () => powershell(`${DESKTOP_PS} if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p; 'removed' }`, { WIB_LNK: SHORTCUT }).out === 'removed';
+const removeShortcut = () => apps.powershell(`${DESKTOP_PS} if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p; 'removed' }`, { WIB_LNK: SHORTCUT }).out === 'removed';
 
 // ---------------------------------------------------------------------------
 // actions
@@ -424,10 +520,9 @@ async function doLogin(preset) {
   if (which === 'none') return true;
   // The platform the user picked goes first; with both, the default order (ChatGPT first) applies.
   if (!cli(['config', '--provider', which === 'all' ? 'auto' : which]).ok) return bad('优先平台保存失败');
-  say(`\n接下来会打开一个浏览器窗口：
+  say(`\n正在打开一个浏览器窗口：
   1. 在网页里正常登录 ${which === 'all' ? 'ChatGPT 和 Gemini（两个标签页）' : NAME[which]}
   2. ${bold('登录完成后，把这个浏览器窗口关掉')}，这里会自动继续`);
-  if (preset === undefined) await readLine('准备好后按回车打开浏览器 ');
   if (!cli(['login', '-P', which]).ok) return bad('登录窗口没有正常打开，可以稍后在菜单里重试');
   const status = showStatus(which);
   if (!status) return false;
@@ -452,28 +547,36 @@ async function doPolish(preset) {
 }
 
 async function doInstall(opt = {}) {
-  const fresh = !installed();
-  step('1/5 检查环境');
+  step('1/4 检查环境');
   ok(`Node.js ${process.versions.node}`);
-  step('2/5 安装依赖并编译');
+  step('2/4 安装依赖并编译');
   if (!installDeps() || !build() || !checkBrowser()) return false;
   if (updateNotes().run) noteUpdate({ run: undefined }); // Repairs an update that did not work out.
-  step('3/5 提示词润色');
   const saved = settings().promptPolish;
-  if (opt.polish || fresh || saved === undefined) {
-    if (!(await doPolish(opt.polish))) return false;
-  } else ok(`保持当前设置：${saved ? '开启' : '关闭'}`);
-  step('4/5 登录账号');
+  // "On" suits those who do not know the setting. It can be changed at any time.
+  const settingsOk = (!opt.polish && saved !== undefined) || (await doPolish(opt.polish ?? 'on'));
+  step('3/4 接入 AI 客户端');
+  const { complete, connected } = await doConnect(opt.connect, { ask: false });
+  if (WIN && !opt['no-shortcut']) createShortcut();
+  removeStray();
+  // Last, because only this needs the user: whoever gives up here has everything else.
+  step('4/4 登录账号');
   const profiles = path.join(APP_HOME, 'profiles');
   const hasProfile = fs.existsSync(profiles) && fs.readdirSync(profiles).length > 0;
   let loginOk = true;
   if (!opt.login && hasProfile && Object.values(showStatus()?.login ?? {}).includes('logged_in')) ok('沿用已有的登录');
-  else loginOk = await doLogin(opt.login);
-  step('5/5 接入 AI 客户端');
-  const connected = await doConnect(opt.connect);
-  if (WIN && !opt['no-shortcut'] && (await yes('在桌面创建「管理菜单」快捷方式？'))) createShortcut();
-  if (!loginOk || !connected) return bad('程序已安装，部分步骤未完成。可以从菜单里单独重试。');
-  say(`\n${green(bold('部署完成！'))} 在 Claude 等客户端里说「画一张……」，或在菜单里选「打开生图工作室」。`);
+  else {
+    try {
+      loginOk = await doLogin(opt.login);
+    } catch (e) {
+      if (!(e instanceof Cancelled)) throw e;
+      loginOk = bad('还没有登录');
+    }
+  }
+  if (connected.length) await finishClients(connected);
+  if (!loginOk || !complete || !settingsOk) return bad('程序已安装，部分步骤未完成。可以从菜单里单独重试，也可以再运行一次安装。');
+  say(`\n${green(bold('部署完成！'))} 在 Claude 等客户端里说「画一张……」，或双击桌面的「管理菜单」打开生图工作室。`);
+  if (interactive && opt.login !== 'none') doStudio();
   return true;
 }
 
@@ -658,64 +761,92 @@ function tryRemove(target, label) {
 }
 
 /** The installer itself lives here. Recycle the verified folder as a unit, never recursively delete it. */
-function recycleSource() {
+function recycleSource(root = ROOT, label = '安装目录和源码') {
   try {
-    if (!sourceToRecycle(ROOT, HOME)) {
-      warn(`安装目录有改动、其他文件或无法确认是原版，已保留：${ROOT}`);
+    if (!sourceToRecycle(root, HOME)) {
+      warn(`安装目录有改动、其他文件或无法确认是原版，已保留。确认不需要后可以自己删除：${root}`);
       return true;
     }
-    process.chdir(path.dirname(ROOT));
+    if (root === ROOT) process.chdir(path.dirname(ROOT));
     if (WIN) {
-      const moved = powershell(
+      const moved = apps.powershell(
         "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; " +
         "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($env:WIB_SOURCE, 'OnlyErrorDialogs', 'SendToRecycleBin', 'ThrowException')",
-        { WIB_SOURCE: ROOT },
+        { WIB_SOURCE: root },
       );
-      if (!moved.ok) return bad(`无法移入回收站，请关闭占用安装目录的窗口并重试：${ROOT}`);
+      if (!moved.ok) return bad(`无法移入回收站，请关闭占用安装目录的窗口并重试：${root}`);
     } else if (process.platform === 'darwin') {
-      fs.renameSync(ROOT, path.join(HOME, '.Trash', `web-image-bridge-${crypto.randomUUID()}`));
+      fs.renameSync(root, path.join(HOME, '.Trash', `web-image-bridge-${crypto.randomUUID()}`));
     } else {
-      if (spawnSync('gio', ['trash', ROOT], { stdio: 'ignore' }).status !== 0) {
-        return bad(`回收站不可用，安装目录已保留：${ROOT}`);
+      if (spawnSync('gio', ['trash', root], { stdio: 'ignore' }).status !== 0) {
+        return bad(`回收站不可用，安装目录已保留：${root}`);
       }
     }
-    if (fs.existsSync(ROOT)) return bad(`安装目录未能移入回收站。请关闭占用它的窗口并重试：${ROOT}`);
-    ok('安装目录和源码已移入回收站');
+    if (fs.existsSync(root)) return bad(`安装目录未能移入回收站。请关闭占用它的窗口并重试：${root}`);
+    ok(`${label}已移入回收站`);
     return true;
   } catch (e) {
-    return bad(`安装目录未清理（${e.code ?? '无法检查目录'}），已保留：${ROOT}`);
+    return bad(`安装目录未清理（${e.code ?? '无法检查目录'}），已保留：${root}`);
   }
+}
+
+/** A second copy of the program that nobody uses, from the command that did not work in cmd.exe. */
+function removeStray() {
+  if (ROOT === STRAY || !fs.existsSync(STRAY)) return true;
+  const gone = recycleSource(STRAY, '旧命令误建的重复安装目录');
+  try {
+    fs.rmdirSync(path.dirname(STRAY)); // Only when it is empty.
+  } catch {
+    // There is something else in it.
+  }
+  return gone;
 }
 
 async function doUninstall(opt = {}) {
   step('卸载');
   const { run } = updateNotes();
   if (run?.status === 'running' && pidAlive(run.pid)) return bad('正在更新程序，请等更新结束后再卸载。');
-  say('会断开 AI 客户端，清理本工具的 .wib-backup 备份和 Skill，删除依赖和编译文件。已生成的图片会保留。');
+  say('会从 AI 客户端里移除，并删除依赖、编译文件、配置备份、Skill、日志和桌面快捷方式。已生成的图片会保留。');
   say(`未改动的安装目录（含源码）会移入回收站：${ROOT}`);
-  if (!opt.yes && !(await yes('确定卸载吗？', false))) return;
-  const wipe =
-    opt['remove-data'] ??
-    (opt.yes ? false : await yes('同时删除保存的登录状态、设置和日志吗？（以后再用需要重新登录）', false));
-  if (built()) cli(['stop'], 'ignore');
+  let wipe = !opt['keep-data'];
+  if (!opt.yes) {
+    const answer = await choose('要怎么卸载？', [
+      ['all', '全部清除：登录状态、设置、素材库记录、收藏的提示词也一起删除'],
+      ['keep', '保留登录状态、设置和素材库记录，以后再装可以接着用'],
+      ['no', '先不卸载'],
+    ], 3);
+    if (answer === 'no') return;
+    wipe &&= answer === 'all';
+  }
   let clean = true;
-  for (const c of Object.values(CLIENTS)) {
+  const removed = [];
+  for (const [id, c] of Object.entries(CLIENTS)) {
     try {
       if (c.disconnect()) {
         ok(`已从 ${c.label} 移除`);
-        if (c.left) say(`  ${c.left}`);
+        removed.push(id);
       }
     } catch (e) {
       clean = bad(`${c.label}：${e.message}`);
     }
   }
+  // A client that keeps running would start the program again.
+  await restartClients(removed, (c) => c.disconnect());
+  if (built()) cli(['stop'], 'ignore');
+  apps.stopOwn(DIST);
   if (WIN && removeShortcut()) ok('已删除桌面快捷方式');
   clean = tryRemove(DIST, '编译文件') && clean;
   clean = tryRemove(path.join(ROOT, 'node_modules'), '依赖') && clean;
-  if (wipe) clean = tryRemove(APP_HOME, '登录状态、设置和日志') && clean;
+  if (wipe) clean = tryRemove(APP_HOME, '登录状态、设置、素材库记录和日志') && clean;
   else if (fs.existsSync(APP_HOME)) say(dim(`登录状态和设置保留在 ${APP_HOME}`));
+  clean = removeStray() && clean;
+  if (removed.includes('claude')) {
+    if (interactive && (await yes('Claude 左侧栏里放过「生图工作室」吗？要让 Claude 把那个页面也删掉吗？（会打开 Claude 并填好一句话，按回车发送）', false))) {
+      askClaude('把侧栏里的「生图工作室」取消固定，并删除这个页面');
+    } else say(`  ${CLIENTS.claude.left}`);
+  }
   if (clean) clean = recycleSource();
-  if (clean) say(`\n${green(bold('卸载完成。'))}`);
+  if (clean) say(`\n${green(bold('卸载完成。'))} Node.js 和 Git 可能还有别的程序在用，没有卸载。`);
   return clean;
 }
 
@@ -763,7 +894,7 @@ async function menu() {
     if (action === 'exit') return;
     const gone = await ACTIONS[action]();
     if (action === 'uninstall' && gone) {
-      if (process.stdin.isTTY && process.stdout.isTTY) await readLine('按回车退出 ');
+      if (interactive) await readLine('按回车退出 ');
       return;
     }
   }
@@ -774,7 +905,11 @@ const ACTIONS = {
   studio: doStudio,
   login: (o) => doLogin(o?.login),
   polish: (o) => doPolish(o?.polish),
-  connect: (o) => doConnect(o?.connect),
+  connect: async (o) => {
+    const { complete, connected } = await doConnect(o?.connect);
+    if (connected.length) await finishClients(connected);
+    return complete;
+  },
   generate: doGenerate,
   status: doStatus,
   'check-update': doCheckUpdate,
@@ -795,7 +930,8 @@ async function main() {
       polish: { type: 'string' },
       connect: { type: 'string' },
       'no-shortcut': { type: 'boolean' },
-      'remove-data': { type: 'boolean' },
+      'keep-data': { type: 'boolean' },
+      'remove-data': { type: 'boolean' }, // The default since 0.6.0. Older instructions still name it.
       reopen: { type: 'boolean' },
       yes: { type: 'boolean', short: 'y' },
     },

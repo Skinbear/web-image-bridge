@@ -110,6 +110,8 @@ export class Studio {
   private readonly modelReads = new Map<Channel, Promise<string[]>>();
   private readonly secret = randomBytes(32);
   private changes = 0;
+  /** The images that a page has been given last. */
+  private listed: LibraryItem[] = [];
   private waiting: (() => void)[] = [];
   /** Looked up once: it starts a program that reads the registry. */
   private readonly browser = browserInfo();
@@ -123,9 +125,9 @@ export class Studio {
       this.changed();
       this.jobs.start();
     }, this.browser.profileDir);
-    this.previews = new Previews(path.join(dir, 'previews'), async (files, side) => {
+    this.previews = new Previews(path.join(dir, 'previews'), async (files, side, each) => {
       if (this.channels.signingIn) throw new Error('the sign-in window is open');
-      return makePreviews(files, side, { shared: true });
+      return makePreviews(files, side, { shared: true }, each);
     });
     this.jobs = new JobQueue({
       file: path.join(dir, 'jobs.json'),
@@ -144,7 +146,7 @@ export class Studio {
       onChange: this.changed,
       onDone: (job) => {
         // The browser is still running: have the small copies ready before a page asks for them.
-        for (const item of this.library.get(job.images)) void this.previews.get(item, 'thumb');
+        this.previews.prepare(this.library.get(job.images), 'thumb');
       },
     });
   }
@@ -191,14 +193,24 @@ export class Studio {
     return a.length === b.length && timingSafeEqual(a, b);
   }
 
-  /** File to send for an image. A picture without a scaled copy is sent in full (`instead`). */
-  async image(imageId: string, size: ImageSize): Promise<{ file: string; mime: string; name: string; instead: boolean } | null> {
+  /**
+   * File to send for an image. A picture that cannot be scaled is sent in full (`instead`).
+   * 'later': the scaled copy was not ready within `waitMs`. Never the original then: a page full of them stops everything.
+   */
+  async image(imageId: string, size: ImageSize, waitMs?: number): Promise<{ file: string; mime: string; name: string; instead: boolean } | 'later' | null> {
     const [item] = this.library.get([imageId]);
     if (!item || !fs.existsSync(item.path)) return null;
-    const scaled = size === 'full' ? null : await this.previews.get(item, size);
-    const file = scaled ?? item.path;
+    let file = item.path;
+    if (size !== 'full') {
+      const asked = this.previews.get(item, size, waitMs);
+      // Somebody looks at this list: the others in it are next.
+      if (size === 'thumb' && this.listed.some((i) => i.id === imageId)) this.previews.prepare(this.listed.splice(0), size);
+      const scaled = await asked;
+      if (scaled === undefined) return 'later';
+      file = scaled ?? file;
+    }
     const mime = MIME[path.extname(file).toLowerCase()];
-    return mime ? { file, mime, name: path.basename(item.path), instead: size !== 'full' && !scaled } : null;
+    return mime ? { file, mime, name: path.basename(item.path), instead: size !== 'full' && file === item.path } : null;
   }
 
   private view = (item: LibraryItem): ImageView => ({
@@ -290,6 +302,7 @@ export class Studio {
     },
     list_images: async (query) => {
       const page = this.library.list(query);
+      this.listed = [...page.items];
       return { ...page, items: page.items.map(this.view) };
     },
     check_login: async ({ provider }) => {

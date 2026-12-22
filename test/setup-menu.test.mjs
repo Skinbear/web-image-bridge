@@ -20,8 +20,8 @@ function fixture(t, loginOk = false) {
     PATH: root, SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT,
     WIB_TEST_NODE: process.execPath,
   };
-  for (const parts of [['scripts', 'setup.mjs'], ['scripts', 'lib', 'clients.mjs'], ['scripts', 'lib', 'source.mjs'], ['templates', 'SKILL.md']]) {
-    fs.cpSync(path.join(project, ...parts), path.join(root, ...parts));
+  for (const parts of [['scripts', 'setup.mjs'], ['scripts', 'lib'], ['templates', 'SKILL.md']]) {
+    fs.cpSync(path.join(project, ...parts), path.join(root, ...parts), { recursive: true });
   }
   fs.mkdirSync(home);
   fs.mkdirSync(path.join(root, 'dist'));
@@ -109,53 +109,164 @@ test('setup: validate all selected clients before writing and connect each once'
   assert.ok(fs.existsSync(path.join(dsh, 'skills', 'web-image-bridge', 'SKILL.md')));
 });
 
-test('setup: DeepSeek Harness gets the sidebar plugin, and loses it again', (t) => {
-  const { root, home, run, mockCommand } = fixture(t);
-  // A fake dsh that keeps the profile's package.json like the real one, and a profile without a window.
+/** DeepSeek Harness as its installer leaves it: with a profile, and without "dsh" on the PATH. Its command is a fake. */
+function harness({ root, home, mockCommand }) {
   mockCommand('dsh', `
     import fs from 'node:fs';
     import path from 'node:path';
     const args = process.argv.slice(2);
     fs.appendFileSync('dsh.log', JSON.stringify(args) + '\\n', 'utf-8');
     if (fs.existsSync('dsh-fails')) { console.error('no space left'); process.exit(1); }
-    const file = path.join(process.env.USERPROFILE, '.dsh', 'profiles', args[2], 'package.json');
-    fs.writeFileSync(file, JSON.stringify({ dependencies: args[3] === 'add' ? { 'dsh-web-image-bridge': 'link:' + args[4] } : {} }), 'utf-8');
+    const profile = path.join(process.env.USERPROFILE, '.dsh', 'profiles', args[2]);
+    const file = path.join(profile, 'package.json');
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    const name = 'dsh-web-image-bridge';
+    const known = manifest.dependencies?.[name];
+    const bundles = manifest.dsh.profile.bundles;
+    if (args[3] === 'add') {
+      manifest.dependencies = { ...manifest.dependencies, [name]: 'link:' + args[4] };
+      // Like the real one: a plugin that it knows already is not switched on again.
+      if (!known) bundles.push(name);
+      const link = path.join(profile, 'node_modules', name);
+      fs.mkdirSync(path.dirname(link), { recursive: true });
+      fs.rmSync(link, { force: true });
+      fs.symlinkSync(args[4], link, 'junction');
+    } else {
+      delete manifest.dependencies[name];
+      manifest.dsh.profile.bundles = bundles.filter((b) => b !== name);
+      // Like the real one: the link stays.
+    }
+    fs.writeFileSync(file, JSON.stringify(manifest), 'utf-8');
   `);
-  const calls = () => fs.readFileSync(path.join(root, 'dsh.log'), 'utf-8').trim().split('\n').map((l) => JSON.parse(l));
-  const dsh = path.join(home, '.dsh');
-  for (const profile of ['desktop', 'acp']) {
-    fs.mkdirSync(path.join(dsh, 'profiles', profile), { recursive: true });
-    fs.writeFileSync(path.join(dsh, 'profiles', profile, 'package.json'), '{}', 'utf-8');
+  if (process.platform === 'win32') {
+    const bin = path.join(home, 'Local', 'Programs', 'DeepSeek Harness', 'resources', 'runtime', 'cli', 'bin');
+    fs.mkdirSync(bin, { recursive: true });
+    fs.renameSync(path.join(root, 'dsh.cmd'), path.join(bin, 'dsh.cmd'));
+    mockCommand('where', 'process.exitCode = 1;');
   }
   const plugin = path.join(root, 'dsh-plugin');
-  const patch = () => fs.readFileSync(path.join(dsh, 'cordis.patch.yml'), 'utf-8');
+  fs.mkdirSync(plugin);
+  const dsh = path.join(home, '.dsh');
+  const official = { name: 'profile', dependencies: { other: '1.0.0' }, dsh: { profile: { bundles: ['@deepseek-ai/official', 'other'] } } };
+  const profile = (name) => path.join(dsh, 'profiles', name);
+  // "acp" has no window: it must stay as it is.
+  for (const name of ['desktop', 'acp']) {
+    fs.mkdirSync(profile(name), { recursive: true });
+    fs.writeFileSync(path.join(profile(name), 'package.json'), JSON.stringify(official), 'utf-8');
+  }
+  return {
+    plugin, dsh, official,
+    link: path.join(profile('desktop'), 'node_modules', 'dsh-web-image-bridge'),
+    manifest: (name = 'desktop') => JSON.parse(fs.readFileSync(path.join(profile(name), 'package.json'), 'utf-8')),
+    write: (value) => fs.writeFileSync(path.join(profile('desktop'), 'package.json'), JSON.stringify(value), 'utf-8'),
+    patch: () => fs.readFileSync(path.join(dsh, 'cordis.patch.yml'), 'utf-8'),
+    calls: () => (fs.existsSync(path.join(root, 'dsh.log')) ? fs.readFileSync(path.join(root, 'dsh.log'), 'utf-8').trim().split('\n').map((l) => JSON.parse(l).slice(3)) : []),
+  };
+}
+const active = (manifest) => manifest.dsh.profile.bundles.includes('dsh-web-image-bridge') && !!manifest.dependencies['dsh-web-image-bridge'];
 
-  // Without the command (not every installation has it on PATH) the user gets the manual way.
-  if (process.platform === 'win32') mockCommand('where', 'process.exitCode = 1;');
-  else fs.renameSync(path.join(root, 'dsh'), path.join(root, 'dsh-hidden'));
-  const byHand = run('connect', '--connect', 'dsh');
-  assert.equal(byHand.status, 0, byHand.stdout + byHand.stderr);
-  assert.ok(byHand.stdout.includes(plugin) && byHand.stdout.includes('添加插件'), byHand.stdout);
-  if (process.platform === 'win32') mockCommand('where', 'process.exitCode = 0;');
-  else fs.renameSync(path.join(root, 'dsh-hidden'), path.join(root, 'dsh'));
-
-  // A plugin that cannot be installed is reported; the tools for the chat stay connected.
-  fs.writeFileSync(path.join(root, 'dsh-fails'), '', 'utf-8');
-  const failed = run('connect', '--connect', 'dsh');
-  assert.equal(failed.status, 1);
-  assert.match(failed.stdout, /no space left[\s\S]*侧栏插件没有装上/);
-  assert.match(patch(), /serverName: web-image-bridge/);
-  fs.rmSync(path.join(root, 'dsh-fails'));
-
-  const added = run('connect', '--connect', 'dsh');
+test('setup: DeepSeek Harness gets the sidebar plugin without its command on the PATH, and loses it again', (t) => {
+  const fx = fixture(t);
+  const { plugin, official, link, manifest, patch, calls } = harness(fx);
+  const added = fx.run('connect', '--connect', 'dsh');
   assert.equal(added.status, 0, added.stdout + added.stderr);
   assert.match(added.stdout, /左侧栏会出现「生图工作室」/);
-  assert.deepEqual(calls(), Array(2).fill(['plugin', '--profile', 'desktop', 'add', plugin]));
+  assert.doesNotMatch(added.stdout, /添加插件/);
+  assert.deepEqual(calls(), [['add', plugin]]);
+  assert.ok(active(manifest()));
+  assert.equal(fs.realpathSync(link), fs.realpathSync(plugin));
 
-  const removed = run('uninstall', '--yes');
+  // Once more: nothing to do.
+  assert.equal(fx.run('connect', '--connect', 'dsh').status, 0);
+  assert.equal(calls().length, 1);
+
+  const removed = fx.run('uninstall', '--yes');
   assert.match(removed.stdout, /已从 DeepSeek Harness 移除/);
-  assert.deepEqual(calls().slice(2), [['plugin', '--profile', 'desktop', 'remove', 'dsh-web-image-bridge']]);
+  assert.deepEqual(calls().slice(1), [['remove', 'dsh-web-image-bridge']]);
   assert.doesNotMatch(patch(), /web-image-bridge/);
+  assert.deepEqual(manifest(), official);
+  assert.deepEqual(manifest('acp'), official);
+  assert.equal(fs.lstatSync(link, { throwIfNoEntry: false }), undefined);
+});
+
+test('setup: a sidebar plugin that is switched off, or points to a removed folder, is repaired', (t) => {
+  const fx = fixture(t);
+  const { plugin, official, link, manifest, write, calls } = harness(fx);
+  write({ ...official, dependencies: { ...official.dependencies, 'dsh-web-image-bridge': 'link:' + plugin } });
+  assert.equal(fx.run('connect', '--connect', 'dsh').status, 0);
+  assert.deepEqual(calls(), [['remove', 'dsh-web-image-bridge'], ['add', plugin]]);
+  assert.ok(active(manifest()));
+
+  fs.unlinkSync(link);
+  fs.symlinkSync(path.join(fx.root, 'nowhere'), link, 'junction');
+  assert.equal(fx.run('connect', '--connect', 'dsh').status, 0);
+  assert.equal(fs.realpathSync(link), fs.realpathSync(plugin));
+});
+
+test('setup: the sidebar plugin is installed even if the command of DeepSeek Harness fails', (t) => {
+  const fx = fixture(t);
+  const { plugin, official, link, manifest, write, patch } = harness(fx);
+  fs.writeFileSync(path.join(fx.root, 'dsh-fails'), '', 'utf-8');
+  const added = fx.run('connect', '--connect', 'dsh');
+  assert.equal(added.status, 0, added.stdout + added.stderr);
+  assert.ok(active(manifest()));
+  assert.equal(manifest().dependencies.other, '1.0.0');
+  assert.equal(fs.realpathSync(link), fs.realpathSync(plugin));
+  assert.equal(fx.run('uninstall', '--yes', '--keep-data').status, 0);
+  assert.deepEqual(manifest(), official);
+
+  // A file that is not understood stays as it is. The tools for the chat are connected all the same.
+  fs.mkdirSync(path.join(fx.root, 'dist'), { recursive: true });
+  for (const name of ['cli.js', 'mcp-server.js']) fs.writeFileSync(path.join(fx.root, 'dist', name), '', 'utf-8');
+  write({ dsh: 'new layout' });
+  const failed = fx.run('connect', '--connect', 'dsh');
+  assert.equal(failed.status, 1);
+  assert.match(failed.stdout, /no space left[\s\S]*侧栏插件没有装上/);
+  assert.ok(failed.stdout.includes(plugin));
+  assert.deepEqual(manifest(), { dsh: 'new layout' });
+  assert.match(patch(), /serverName: web-image-bridge/);
+});
+
+test('setup: install connects every client before the login, without a question, and can be repeated', (t) => {
+  const fx = fixture(t);
+  const { manifest } = harness(fx);
+  fx.mockBuild('ok');
+  const { claude } = clientPaths(fx.home);
+  fs.mkdirSync(path.dirname(claude), { recursive: true });
+  // There is no answer to any question: the login is given up.
+  for (let i = 0; i < 2; i++) {
+    const result = fx.run('install', '--no-shortcut');
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stdout, /已接入 Claude 桌面版[\s\S]*已接入 DeepSeek Harness[\s\S]*4\/4 登录账号[\s\S]*还没有登录/);
+    assert.doesNotMatch(result.stdout, /\[Y\/n\]|\[y\/N\]/);
+    assert.ok(JSON.parse(fs.readFileSync(claude, 'utf-8')).mcpServers['web-image-bridge']);
+    assert.ok(active(manifest()));
+  }
+});
+
+test('setup: uninstall removes the data, the logs of Claude and the copy that the old command made', { skip: process.platform !== 'win32' }, (t) => {
+  const { root, home, run } = fixture(t);
+  const data = path.join(home, '.web-image-bridge');
+  const logs = path.join(home, 'Roaming', 'Claude', 'logs');
+  const stray = path.join(home, '$HOME', 'web-image-bridge;');
+  const fill = () => {
+    seed(path.join(data, 'settings.json'), '{"promptPolish":true}');
+    for (const name of ['mcp-server-web-image-bridge.log', 'mcp-server-other.log', 'main.log']) seed(path.join(logs, name), 'log');
+    seed(path.join(stray, 'notes.txt'), 'mine');
+  };
+  fill();
+  const kept = run('uninstall', '--yes', '--keep-data');
+  assert.equal(kept.status, 0, kept.stdout + kept.stderr);
+  assert.ok(fs.existsSync(path.join(data, 'settings.json')));
+  assert.deepEqual(fs.readdirSync(logs).sort(), ['main.log', 'mcp-server-other.log']);
+  // Not the program as it was published: the user is told, nothing is deleted.
+  assert.ok(kept.stdout.includes(stray));
+  assert.equal(fs.readFileSync(path.join(stray, 'notes.txt'), 'utf-8'), 'mine');
+  fill();
+  const removed = run('uninstall', '--yes');
+  assert.equal(removed.status, 0, removed.stdout + removed.stderr);
+  assert.equal(fs.existsSync(data), false);
+  assert.ok(fs.existsSync(root));
 });
 
 test('setup: Claude Desktop is connected in every folder it may read', { skip: process.platform !== 'win32' }, (t) => {
@@ -241,6 +352,40 @@ test('setup: Windows launcher returns the right status even after its folder mov
     assert.equal(result.stderr, '');
   }
   assert.ok(fs.existsSync(copy + '.moved'));
+});
+
+test('setup: the command in the README installs and updates, from cmd.exe and from PowerShell', { skip: process.platform !== 'win32' }, (t) => {
+  const line = /^cmd \/c .+$/m.exec(fs.readFileSync(new URL('../README.md', import.meta.url), 'utf-8'))[0].trim();
+  // PowerShell would replace these before cmd.exe sees the line.
+  assert.doesNotMatch(line, /[$`]/);
+  if (spawnSync('git', ['--version'], { windowsHide: true }).status !== 0) return t.skip('no git');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wib readme-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const origin = path.join(root, 'origin');
+  const release = (version) => {
+    seed(path.join(origin, 'install.bat'), `@echo installer ${version} got %*\r\n`);
+    for (const args of [['init', '-q', '-b', 'main'], ['add', '.'], ['commit', '-qm', version]]) {
+      const r = spawnSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'core.autocrlf=false', ...args], { cwd: origin, encoding: 'utf-8', windowsHide: true });
+      assert.equal(r.status, 0, r.stderr);
+    }
+  };
+  const env = { ...process.env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.file:///${origin.replaceAll('\\', '/')}.insteadOf`, GIT_CONFIG_VALUE_0: 'https://github.com/Skinbear/web-image-bridge.git' };
+  const script = path.join(root, 'run.ps1');
+  seed(script, line);
+  const shells = {
+    cmd: (home) => spawnSync('cmd.exe', ['/q', '/d'], { cwd: root, env: { ...env, USERPROFILE: home }, input: line + '\r\n', encoding: 'utf-8', windowsHide: true }),
+    powershell: (home) => spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], { cwd: root, env: { ...env, USERPROFILE: home }, encoding: 'utf-8', windowsHide: true }),
+  };
+  for (const version of ['one', 'two']) {
+    release(version);
+    for (const [name, run] of Object.entries(shells)) {
+      const home = path.join(root, `${name} user`);
+      fs.mkdirSync(home, { recursive: true });
+      const r = run(home);
+      assert.match(r.stdout, new RegExp(`installer ${version} got install`), name + r.stdout + r.stderr);
+      assert.deepEqual(fs.readdirSync(home).filter((name) => name !== 'AppData'), ['web-image-bridge']);
+    }
+  }
 });
 
 test('setup: connecting backs up client files, uninstall removes only the bridge and its backups', (t) => {

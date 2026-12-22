@@ -107,8 +107,13 @@ function Picture({ image, zoom, onZoom, onScale, view }: {
         : (
           <div class="picture" ref={picture} data-wait={!loaded || loaded.url !== url || undefined} style={size ? { width: `${size.w * scale}px`, height: `${size.h * scale}px` } : undefined}>
             {small && loaded?.url !== url && <img class="before" src={small} alt="" />}
-            {url && <img src={url} alt={image.prompt ?? image.name} draggable={false} onError={() => setBroken(url)}
-              onLoad={(e) => setLoaded({ url, w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })} />}
+            {url && <img src={url} alt={image.prompt ?? image.name} draggable={false} decoding="async" onError={() => setBroken(url)}
+              onLoad={(e) => {
+                // Shown once it is decoded, which happens beside the page: a large picture would stop it for a moment.
+                const { naturalWidth: w, naturalHeight: h } = e.currentTarget;
+                const show = () => setLoaded({ url, w, h });
+                e.currentTarget.decode().then(show, show);
+              }} />}
             {view.thirds && <span class="thirds" />}
           </div>
         )}
@@ -127,10 +132,10 @@ function ImageActions({ image, job }: { image: ImageView; job?: Job }) {
       </div>
       <Button icon="star" filled={image.favorite} pressed={!!image.favorite} label={image.favorite ? '取消收藏' : '收藏'} look="plain" onClick={() => void app.update([image], { favorite: !image.favorite }, image.favorite ? '已取消收藏' : '已加入收藏')} />
       <Button icon="reference" label="设为参考图" look="plain" onClick={() => app.addReferences([image])} />
-      {prompt && <Button icon="again" label="沿用这张图的提示词和参数" look="plain" onClick={() => void app.reuse(job?.request ?? { ...image, prompt })} />}
+      {prompt && <Button icon="again" label="沿用这张图的提示词和参数" look="plain" onClick={() => app.reuse(job?.request ?? { ...image, prompt })} />}
       {prompt && <Button icon="copy" label="复制提示词" look="plain" onClick={() => void app.copy(prompt)} />}
       {app.host.download && !image.missing && <a class="button plain round" href={app.host.download(image)} download title="下载" aria-label="下载"><Icon name="download" /></a>}
-      <Button icon="folder" label="打开所在文件夹" look="plain" onClick={() => void app.run('open', { target: 'image', id: image.id })} />
+      <Button icon="folder" label="打开所在文件夹" look="plain" onClick={() => app.run('open', { target: 'image', id: image.id })} />
       <Button icon="trash" label="删除" look="plain" onClick={() => void app.remove([image])} />
     </div>
   );
@@ -178,14 +183,12 @@ function Generation({ jobs, thirds }: { jobs: Job[]; thirds: boolean }) {
             {isActive(job) ? <>
               <div class="drawing" role="status" aria-label={`${label}，${STAGES[job.stage ?? 'drawing']}`}>
                 {job.status === 'queued' ? <Icon name="clock" size={28} /> : (
-                  <svg class="sparkles" viewBox="0 0 48 48" aria-hidden="true">
-                    <path d="M20 8Q22 25 38 27Q22 29 20 46Q18 29 2 27Q18 25 20 8Z" />
-                    <path d="M36 1Q37 10 46 11Q37 12 36 21Q35 12 26 11Q35 10 36 1Z" />
-                    <path d="M39 32Q40 37 45 38Q40 39 39 44Q38 39 33 38Q38 37 39 32Z" />
-                  </svg>
+                  <span class="sparkles" aria-hidden="true">
+                    {[0, 1, 2].map((n) => <svg key={n} viewBox="0 0 48 48"><path d="M24 0Q27 21 48 24Q27 27 24 48Q21 27 0 24Q21 21 24 0Z" /></svg>)}
+                  </span>
                 )}
               </div>
-              <Button class="cancel" label={jobs.length === 1 ? '取消任务' : `取消${label}`} icon="close" onClick={() => void run('cancel_job', { id: job.id })} />
+              <Button class="cancel" label={jobs.length === 1 ? '取消任务' : `取消${label}`} icon="close" onClick={() => run('cancel_job', { id: job.id })} />
             </> : (
               <button type="button" class="inspect" data-bad={failed || undefined} aria-label={image ? `查看${label}` : `${label}，${reason}，查看详情`}
                 onClick={() => show({ job: job.id, index: 0, detail: true })}>
@@ -214,9 +217,9 @@ function Failure({ job }: { job: Job }) {
       {error && hints(error.recovery).map((r) => <p class="note" key={r}>{r}</p>)}
       <p class="quote">{job.request.prompt}</p>
       <div class="row">
-        {signIn.map((c) => <Button key={c.id} icon="login" look="primary" disabled={busy} onClick={() => void app.login(c.id)}>{c.login === 'captcha_required' ? `去 ${c.label} 完成验证` : `登录 ${c.label}`}</Button>)}
-        {!disabled && <Button icon="again" onClick={() => void app.generate(job.request)}>再试一次</Button>}
-        <Button icon="edit" onClick={() => void app.reuse(job.request)}>修改后再试</Button>
+        {signIn.map((c) => <Button key={c.id} icon="login" look="primary" disabled={busy} busy={c.busy === 'login'} onClick={() => app.login(c.id)}>{c.login === 'captcha_required' ? `去 ${c.label} 完成验证` : `登录 ${c.label}`}</Button>)}
+        {!disabled && <Button icon="again" onClick={() => app.generate(job.request)}>再试一次</Button>}
+        <Button icon="edit" onClick={() => app.reuse(job.request)}>修改后再试</Button>
       </div>
     </div>
   );
@@ -301,9 +304,9 @@ function Welcome() {
         : <>
           <p>工作室用你自己的 ChatGPT 或 Gemini 网页账号生图。登录一次就会记住。</p>
           <div class="row">
-            {usable.map((c) => <Button key={c.id} icon="login" disabled={checking} onClick={() => void login(c.id)}>登录 {c.label}</Button>)}
+            {usable.map((c) => <Button key={c.id} icon="login" busy={c.busy === 'login'} disabled={checking} onClick={() => login(c.id)}>登录 {c.label}</Button>)}
           </div>
-          <Button look="plain" disabled={checking} onClick={() => void run('check_login', {})}>{checking ? '正在检查登录状态…' : '以前登录过？检查登录状态'}</Button>
+          <Button look="plain" busy={usable.some((c) => c.busy === 'checking')} disabled={checking} onClick={() => run('check_login', {})}>{checking ? '正在检查登录状态…' : '以前登录过？检查登录状态'}</Button>
         </>}
     </Empty>
   );

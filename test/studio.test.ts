@@ -148,9 +148,34 @@ test('previews of one moment are made together, once, and failures are not repea
     if (fail) throw new Error('browser is busy');
     return [{ data: 'AAAA', mimeType: 'image/jpeg' }];
   });
-  assert.equal(await retried.get({ id: 'a', path: 'a' }, 'view'), null);
+  assert.equal(await retried.get({ id: 'a', path: 'a' }, 'view'), undefined);
   fail = false;
   assert.ok(await retried.get({ id: 'a', path: 'a' }, 'view'));
+});
+
+test('previews: a page never waits long, what is looked at comes before what was prepared, each is there at once', async () => {
+  const calls: string[][] = [];
+  let go = () => {};
+  const held = new Promise<void>((resolve) => (go = resolve));
+  const jpeg = { data: 'AAAA', mimeType: 'image/jpeg' };
+  const previews = new Previews(newDir(), async (files, _side, each) => {
+    calls.push(files);
+    each(0, jpeg);
+    await held;
+    return files.map(() => jpeg);
+  });
+  const item = (id: string) => ({ id, path: id });
+  previews.prepare(Array.from({ length: 60 }, (_, i) => item('p' + i)), 'thumb');
+  assert.ok(await previews.get(item('p0'), 'thumb'), 'ready before the others of its group');
+  const started = Date.now();
+  assert.equal(await previews.get(item('p50'), 'thumb', 30), undefined);
+  assert.ok(Date.now() - started < 1000);
+  go();
+  assert.ok(await previews.get(item('p59'), 'thumb'));
+  assert.equal(calls[0].length, 24);
+  assert.deepEqual(calls[1].slice(0, 2), ['p50', 'p59']);
+  assert.equal(new Set(calls.flat()).size, 60);
+  assert.equal(calls.flat().length, 60);
 });
 
 describe('jobs', () => {

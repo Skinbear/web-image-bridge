@@ -8,7 +8,8 @@
 #   mcp__web-image-bridge__check_web_image_auth
 #   mcp__web-image-bridge__query_web_image_studio、mcp__web-image-bridge__update_web_image_studio（生图工作室）
 #
-# 左侧栏的「生图工作室」是另外的插件：「插件」→「添加插件」，填入安装目录里 dsh-plugin 文件夹的完整路径。
+# 左侧栏的「生图工作室」是另外的插件，install.bat 也会自动装好。
+# 手动安装：「插件」→「添加插件」，填入安装目录里 dsh-plugin 文件夹的完整路径。
 #
 # 说明：
 # - command 用 node.exe 的绝对路径（`where node` 查出），避免 harness 进程 PATH 不同导致 ENOENT。

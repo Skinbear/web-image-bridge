@@ -1,6 +1,6 @@
 /** Frame of the page: tabs, connection problems, dialogs. */
 import { render } from 'preact';
-import { AppContext, useApp, useStudio, type App, type Tab } from './app.js';
+import { AppContext, HostContext, useApp, useStudio, type App, type Tab } from './app.js';
 import type { Host } from './host.js';
 import { Picker, Library } from './library.js';
 import { Favorites, Offline, Settings } from './pages.js';
@@ -38,7 +38,7 @@ function Studio({ host }: { host: Host }) {
   const { state, tab, go } = app;
   const Page = PAGES[tab];
   return (
-    <AppContext.Provider value={app}>
+    <HostContext.Provider value={host}><AppContext.Provider value={app}>
       <div class="app">
         <header class="top">
           <nav aria-label="页面">
@@ -48,7 +48,7 @@ function Studio({ host }: { host: Host }) {
             <button type="button" class="channels-now" title="渠道状态" onClick={() => go('settings')}>
               {state.channels.filter((c) => c.enabled).map((c) => {
                 const s = channelStatus(c);
-                return <span key={c.id} class="status" data-tone={s.tone}>{c.label}<small>{s.text}</small></span>;
+                return <span key={c.id} class="status" data-tone={s.tone} data-busy={!!c.busy || undefined}>{c.label}<small>{s.text}</small></span>;
               })}
             </button>
           )}
@@ -58,19 +58,19 @@ function Studio({ host }: { host: Host }) {
         <main>{state ? <Page /> : <Trouble app={app} />}</main>
         <Overlays />
       </div>
-    </AppContext.Provider>
+    </AppContext.Provider></HostContext.Provider>
   );
 }
 
 function SettingsOnly({ host, onOpen }: { host: Host; onOpen?: () => void }) {
   const app = useStudio(host);
   return (
-    <AppContext.Provider value={app}>
+    <HostContext.Provider value={host}><AppContext.Provider value={app}>
       <div class="app plain">
         {app.state ? <Settings onOpen={onOpen} /> : <Trouble app={app} />}
         <Overlays />
       </div>
-    </AppContext.Provider>
+    </AppContext.Provider></HostContext.Provider>
   );
 }
 

@@ -54,7 +54,7 @@ export function UpdateNotice() {
           : <>
               <Icon name={failed ? 'alert' : 'download'} />
               <p>{failed ? '更新没有完成' : `有新版本 ${latest}`}<small>{failed ?? `现在是 ${version}。登录、设置和图片都会保留。`}</small></p>
-              <Button look="primary" disabled={starting} onClick={() => void start()}>{starting ? '正在开始…' : failed ? '再试一次' : '更新'}</Button>
+              <Button look="primary" busy={starting} onClick={start}>{starting ? '正在开始…' : failed ? '再试一次' : '更新'}</Button>
               <Button look="plain" onClick={hide}>以后再说</Button>
             </>}
     </div>
@@ -72,8 +72,8 @@ export function UpdateSection() {
         <p class="version">当前版本 {version}<small data-bad={!step && !!(failed ?? problem) || undefined}>{
           step ? `${step}…` : failed ? `上次更新没有完成：${failed}` : latest ? `有新版本 ${latest}` : problem ? `没有查到新版本：${problem}` : checkedAt ? `已是最新版（${ago(checkedAt)}检查）` : '还没有检查过'
         }</small></p>
-        <Button icon="again" disabled={checking || !!step} onClick={() => void run('check_update', {})}>{checking ? '正在检查…' : '检查更新'}</Button>
-        {(latest || failed) && <Button look="primary" disabled={starting || !!step} onClick={() => void start()}>{step ? '正在更新…' : latest ? `更新到 ${latest}` : '再试一次'}</Button>}
+        <Button icon="again" busy={checking} disabled={!!step} onClick={() => run('check_update', {})}>{checking ? '正在检查…' : '检查更新'}</Button>
+        {(latest || failed) && <Button look="primary" busy={starting || !!step} onClick={start}>{step ? '正在更新…' : latest ? `更新到 ${latest}` : '再试一次'}</Button>}
       </div>
     </section>
   );

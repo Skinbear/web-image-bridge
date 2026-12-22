@@ -18,8 +18,11 @@ if %NODE_MAJOR% GEQ 20 goto run
 echo [!] 需要 Node.js 20 或更高版本，这台电脑上没有找到。
 where winget.exe >nul 2>nul
 if errorlevel 1 goto manual
+if /i "%~1"=="install" goto get_node
 choice /c YN /n /m "现在自动安装 Node.js LTS 吗？Windows 可能会弹窗请求允许 [Y/N] "
 if errorlevel 2 goto manual
+:get_node
+echo 正在安装 Node.js LTS。Windows 弹窗询问时，请选「是」。
 winget.exe install --id OpenJS.NodeJS.LTS --exact --source winget
 rem This window still has the PATH from before the installation.
 set "PATH=%ProgramFiles%\nodejs;%PATH%"

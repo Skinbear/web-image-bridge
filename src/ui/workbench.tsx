@@ -1,10 +1,10 @@
 /** History, canvas and generation panel. */
-import { useEffect, useRef, useState } from 'preact/hooks';
-import type { Job } from '../studio/types.js';
-import { ago, CHANNEL, isActive, useReady } from './app.js';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import type { ImageView, Job } from '../studio/types.js';
+import { ago, CHANNEL, isActive, useReady, type App } from './app.js';
 import { Canvas } from './canvas.js';
 import { Composer } from './composer.js';
-import { Button, Icon, Thumb, useDrop } from './parts.js';
+import { Button, Icon, memo, Thumb, useDrop } from './parts.js';
 
 /** The service lists jobs newest first. Keep batches in that order, but pictures in submission order. */
 function historyOf(jobs: Job[]) {
@@ -18,13 +18,37 @@ function historyOf(jobs: Job[]) {
   return groups;
 }
 
+/** Drawn again only for news about this submission. `when` is given as text: it changes with the clock. */
+const Entry = memo(function Entry({ jobs, images, when, current, show }: { jobs: Job[]; images: (ImageView | undefined)[]; when: string; current: boolean; show: App['show'] }) {
+  const first = jobs[0];
+  const { prompt } = first.request;
+  const failed = jobs.filter((j) => j.status === 'failed').length;
+  const channel = first.provider && jobs.every((j) => j.provider === first.provider) && CHANNEL[first.provider];
+  let status = jobs.every((j) => j.status === 'canceled') ? '已取消' : channel;
+  if (failed) status = jobs.length > 1 ? `${failed} 张失败` : '失败';
+  const info = [jobs.length > 1 && `${jobs.length} 张`, status, when].filter(Boolean).join(' · ');
+  return (
+    <li>
+      <button type="button" aria-current={current || undefined} title={prompt}
+        aria-label={`${prompt}，${info}${jobs.some(isActive) ? '，生成中' : ''}`} onClick={() => show({ job: first.id, index: 0 })}>
+        <span class="history-images" data-count={jobs.length}>
+          {jobs.map((job, i) => job.images.length
+            ? <Thumb key={job.id} image={images[i]} />
+            : <span key={job.id} class="thumb" data-busy={isActive(job) || undefined}><Icon name={isActive(job) ? 'draw' : job.status === 'failed' ? 'alert' : 'close'} /></span>)}
+        </span>
+        <span class="words"><span>{prompt}</span><small data-bad={!!failed || undefined}>{info}</small></span>
+      </button>
+    </li>
+  );
+});
+
 function History({ groups, current }: { groups: Map<string, Job[]>; current?: string }) {
   const { state, show, run, ask } = useReady();
   const [open, setOpen] = useState(true);
   // Keep partially completed batches intact when clearing past submissions.
   const finished = [...groups.values()].filter((jobs) => !jobs.some(isActive)).flat();
   async function clear() {
-    if (await ask({ title: '清空生成历史？', text: '只清除这里的记录。图片仍在素材库里。', ok: '清空' })) await run('delete_jobs', { ids: finished.map((j) => j.id) });
+    await ask({ title: '清空生成历史？', text: '只清除这里的记录。图片仍在素材库里。', ok: '清空', work: () => run('delete_jobs', { ids: finished.map((j) => j.id) }) });
   }
   return (
     <aside class="history" data-open={open || undefined} aria-label="生成历史">
@@ -35,27 +59,7 @@ function History({ groups, current }: { groups: Map<string, Job[]>; current?: st
       </header>
       {!state.jobs.length && <p class="note">暂无生成历史</p>}
       <ul>
-        {[...groups].map(([id, jobs]) => {
-          const first = jobs[0];
-          const failed = jobs.filter((j) => j.status === 'failed').length;
-          const channel = first.provider && jobs.every((j) => j.provider === first.provider) && CHANNEL[first.provider];
-          let status = jobs.every((j) => j.status === 'canceled') ? '已取消' : channel;
-          if (failed) status = jobs.length > 1 ? `${failed} 张失败` : '失败';
-          const info = [jobs.length > 1 && `${jobs.length} 张`, status, ago(first.createdAt)].filter(Boolean).join(' · ');
-          return (
-            <li key={id}>
-              <button type="button" aria-current={id === current || undefined} title={first.request.prompt}
-                aria-label={`${first.request.prompt}，${info}${jobs.some(isActive) ? '，生成中' : ''}`} onClick={() => show({ job: first.id, index: 0 })}>
-                <span class="history-images" data-count={jobs.length}>
-                  {jobs.map((job) => job.images.length
-                    ? <Thumb key={job.id} image={state.images[job.images[0]]} />
-                    : <span key={job.id} class="thumb" data-busy={isActive(job) || undefined}><Icon name={isActive(job) ? 'draw' : job.status === 'failed' ? 'alert' : 'close'} /></span>)}
-                </span>
-                <span class="words"><span>{first.request.prompt}</span><small data-bad={!!failed || undefined}>{info}</small></span>
-              </button>
-            </li>
-          );
-        })}
+        {[...groups].map(([id, jobs]) => <Entry key={id} jobs={jobs} images={jobs.map((j) => state.images[j.images[0]])} when={ago(jobs[0].createdAt)} current={id === current} show={show} />)}
       </ul>
     </aside>
   );
@@ -65,7 +69,7 @@ export function Workbench() {
   const app = useReady();
   const { state, shown } = app;
   const bench = useRef<HTMLDivElement>(null);
-  const groups = historyOf(state.jobs);
+  const groups = useMemo(() => historyOf(state.jobs), [state.jobs]);
   const chosen = shown && 'job' in shown ? state.jobs.find((j) => j.id === shown.job) : undefined;
   // Nothing chosen yet, or the job is no longer listed: the newest one.
   const job = shown && 'image' in shown ? undefined : chosen ?? state.jobs[0];
@@ -75,7 +79,7 @@ export function Workbench() {
   const overview = batch && batch.length > 1 && !detail ? batch : undefined;
   const index = chosen && shown && 'index' in shown ? Math.min(shown.index, Math.max(0, chosen.images.length - 1)) : 0;
   const image = shown && 'image' in shown ? shown.image : !overview && job ? state.images[job.images[index]] : undefined;
-  const drop = useDrop(async (files) => app.addReferences(await app.upload(files)));
+  const drop = useDrop((files) => void app.upload(files).then(app.addReferences));
   // In a narrow sidebar the form sits below the canvas. Bring a new submission into view.
   useEffect(() => bench.current?.scrollTo({ top: 0 }), [current]);
   return (

@@ -3,22 +3,23 @@ import { useEffect, useState } from 'preact/hooks';
 import type { Channel, ChannelView, SavedPrompt, SettingsPatch } from '../studio/types.js';
 import { ago, useReady } from './app.js';
 import { Library } from './library.js';
-import { Button, Choice, Empty, Status, Switch } from './parts.js';
+import { Button, Choice, Empty, Status, Submit, Switch, useWorking } from './parts.js';
 import { UpdateSection } from './update.js';
 
 function Prompt({ prompt }: { prompt: SavedPrompt }) {
   const app = useReady();
   const [edit, setEdit] = useState<{ title: string; text: string } | null>(null);
+  const [saving, track] = useWorking();
   if (edit) {
     return (
       <li>
         <form onSubmit={(e) => {
           e.preventDefault();
-          void app.run('save_prompt', { id: prompt.id, ...edit, aspectRatio: prompt.aspectRatio }, '已保存').then((ok) => ok && setEdit(null));
+          track(app.run('save_prompt', { id: prompt.id, ...edit, aspectRatio: prompt.aspectRatio }, '已保存').then((ok) => ok && setEdit(null)));
         }}>
           <input aria-label="标题" placeholder="标题（可以不填）" maxLength={60} value={edit.title} onInput={(e) => setEdit({ ...edit, title: e.currentTarget.value })} />
           <textarea aria-label="提示词" rows={6} maxLength={8000} value={edit.text} onInput={(e) => setEdit({ ...edit, text: e.currentTarget.value })} />
-          <div class="row"><button type="submit" class="button primary" disabled={!edit.text.trim()}>保存</button><Button onClick={() => setEdit(null)}>取消</Button></div>
+          <div class="row"><Submit busy={saving} disabled={!edit.text.trim()}>保存</Submit><Button onClick={() => setEdit(null)}>取消</Button></div>
         </form>
       </li>
     );
@@ -35,7 +36,7 @@ function Prompt({ prompt }: { prompt: SavedPrompt }) {
         }}>使用</Button>
         <Button icon="copy" label="复制" onClick={() => void app.copy(prompt.text)} />
         <Button icon="edit" label="编辑" onClick={() => setEdit({ title: prompt.title ?? '', text: prompt.text })} />
-        <Button icon="trash" label="删除" onClick={() => void app.ask({ title: '删除这条提示词？', text: prompt.title ?? prompt.text.slice(0, 60), ok: '删除', danger: true }).then((a) => a && app.run('delete_prompts', { ids: [prompt.id] }, '已删除'))} />
+        <Button icon="trash" label="删除" onClick={() => void app.ask({ title: '删除这条提示词？', text: prompt.title ?? prompt.text.slice(0, 60), ok: '删除', danger: true, work: () => app.run('delete_prompts', { ids: [prompt.id] }, '已删除') })} />
       </div>
     </li>
   );
@@ -61,12 +62,12 @@ function ChannelCard({ channel, enabled, onEnabled }: { channel: ChannelView; en
   const wait = state.channels.some((c) => c.busy);
   async function logout() {
     const target = id === 'gemini' ? 'Google 账号（包括 Gemini）' : 'ChatGPT 账号';
-    const confirmed = await ask({
+    await ask({
       title: `退出 ${channel.label} 登录？`,
       text: `仅退出工作室专用浏览器里的 ${target}。日常浏览器、另一渠道和已保存的图片不受影响。`,
       ok: '退出登录', danger: true,
+      work: () => run('logout', { provider: id }),
     });
-    if (confirmed) await run('logout', { provider: id });
   }
   const other = state.settings.allowFallback && state.channels.some((c) => c.id !== id && c.enabled && !c.cooldown && !c.needsConnection);
   return (
@@ -81,10 +82,10 @@ function ChannelCard({ channel, enabled, onEnabled }: { channel: ChannelView; en
       {channel.cooldown && <p class="note" data-warn>{channel.cooldown}。{other && '这段时间会先用另一个渠道。'}</p>}
       {channel.problem && <p class="note" data-bad>{channel.problem}</p>}
       <div class="row">
-        <Button icon="login" look={channel.login === 'logged_in' ? undefined : 'primary'} disabled={wait} onClick={() => void login(id)}>{channel.login === 'logged_in' ? '重新登录' : channel.login === 'captcha_required' ? '完成验证' : '登录'}</Button>
-        {!channel.needsConnection && <Button icon="again" disabled={wait} onClick={() => void run('check_login', { provider: id })}>{busy === 'checking' ? '正在检查…' : '检查状态'}</Button>}
-        {channel.login !== 'logged_out' && <Button icon="logout" look="plain" disabled={wait} onClick={() => void logout()}>退出登录</Button>}
-        {channel.cooldown && <Button onClick={() => void run('clear_cooldown', { provider: id }, '已解除，下次会先试这个渠道')}>额度已恢复</Button>}
+        <Button icon="login" look={channel.login === 'logged_in' ? undefined : 'primary'} busy={busy === 'login'} disabled={wait} onClick={() => login(id)}>{channel.login === 'logged_in' ? '重新登录' : channel.login === 'captcha_required' ? '完成验证' : '登录'}</Button>
+        {!channel.needsConnection && <Button icon="again" busy={busy === 'checking'} disabled={wait} onClick={() => run('check_login', { provider: id })}>{busy === 'checking' ? '正在检查…' : '检查状态'}</Button>}
+        {channel.login !== 'logged_out' && <Button icon="logout" look="plain" busy={busy === 'logout'} disabled={wait} onClick={() => void logout()}>退出登录</Button>}
+        {channel.cooldown && <Button onClick={() => run('clear_cooldown', { provider: id }, '已解除，下次会先试这个渠道')}>额度已恢复</Button>}
       </div>
     </li>
   );
@@ -153,17 +154,17 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
           <label for="wib-folder">图片保存位置{fixed('outputDir') || <small>留空时保存到：{settings.customOutputDir ? '「图片」里的 web-image-bridge 文件夹' : settings.outputDir}</small>}</label>
           <div class="row">
             <input id="wib-folder" class="wide" value={folder} placeholder="例如 D:\图片\AI 生图" spellcheck={false} onInput={(e) => change({ outputDir: e.currentTarget.value.trim() ? e.currentTarget.value : null })} />
-            <Button icon="folder" onClick={() => void app.run('open', { target: 'folder' })}>打开当前文件夹</Button>
+            <Button icon="folder" onClick={() => app.run('open', { target: 'folder' })}>打开当前文件夹</Button>
           </div>
         </div>
       </section>
       <UpdateSection />
       <footer class="save">
-        <Button look="primary" disabled={!dirty || saving || badTime} onClick={() => void save()}>{saving ? '正在保存…' : '保存设置'}</Button>
+        <Button look="primary" busy={saving} disabled={!dirty || badTime} onClick={save}>{saving ? '正在保存…' : '保存设置'}</Button>
         {dirty && <Button onClick={() => setPatch({})}>放弃修改</Button>}
         <span class="gap" />
         {onOpen && <Button icon="image" onClick={onOpen}>打开工作室</Button>}
-        {app.host.kind !== 'web' && <Button icon="open" onClick={() => void app.run('open', { target: 'studio' })}>在浏览器里打开</Button>}
+        {app.host.kind !== 'web' && <Button icon="open" onClick={() => app.run('open', { target: 'studio' })}>在浏览器里打开</Button>}
       </footer>
       {app.host.pageVersion && app.host.pageVersion !== app.state.version && (
         <p class="note" data-warn>这个页面是 {app.host.pageVersion} 版，电脑上的程序已是 {app.state.version} 版。在 Claude 的 Code 页新建会话，说「更新侧栏里的生图工作室」就能换成新版。</p>

@@ -28,8 +28,8 @@
 | 位置 | 怎么做 |
 |---|---|
 | 浏览器 | 菜单 →「打开生图工作室」 |
-| DeepSeek Harness 左侧栏 | 菜单 →「接入 AI 客户端」会装好插件，重启后左侧栏出现「生图工作室」。渠道设置也在「插件」页里 |
-| Claude 桌面版左侧栏 | 先「接入 AI 客户端」，完全退出 Claude 再打开。然后在 Code 页新建会话，说「把生图工作室放到侧栏」 |
+| DeepSeek Harness 左侧栏 | 安装时自动装好插件，重启后左侧栏出现「生图工作室」。渠道设置也在「插件」页里 |
+| Claude 桌面版左侧栏 | 安装时自动写好配置，最后会问你要不要放到侧栏：选「是」后在打开的 Claude 里按回车。也可以随时在 Code 页新建会话，说「把生图工作室放到侧栏」 |
 
 - Claude 的插件不能在左侧栏加入口，所以那里用的是一个固定在侧栏的**私有页面**，只有你自己能打开。它只调用你电脑上的 web-image-bridge，图片和提示词不会存进页面。第一次生图或改动内容时，Claude 会问是否允许，勾选「不再询问」后就不会再弹出。
 - 有新版本时，页面顶部会出现提示，点「更新」就会自动下载、编译并换上新版本，不影响登录、设置和图片。有图片正在生成时不能更新。「设置」→「版本更新」里也可以手动检查。
@@ -48,20 +48,21 @@
 | 生成图片 | 输入一句话直接生图 |
 | 登录账号 | 选择登录 ChatGPT、Gemini 或两个；只选一个时，以后优先用它 |
 | 提示词润色 | 开启或关闭，只对 AI 对话有效 |
-| 接入 AI 客户端 | 自动写入 Claude 桌面版、Claude Code、DeepSeek Harness 的配置（改动前会备份），并给 DeepSeek Harness 装上侧栏插件 |
+| 接入 AI 客户端 | 自动写入 Claude 桌面版、Claude Code、DeepSeek Harness 的配置（改动前会备份），并给 DeepSeek Harness 装上侧栏插件。插件被停用或安装目录移动过时会修好。客户端正在运行时，会问要不要现在重启 |
 | 检查登录状态 | 看两个平台是否还登录着、有没有在额度冷却 |
 | 更新到最新版 | 下载最新代码并重新编译，保留登录和设置 |
 | 重新安装 / 修复 | 出问题时先试这个 |
-| 卸载 | 断开客户端，清理本工具的配置备份、Skill、依赖和编译文件。未改动的安装目录连同源码移入回收站，保留图片。可选同时删除登录状态 |
+| 卸载 | 从所有客户端里移除（包括侧栏插件），删除配置备份、Skill、日志、快捷方式、依赖和编译文件。选「全部清除」还会删除登录状态、设置、素材库记录和收藏的提示词，选「保留」则留下这些。未改动的安装目录连同源码移入回收站，已生成的图片保留 |
 
 也可以用命令预先指定安装选项。
 
 ```powershell
 .\install.bat install --login all --polish on --connect claude,dsh --no-shortcut
-.\install.bat uninstall
+.\install.bat uninstall --yes
+.\install.bat uninstall --yes --keep-data
 ```
 
-`--login` 可选 `chatgpt`、`gemini`、`all`、`none`。`--polish` 可选 `on`、`off`。`--connect` 可用逗号分隔 `claude`、`claude-code`、`dsh`，跳过接入时单独传 `none`。显式命令失败或指定客户端未找到时返回非零退出码。选了登录仍需手动操作浏览器。
+`--login` 可选 `chatgpt`、`gemini`、`all`、`none`。`--polish` 可选 `on`、`off`。`--connect` 可用逗号分隔 `claude`、`claude-code`、`dsh`，跳过接入时单独传 `none`。不写时会接入检测到的全部客户端，并开启润色。安装可以重复运行，已有的登录和设置不变。显式命令失败或指定客户端未找到时返回非零退出码。选了登录仍需手动操作浏览器。`uninstall` 默认全部清除，加 `--keep-data` 保留登录状态、设置和素材库记录，加 `--yes` 不再询问。
 
 菜单直接改写已有配置文件前会在同目录保存 `.wib-backup`，配置相同时重复接入不会覆盖备份。卸载时会从当前配置中移除本工具，保留其他设置。断开成功后会清理对应的配置和 Skill 备份，移除空的 Skill 目录。配置无法解析时会保留原文件和备份并提示原因。
 
@@ -69,7 +70,9 @@
 
 从 0.5.7 起，卸载完成前会核对安装目录和发布版的文件清单及内容。原版 ZIP 解压目录或官方仓库的干净主分支会移入回收站。目录中有其他文件、改动过的源码、未推送的提交、其他本地分支或暂存的 Git 工作时，会保留该目录并显示路径。回收站不可用或目录被占用时，不会改用永久删除。命令行卸载时请从安装目录外运行。
 
-Claude Code 首次接入调用 `claude mcp add`，重新接入时保留现有本地 stdio 条目的 `env` 等设置。DeepSeek Harness 的手动条目和改过的安装标记块请自行维护。
+Claude Code 首次接入调用 `claude mcp add`，重新接入时保留现有本地 stdio 条目的 `env` 等设置。DeepSeek Harness 的手动条目和改过的安装标记块请自行维护。侧栏插件用 DeepSeek Harness 自带的 `dsh plugin` 命令安装，不需要它在 PATH 里。刚装好、还没打开过的 DeepSeek Harness 要先打开一次，安装程序会代为打开并等待。
+
+Claude 左侧栏里的页面由 Claude 保存，卸载程序删不掉它。可以让 Claude 取消固定并删除，卸载时会问你要不要这样做。
 
 安装、修复和更新会先在临时目录编译。编译失败或缺少 CLI、MCP 入口时保留旧 `dist`。已经更新的源码和依赖不会自动回滚，再更新一次就会接着完成。更新过程记录在 `%USERPROFILE%\.web-image-bridge\logs\update.log`（从工作室更新时）。
 
@@ -172,7 +175,7 @@ node dist\cli.js gen -p "把这张照片改成水彩风格" -r D:\pics\me.jpg -o
 - 提示 `spawn node ENOENT` 时，把 `node` 换成 `where.exe node` 查到的完整路径。
 - 生图需要 30 秒～4 分钟，客户端的工具超时要足够长。DeepSeek Harness 默认只有 60 秒，手动配置请参考 [templates/dsh_cordis.patch.yml](../templates/dsh_cordis.patch.yml)。
 - [templates/SKILL.md](../templates/SKILL.md) 是给 AI 看的使用说明，可以作为 Skill 添加。
-- DeepSeek Harness 的侧栏插件也可以手动装：「插件」→「添加插件」，填入安装目录里 `dsh-plugin` 文件夹的完整路径。
+- DeepSeek Harness 的侧栏插件会自动装好。自动安装失败时可以手动装：「插件」→「添加插件」，填入安装目录里 `dsh-plugin` 文件夹的完整路径。
 
 | 工具 | 参数 |
 |---|---|
@@ -236,9 +239,10 @@ node dist\cli.js gen -p "把这张照片改成水彩风格" -r D:\pics\me.jpg -o
 | 关闭了润色，AI 还是自己改写提示词 | 多半是这个客户端没有接入生图工具。只装 DeepSeek Harness 的侧栏插件时，对话里的 AI 没有工具可用，会自己找命令行来跑。选「接入 AI 客户端」，再重启客户端 |
 | DeepSeek Harness 对话里显示「图片无法预览」 | 图片已经保存，是 AI 写错了路径（盘符前多了 `/`）。接入后 AI 会直接使用结果里的 `markdown` |
 | 几张图几乎一样 | 换个说法，或写清楚想要的不同之处。同一段提示词、同一张参考图画出来本来就很像 |
-| DeepSeek Harness 左侧栏没有「生图工作室」 | 重启 DeepSeek Harness；仍没有时，再选一次「接入 AI 客户端」，按提示手动添加插件 |
+| DeepSeek Harness 左侧栏没有「生图工作室」 | 完全退出 DeepSeek Harness 再打开；仍没有时，再选一次「接入 AI 客户端」，它会检查并修好插件 |
 | 浏览器里的工作室显示「这个页面已经过期」 | 从菜单重新打开。页面地址只能用一次，不能收藏成书签 |
-| 移动了安装文件夹 | 在新位置运行 `install.bat`，重新「接入 AI 客户端」 |
+| 安装时提示 `destination path '$HOME\web-image-bridge;' already exists` | 旧版的安装命令只能在 PowerShell 里用，在「命令提示符」里会建出一个名字不对的文件夹。换用现在 [README](../README.md#一键部署) 里的命令，两种终端都能用，它会清理那个文件夹 |
+| 移动了安装文件夹 | 在新位置运行 `install.bat`，选「重新安装 / 修复」 |
 | 客户端提示工具超时 | 图片通常仍会保存，先看输出目录再重试 |
 | 一直用 Gemini 而不是 ChatGPT | 看结果里的 `fallbackReason`；想立即重试用 `-P chatgpt` |
 | 某个平台反复要求人机验证 | 先手动登录一次；仍出现时设置 `CHATGPT_VISIBILITY=offscreen`（或 `GEMINI_…`） |
@@ -257,7 +261,7 @@ npm run smoke:mcp
 npm run smoke:browser
 ```
 
-`npm test` 使用模拟对象和临时文件。`smoke:mcp` 验证标准输入输出协议和参数校验。`smoke:browser` 需要已安装的 Chromium 系浏览器，在临时独立资料中访问本地模拟页面，验证并发、自动切换、下载、缩略图、工作室和关停。它不会向真实平台提交生成请求。要检查实际账号登录状态，单独运行 `npm run smoke:mcp -- --auth`。
+`npm test` 使用模拟对象和临时文件。`smoke:mcp` 验证标准输入输出协议和参数校验。`smoke:browser` 需要已安装的 Chromium 系浏览器，在临时独立资料中访问本地模拟页面，验证并发、自动切换、下载、缩略图、工作室、按钮的加载动画和关停。它不会向真实平台提交生成请求。要检查实际账号登录状态，单独运行 `npm run smoke:mcp -- --auth`。
 
 发布时先更新版本号，把新增文件加入 Git，再运行 `node scripts/stamp-release.mjs` 并一并提交 `scripts/release.sha256`。脚本按 Git 跟踪的文件计算发布目录摘要。卸载时如有文件新增、缺少或内容变化，整个源码目录都会保留。
 

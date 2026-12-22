@@ -1,36 +1,74 @@
 /** The image library: search, filters, details, several images at once. */
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { Channel, ImageView, LibraryPage, LibraryQuery } from '../studio/types.js';
-import { ago, CHANNEL, fileSize, MAX_REFERENCES, useApp, useReady } from './app.js';
-import { Button, Choice, Dialog, Empty, FileButton, Icon, Thumb, useDrop } from './parts.js';
+import { ago, CHANNEL, fileSize, keepAll, MAX_REFERENCES, useApp, useDraft, useReady } from './app.js';
+import type { Host } from './host.js';
+import { Button, Choice, Dialog, Empty, FileButton, Icon, memo, Spinner, Submit, Thumb, useDrop, useWorking } from './parts.js';
 
 const PAGE = 90;
+/** The service gives at most this many at once. */
+const MOST = 200;
+
+interface Loaded extends LibraryPage {
+  key: string;
+  rev: string;
+  scroll?: number;
+}
+/** What each search showed last. Coming back to it shows that at once, and asks again only when the library has changed. */
+const remembered = new WeakMap<Host, Map<string, Loaded>>();
+function memoryOf(host: Host): Map<string, Loaded> {
+  if (!remembered.has(host)) remembered.set(host, new Map());
+  return remembered.get(host)!;
+}
 
 function useLibrary(query: LibraryQuery) {
   const { host, state, fail } = useReady();
+  const { libraryRev: rev } = state;
+  const memory = memoryOf(host);
   const key = JSON.stringify(query);
-  const [result, setResult] = useState<(LibraryPage & { key: string }) | null>(null);
-  const [size, setSize] = useState(PAGE);
-  useEffect(() => setSize(PAGE), [key]);
+  const [result, setResult] = useState<Loaded | undefined>();
+  const [wanted, setWanted] = useState({ key, size: 0 });
+  const [loading, setLoading] = useState(false);
+  const known = memory.get(key);
+  const size = Math.max(PAGE, wanted.key === key ? wanted.size : 0, known?.items.length ?? 0);
   useEffect(() => {
+    const complete = (l: Loaded | undefined) => l?.rev === rev && l.items.length >= Math.min(size, l.total);
+    if (complete(memory.get(key))) return setLoading(false);
     let gone = false;
     const load = async () => {
-      const items: ImageView[] = [];
+      const old = memory.get(key);
+      // More of the same list: only what is missing.
+      const items = old?.rev === rev ? [...old.items] : [];
       let page: LibraryPage;
       do {
-        page = await host.call('list_images', { ...query, offset: items.length, limit: PAGE });
+        page = await host.call('list_images', { ...query, offset: items.length, limit: Math.min(MOST, size - items.length) });
         items.push(...page.items);
       } while (!gone && page.items.length && items.length < Math.min(size, page.total));
-      if (!gone) setResult({ ...page, items, key });
+      if (gone) return;
+      const next = { ...page, items: keepAll(old?.items ?? [], items), key, rev, scroll: old?.scroll };
+      memory.delete(key);
+      memory.set(key, next);
+      if (memory.size > 12) memory.delete(memory.keys().next().value!);
+      setResult(next);
+      setLoading(false);
     };
+    setLoading(true);
     // A short pause: the search text is still being typed.
-    const timer = setTimeout(() => void load().catch((e) => gone || fail(e)), result && result.key !== key ? 250 : 0);
+    const timer = setTimeout(() => void load().catch((e) => {
+      if (gone) return;
+      setLoading(false);
+      fail(e);
+    }), result && result.key !== key ? 250 : 0);
     return () => {
       gone = true;
       clearTimeout(timer);
     };
-  }, [key, size, state.libraryRev]);
-  return { ...result, items: result?.items ?? [], total: result?.total ?? 0, ready: !!result, more: () => setSize((s) => s + PAGE) };
+  }, [key, size, rev]);
+  const shown = known ?? result;
+  return {
+    items: shown?.items ?? [], total: shown?.total ?? 0, tags: shown?.tags ?? [], ready: !!shown, loading, known,
+    more: () => setWanted({ key, size: (shown?.items.length ?? 0) + PAGE }),
+  };
 }
 
 /** Reports when the end of the list comes into view. */
@@ -43,25 +81,35 @@ function End({ onSeen }: { onSeen: () => void }) {
     observer.observe(ref.current!);
     return () => observer.disconnect();
   }, []);
-  return <div class="end" ref={ref}>正在加载更多…</div>;
+  return <div class="end" ref={ref}><Spinner />正在加载更多…</div>;
 }
 
+const Cell = memo(function Cell({ image, chosen, pressed, onClick }: { image: ImageView; chosen: boolean; pressed: boolean; onClick: (i: ImageView, e: MouseEvent) => void }) {
+  return (
+    <li data-chosen={chosen || undefined}>
+      <button type="button" class="cell" aria-pressed={pressed} title={image.prompt ?? image.name} onClick={(e) => onClick(image, e)}>
+        <Thumb image={image} />
+        <span class="name">{image.name}</span>
+      </button>
+      {chosen && <span class="mark"><Icon name="check" size={14} /></span>}
+      {image.favorite && <span class="fav"><Icon name="star" size={14} filled /></span>}
+    </li>
+  );
+});
+
 function Grid({ items, chosen, current, onClick }: { items: ImageView[]; chosen?: ReadonlySet<string>; current?: string; onClick: (i: ImageView, e: MouseEvent) => void }) {
+  const latest = useRef(onClick);
+  latest.current = onClick;
+  const click = useCallback((i: ImageView, e: MouseEvent) => latest.current(i, e), []);
   return (
     <ul class="grid">
-      {items.map((i) => (
-        <li key={i.id} data-chosen={chosen?.has(i.id) || undefined}>
-          <button type="button" class="cell" aria-pressed={chosen?.size ? chosen.has(i.id) : i.id === current} title={i.prompt ?? i.name} onClick={(e) => onClick(i, e)}>
-            <Thumb image={i} />
-            <span class="name">{i.name}</span>
-          </button>
-          {chosen?.has(i.id) && <span class="mark"><Icon name="check" size={14} /></span>}
-          {i.favorite && <span class="fav"><Icon name="star" size={14} filled /></span>}
-        </li>
-      ))}
+      {items.map((i) => <Cell key={i.id} image={i} chosen={!!chosen?.has(i.id)} pressed={chosen?.size ? chosen.has(i.id) : i.id === current} onClick={click} />)}
     </ul>
   );
 }
+
+/** In place of the pictures while the first of them are on their way. */
+const Placeholders = () => <ul class="grid" aria-hidden="true">{Array.from({ length: 12 }, (_, i) => <li key={i}><span class="cell"><span class="thumb" data-wait /></span></li>)}</ul>;
 
 function Tags({ image }: { image: ImageView }) {
   const { update } = useApp();
@@ -119,7 +167,7 @@ function Details({ image, onClose, onOther }: { image: ImageView; onClose: () =>
       <div class="row icons">
         <Button icon="star" filled={image.favorite} pressed={!!image.favorite} label={image.favorite ? '取消收藏' : '收藏'} onClick={() => void app.update([image], { favorite: !image.favorite })} />
         {app.host.download && !image.missing && <a class="button round" href={app.host.download(image)} download title="下载" aria-label="下载"><Icon name="download" /></a>}
-        <Button icon="folder" label="打开所在文件夹" onClick={() => void app.run('open', { target: 'image', id: image.id })} />
+        <Button icon="folder" label="打开所在文件夹" onClick={() => app.run('open', { target: 'image', id: image.id })} />
         <Button icon="copy" label="复制文件路径" onClick={() => void app.copy(image.path)} />
         <Button icon="trash" label="删除" onClick={() => void app.remove([image]).then((gone) => gone && onClose())} />
       </div>
@@ -127,7 +175,7 @@ function Details({ image, onClose, onOther }: { image: ImageView; onClose: () =>
         <section>
           <div class="field-head"><h3>提示词</h3>
             <Button look="plain" onClick={() => void app.copy(prompt)}>复制</Button>
-            <Button look="plain" onClick={() => void app.reuse({ ...image, prompt })}>沿用</Button>
+            <Button look="plain" onClick={() => app.reuse({ ...image, prompt })}>沿用</Button>
           </div>
           <p class="quote long">{prompt}</p>
         </section>
@@ -151,7 +199,11 @@ export function Library({ favorites }: { favorites?: boolean }) {
   const app = useReady();
   const [query, setQuery] = useState<LibraryQuery>({ filter: favorites ? 'favorite' : 'all', sort: 'newest' });
   const change = (patch: LibraryQuery) => setQuery((q) => ({ ...q, ...patch }));
-  const { items, total, tags = [], ready, more } = useLibrary(query);
+  const { items, total, tags, ready, loading, known, more } = useLibrary(query);
+  const list = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (known?.scroll) list.current!.scrollTop = known.scroll;
+  }, []);
   const [chosen, setChosen] = useState<ReadonlySet<string>>(new Set());
   const [several, setSeveral] = useState(false);
   const [open, setOpen] = useState<ImageView | null>(null);
@@ -159,7 +211,7 @@ export function Library({ favorites }: { favorites?: boolean }) {
   const last = useRef<string | null>(null);
   const picked = items.filter((i) => chosen.has(i.id));
   const shown = open && (items.find((i) => i.id === open.id) ?? open);
-  const drop = useDrop((files) => void add(files));
+  const drop = useDrop(add);
 
   async function add(files: File[]) {
     const added = await app.upload(files);
@@ -190,7 +242,7 @@ export function Library({ favorites }: { favorites?: boolean }) {
     <div class="library" {...drop}>
       <div class="browse">
         <div class="bar">
-          <label class="search"><Icon name="search" /><input type="search" aria-label="搜索素材" placeholder="搜索名称、提示词、标签" value={query.query ?? ''} onInput={(e) => change({ query: e.currentTarget.value || undefined })} /></label>
+          <label class="search" data-busy={(loading && ready) || undefined}>{loading && ready ? <Spinner /> : <Icon name="search" />}<input type="search" aria-label="搜索素材" placeholder="搜索名称、提示词、标签" value={query.query ?? ''} onInput={(e) => change({ query: e.currentTarget.value || undefined })} /></label>
           {!favorites && <Choice<Filter> name="来源" value={query.filter ?? 'all'} options={[['all', '全部'], ['generated', '生成'], ['imported', '导入'], ['favorite', '收藏']]} onChange={(filter) => change({ filter })} />}
           <select aria-label="渠道" value={query.provider ?? ''} onChange={(e) => change({ provider: (e.currentTarget.value || undefined) as Channel | undefined })}>
             <option value="">所有渠道</option><option value="chatgpt">ChatGPT</option><option value="gemini">Gemini</option>
@@ -200,8 +252,8 @@ export function Library({ favorites }: { favorites?: boolean }) {
           </select>
           <span class="gap" />
           <Button icon="check" pressed={several} onClick={() => (several ? leave() : (setSeveral(true), setOpen(null)))}>多选</Button>
-          {!favorites && <Button icon="folder" onClick={() => void scan()} label="把输出文件夹里还没收录的图片加进来">扫描文件夹</Button>}
-          {!favorites && <FileButton look="primary" onFiles={(f) => void add(f)}>导入图片</FileButton>}
+          {!favorites && <Button icon="folder" onClick={scan} label="把输出文件夹里还没收录的图片加进来">扫描文件夹</Button>}
+          {!favorites && <FileButton look="primary" onFiles={add}>导入图片</FileButton>}
         </div>
         {tags.length > 0 && (
           <div class="tags filter" role="group" aria-label="标签">
@@ -213,7 +265,7 @@ export function Library({ favorites }: { favorites?: boolean }) {
             <strong>已选 {picked.length} 张</strong>
             <Button look="plain" onClick={() => setChosen(new Set(items.map((i) => i.id)))}>全选</Button>
             <span class="gap" />
-            <Button icon="star" disabled={!picked.length} onClick={() => void app.update(picked, { favorite: !picked.every((i) => i.favorite) }).then(leave)}>{picked.length && picked.every((i) => i.favorite) ? '取消收藏' : '收藏'}</Button>
+            <Button icon="star" disabled={!picked.length} onClick={() => app.update(picked, { favorite: !picked.every((i) => i.favorite) }).then(leave)}>{picked.length && picked.every((i) => i.favorite) ? '取消收藏' : '收藏'}</Button>
             <Button icon="tag" disabled={!picked.length} onClick={() => setTagging(true)}>加标签</Button>
             <Button icon="reference" disabled={!picked.length} onClick={() => {
               app.addReferences(picked);
@@ -223,7 +275,8 @@ export function Library({ favorites }: { favorites?: boolean }) {
             <Button icon="close" label="退出多选" look="plain" onClick={leave} />
           </div>
         )}
-        <div class="scroll">
+        <div class="scroll" ref={list} onScroll={(e) => known && (known.scroll = e.currentTarget.scrollTop)}>
+          {!ready && <Placeholders />}
           {items.length > 0 && <Grid items={items} chosen={several ? chosen : undefined} current={shown?.id} onClick={click} />}
           {items.length > 0 && items.length < total && <End onSeen={more} key={items.length} />}
           {ready && !items.length && (filtered
@@ -247,15 +300,16 @@ export function Library({ favorites }: { favorites?: boolean }) {
 function TagDialog({ images, onClose }: { images: ImageView[]; onClose: (done: boolean) => void }) {
   const { update } = useApp();
   const [text, setText] = useState('');
+  const [saving, track] = useWorking();
   const tags = [...new Set(text.split(/[,，、\s]+/).filter(Boolean).map((t) => t.slice(0, 30)))];
   return (
     <Dialog title={`给 ${images.length} 张图片加标签`} onClose={() => onClose(false)}>
       <form onSubmit={(e) => {
         e.preventDefault();
-        if (tags.length) void update(images, { addTags: tags }, '标签已添加').then(onClose);
+        if (tags.length) track(update(images, { addTags: tags }, '标签已添加').then(onClose));
       }}>
         <input autofocus aria-label="标签" placeholder="多个标签用逗号或空格分开" value={text} onInput={(e) => setText(e.currentTarget.value)} />
-        <footer><Button onClick={() => onClose(false)}>取消</Button><button type="submit" class="button primary" disabled={!tags.length}>添加</button></footer>
+        <footer><Button onClick={() => onClose(false)}>取消</Button><Submit busy={saving} disabled={!tags.length}>添加</Submit></footer>
       </form>
     </Dialog>
   );
@@ -263,7 +317,8 @@ function TagDialog({ images, onClose }: { images: ImageView[]; onClose: (done: b
 
 /** Choose reference images from the library. */
 export function Picker() {
-  const { draft, addReferences, setPicking } = useReady();
+  const { addReferences, setPicking } = useReady();
+  const draft = useDraft();
   const [query, setQuery] = useState<LibraryQuery>({});
   const { items, total, ready, more } = useLibrary(query);
   const [chosen, setChosen] = useState<ReadonlyMap<string, ImageView>>(new Map());
@@ -272,6 +327,7 @@ export function Picker() {
     <Dialog title="从素材库选择参考图" wide onClose={() => setPicking(false)}>
       <label class="search"><Icon name="search" /><input type="search" aria-label="搜索素材" placeholder="搜索名称、提示词、标签" value={query.query ?? ''} onInput={(e) => setQuery({ query: e.currentTarget.value || undefined })} /></label>
       <div class="scroll">
+        {!ready && <Placeholders />}
         <Grid items={items} chosen={new Set(chosen.keys())} onClick={(i) => {
           const next = new Map(chosen);
           if (!next.delete(i.id) && next.size < free) next.set(i.id, i);

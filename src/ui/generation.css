@@ -68,18 +68,21 @@
   animation: sheen 4.5s ease-in-out var(--delay) infinite;
 }
 .drawing > * { position: relative; z-index: 1; }
+/* Each glint is an element of its own: moved by the graphics card, without drawing the tile again. */
 .sparkles {
+  position: relative;
   width: clamp(24px, 20cqmin, 64px);
-  fill: currentColor;
-  filter: drop-shadow(0 0 12px var(--raised));
+  aspect-ratio: 1;
 }
-.sparkles path {
-  transform-box: fill-box;
-  transform-origin: center;
+.sparkles svg {
+  position: absolute;
+  inset: 17% auto auto 4%;
+  width: 78%;
+  fill: currentColor;
   animation: glint 2.8s ease-in-out var(--delay) infinite;
 }
-.sparkles path:nth-child(2) { animation-delay: calc(var(--delay) - 0.6s); }
-.sparkles path:nth-child(3) { animation-delay: calc(var(--delay) - 1.2s); }
+.sparkles svg:nth-child(2) { inset: 2% auto auto 54%; width: 42%; animation-delay: calc(var(--delay) - 0.6s); }
+.sparkles svg:nth-child(3) { inset: 66% auto auto 68%; width: 26%; animation-delay: calc(var(--delay) - 1.2s); }
 @keyframes drift {
   from { transform: translate(-14%, -9%) rotate(-8deg); }
   to { transform: translate(14%, 9%) rotate(8deg); }

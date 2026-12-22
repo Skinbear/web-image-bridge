@@ -1,8 +1,8 @@
 /** Small building blocks. */
-import type { ComponentChildren } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { Component, h, type ComponentChildren, type FunctionComponent } from 'preact';
+import { useContext, useEffect, useRef, useState } from 'preact/hooks';
 import type { ChannelView, ImageSize, ImageView } from '../studio/types.js';
-import { ago, useApp } from './app.js';
+import { ago, HostContext, useApp } from './app.js';
 
 const ICONS = {
   library: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
@@ -45,6 +45,36 @@ export function Icon({ name, size = 18, filled }: { name: IconName; size?: numbe
   );
 }
 
+const same = (a: unknown, b: unknown) => a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]));
+/** Draws the part again only when something it was given has changed (lists: one of their members). */
+export function memo<P extends object>(part: FunctionComponent<P>): FunctionComponent<P> {
+  return class extends Component<P> {
+    override shouldComponentUpdate(next: P) {
+      const names = new Set([...Object.keys(this.props), ...Object.keys(next)]) as Set<keyof P>;
+      return [...names].some((name) => !same((this.props as P)[name], next[name]));
+    }
+    render() {
+      return h(part, this.props as P);
+    }
+  } as unknown as FunctionComponent<P>;
+}
+
+/** Shorter than this, a sign of work is only a flicker. */
+const WORKING_MS = 500;
+/** true while the last promise given to the function is not settled. */
+export function useWorking(): [boolean, (work: unknown) => void] {
+  const [working, setWorking] = useState(false);
+  const last = useRef<unknown>(null);
+  return [working, (work) => {
+    if (!(work instanceof Promise)) return;
+    last.current = work;
+    setWorking(true);
+    void Promise.allSettled([work, new Promise((resolve) => setTimeout(resolve, WORKING_MS))]).then(() => last.current === work && setWorking(false));
+  }];
+}
+
+export const Spinner = () => <span class="spinner small" aria-hidden="true" />;
+
 interface ButtonProps {
   icon?: IconName;
   /** An icon alone needs a name: shown as tooltip and read aloud. */
@@ -54,14 +84,29 @@ interface ButtonProps {
   pressed?: boolean;
   disabled?: boolean;
   filled?: boolean;
+  /** Its work goes on, for example in the service. */
+  busy?: boolean;
   class?: string;
-  onClick: (e: MouseEvent) => void;
+  /** The button shows that it is working until a promise it gets back is settled. */
+  onClick: (e: MouseEvent) => unknown;
 }
-export function Button({ icon, label, children, look, pressed, disabled, filled, onClick, ...rest }: ButtonProps) {
+export function Button({ icon, label, children, look, pressed, disabled, filled, busy, onClick, ...rest }: ButtonProps) {
+  const [working, track] = useWorking();
+  const active = busy || working;
   return (
-    <button type="button" class={`button ${look ?? ''} ${children ? '' : 'round'} ${rest.class ?? ''}`} title={label} aria-label={label} aria-pressed={pressed} disabled={disabled} onClick={onClick}>
-      {icon && <Icon name={icon} filled={filled} />}
+    <button type="button" class={`button ${look ?? ''} ${children ? '' : 'round'} ${rest.class ?? ''}`} title={label} aria-label={label} aria-pressed={pressed}
+      aria-busy={active || undefined} disabled={(disabled && !active) || undefined} aria-disabled={active || undefined} onClick={(e) => active || track(onClick(e))}>
+      {active && icon !== 'again' ? <Spinner /> : icon && <Icon name={icon} filled={filled} />}
       {children}
+    </button>
+  );
+}
+
+/** Sends a form. */
+export function Submit({ icon, busy, disabled, children }: { icon?: IconName; busy?: boolean; disabled?: boolean; children: ComponentChildren }) {
+  return (
+    <button type="submit" class="button primary" aria-busy={busy || undefined} disabled={disabled || busy}>
+      {busy ? <Spinner /> : icon && <Icon name={icon} />}{children}
     </button>
   );
 }
@@ -96,7 +141,7 @@ export function Switch({ checked, disabled, onChange, children, note }: {
 
 /** Address of an image: at once over HTTP, after a while in Claude. null = not available. */
 export function useImage(image: ImageView | undefined, size: ImageSize): string | null | undefined {
-  const { host } = useApp();
+  const host = useContext(HostContext);
   const source = image && !image.missing ? host.image(image, size) : null;
   const [loaded, setLoaded] = useState<{ source: unknown; url: string | null }>();
   useEffect(() => {
@@ -111,17 +156,31 @@ export function useImage(image: ImageView | undefined, size: ImageSize): string 
   return loaded?.source === source ? loaded.url : undefined;
 }
 
+/** The service makes small copies in the background. Until then an address answers "later". */
+const AGAIN_MS = [300, 300, 400, 500, 700, 1000, 1500, 2500, 5000, 10_000, 20_000, 40_000, 60_000];
+
 /** Fills its box. The box keeps its size while the picture is on its way. */
-export function Thumb({ image, contain }: { image?: ImageView; contain?: boolean }) {
+export const Thumb = memo(function Thumb({ image, contain }: { image?: ImageView; contain?: boolean }) {
   const url = useImage(image, 'thumb');
-  const [broken, setBroken] = useState<string | null>(null);
-  const ok = url && broken !== url;
+  const [tried, setTried] = useState<{ url: string; failed: number; waiting: boolean }>();
+  const [ready, setReady] = useState<string>();
+  const now = url && tried?.url === url ? tried : undefined;
+  const lost = url === null || (now && now.failed > AGAIN_MS.length);
+  const failed = now?.failed ?? 0;
+  useEffect(() => {
+    if (!now?.waiting || lost) return;
+    const timer = setTimeout(() => setTried({ ...now, waiting: false }), AGAIN_MS[failed - 1]);
+    return () => clearTimeout(timer);
+  }, [now]);
   return (
-    <span class="thumb" data-contain={contain || undefined} data-wait={url === undefined || undefined}>
-      {ok ? <img src={url} alt="" loading="lazy" decoding="async" draggable={false} onError={() => setBroken(url)} /> : url === undefined ? null : <Icon name={image?.missing ? 'alert' : 'image'} />}
+    <span class="thumb" data-contain={contain || undefined} data-wait={(!lost && ready !== url) || undefined}>
+      {lost ? <Icon name={image?.missing ? 'alert' : 'image'} />
+        : url && !now?.waiting && <img src={failed ? `${url}&try=${failed}` : url} alt="" loading="lazy" decoding="async" draggable={false} onLoad={() => setReady(url)}
+          // Only the service can do better the next time. A picture that is part of the page cannot.
+          onError={() => setTried({ url, failed: /^(data|blob):/.test(url) ? Infinity : failed + 1, waiting: true })} />}
     </span>
   );
-}
+});
 
 export function Empty({ icon, title, children }: { icon: IconName; title: string; children?: ComponentChildren }) {
   return (
@@ -155,24 +214,35 @@ export function Dialog({ title, onClose, children, wide }: { title: string; onCl
 }
 
 export function QuestionDialog() {
-  const { question } = useApp();
+  const question = useApp().values.question.use();
   const [option, setOption] = useState(false);
-  useEffect(() => setOption(false), [question]);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setOption(false);
+    setBusy(false);
+  }, [question]);
   if (!question) return null;
+  const cancel = () => busy || question.answer(null);
+  async function agree() {
+    setBusy(true);
+    await question!.work?.({ option });
+    question!.answer({ option });
+  }
   return (
-    <Dialog title={question.title} onClose={() => question.answer(null)}>
+    <Dialog title={question.title} onClose={cancel}>
       {question.text && !option && <p>{question.text}</p>}
-      {question.option && <label class="check"><input type="checkbox" checked={option} onChange={(e) => setOption(e.currentTarget.checked)} />{question.option}</label>}
+      {question.option && <label class="check"><input type="checkbox" checked={option} disabled={busy} onChange={(e) => setOption(e.currentTarget.checked)} />{question.option}</label>}
       <footer>
-        <Button onClick={() => question.answer(null)}>取消</Button>
-        <Button look={question.danger && !option ? 'danger' : 'primary'} onClick={() => question.answer({ option })}>{option ? '移除' : question.ok}</Button>
+        <Button disabled={busy} onClick={cancel}>取消</Button>
+        <Button look={question.danger && !option ? 'danger' : 'primary'} busy={busy} onClick={() => void agree()}>{option ? '移除' : question.ok}</Button>
       </footer>
     </Dialog>
   );
 }
 
 export function Toasts() {
-  const { toasts, closeToast } = useApp();
+  const { values, closeToast } = useApp();
+  const toasts = values.toasts.use();
   return (
     <div class="toasts" role="status" aria-live="polite">
       {toasts.map((t) => (
@@ -206,19 +276,20 @@ export function channelStatus(c: ChannelView): { tone: 'ok' | 'warn' | 'bad' | '
 
 export function Status({ channel, time }: { channel: ChannelView; time?: boolean }) {
   const { tone, text } = channelStatus(channel);
-  return <span class="status" data-tone={tone}>{text}{time && channel.checkedAt && !channel.busy ? <small> · {ago(channel.checkedAt)}</small> : null}</span>;
+  return <span class="status" data-tone={tone} data-busy={!!channel.busy || undefined}>{text}{time && channel.checkedAt && !channel.busy ? <small> · {ago(channel.checkedAt)}</small> : null}</span>;
 }
 
 /** A hidden file field behind a normal button. */
-export function FileButton({ children, icon = 'upload', look, onFiles }: { children: ComponentChildren; icon?: IconName; look?: 'primary'; onFiles: (files: File[]) => void }) {
+export function FileButton({ children, icon = 'upload', look, onFiles }: { children: ComponentChildren; icon?: IconName; look?: 'primary'; onFiles: (files: File[]) => unknown }) {
   const input = useRef<HTMLInputElement>(null);
+  const [working, track] = useWorking();
   return (
     <>
-      <Button icon={icon} look={look} onClick={() => input.current!.click()}>{children}</Button>
+      <Button icon={icon} look={look} busy={working} onClick={() => input.current!.click()}>{children}</Button>
       <input ref={input} type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" multiple hidden onChange={(e) => {
         const files = [...(e.currentTarget.files ?? [])];
         e.currentTarget.value = '';
-        onFiles(files);
+        if (files.length) track(onFiles(files));
       }} />
     </>
   );

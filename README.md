@@ -75,42 +75,34 @@ flowchart LR
 
 ## 一键部署
 
-打开 PowerShell（按 <kbd>Win</kbd> + <kbd>X</kbd>，选「终端」或「Windows PowerShell」），粘贴这一行，回车：
+打开终端（按 <kbd>Win</kbd> + <kbd>X</kbd>，选「终端」或「Windows PowerShell」，用「命令提示符」也行），粘贴这一行，回车：
 
 ```powershell
-git clone https://github.com/Skinbear/web-image-bridge.git "$HOME\web-image-bridge"; & "$HOME\web-image-bridge\install.bat" install
+cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Git.Git --source winget) & set PATH=%PATH%;%ProgramFiles%\Git\cmd& (if exist web-image-bridge\.git (git -C web-image-bridge pull --ff-only) else git clone https://github.com/Skinbear/web-image-bridge.git) & web-image-bridge\install.bat install"
 ```
 
-不用手动下载和解压。接下来按中文提示走完五步：
+只有登录账号需要你动手，其他都会自动完成：
 
 | 步骤 | 会发生什么 |
 |:---:|---|
-| **1** | 检查环境。没有 Node.js 时，会先问你要不要自动安装 |
+| **1** | 检查环境。没有 Git 或 Node.js 时自动安装，Windows 弹窗询问时选「是」 |
 | **2** | 安装依赖并编译 |
-| **3** | 选择要不要开启提示词润色 |
+| **3** | 接入检测到的 Claude 桌面版、Claude Code 和 DeepSeek Harness，给 DeepSeek Harness 装好侧栏插件，在桌面放一个「管理菜单」快捷方式 |
 | **4** | 弹出浏览器，登录 ChatGPT、Gemini 或两个都登录。**登录完把浏览器窗口关掉**，安装会自动继续 |
-| **5** | 接入检测到的 AI 客户端，并在桌面放一个「管理菜单」快捷方式 |
+
+正在运行的客户端要重启才会生效，安装程序会问你要不要现在重启。
+
+> [!TIP]
+> 这行命令可以放心重复运行：已经装过就更新并修复，登录和图片都会保留。后来才装上 Claude 或 DeepSeek Harness，再运行一次就会接好。
 
 > [!NOTE]
-> 需要 [Git](https://git-scm.com)，Edge、Chrome 或 Brave 浏览器，以及一个能在网页上生图的 ChatGPT 或 Google 账号。
-
-<details>
-<summary><b>提示「无法识别 git」</b></summary>
-<br>
-
-先运行下面这行装上 Git，然后**关掉终端重新打开**，再运行上面的部署命令。
-
-```powershell
-winget install --id Git.Git -e --source winget
-```
-
-</details>
+> 需要 Edge、Chrome 或 Brave 浏览器，以及一个能在网页上生图的 ChatGPT 或 Google 账号。
 
 <details>
 <summary><b>想装到别的位置</b></summary>
 <br>
 
-把命令里的两处 `$HOME\web-image-bridge` 都换成你要的路径，例如 `D:\web-image-bridge`。以后要移动文件夹的话，移动后重新运行里面的 `install.bat`，再接入一次 AI 客户端。
+把命令里的 `%USERPROFILE%` 换成你要放的文件夹，例如 `D:\`，程序会装在它里面的 `web-image-bridge`。以后要移动文件夹的话，移动后双击里面的 `install.bat`，选「重新安装 / 修复」。
 
 </details>
 
@@ -129,7 +121,7 @@ winget install --id Git.Git -e --source winget
 
 ### 在 AI 对话里
 
-先重启客户端（Claude 要从右下角托盘图标完全退出），然后直接说：
+安装时没有重启客户端的话，先重启一次（Claude 要从右下角托盘图标完全退出），然后直接说：
 
 > 画一张戴墨镜的橘猫在海边冲浪，插画风
 
@@ -165,8 +157,8 @@ winget install --id Git.Git -e --source winget
 
 工作室也能放进左侧栏：
 
-- **DeepSeek Harness**：接入客户端时会装好插件，重启后左侧栏出现「生图工作室」。
-- **Claude 桌面版**：在 Code 页新建会话，说「把生图工作室放到侧栏」。
+- **DeepSeek Harness**：安装时已自动装好插件，重启后左侧栏出现「生图工作室」。
+- **Claude 桌面版**：安装最后会问你要不要放，选「是」后在打开的 Claude 里按一下回车。也可以随时在 Code 页新建会话，说「把生图工作室放到侧栏」。
 
 ### 在命令行里
 
@@ -186,11 +178,11 @@ node dist\cli.js gen -p "把这张照片改成水彩风格" -r D:\pics\me.jpg
 |---|---|
 | 登录账号 | 提示未登录，或者需要人机验证 |
 | 提示词润色 | 开启或关闭 |
-| 接入 AI 客户端 | 装了新的客户端，或者对话里找不到生图工具 |
+| 接入 AI 客户端 | 装了新的客户端，或者对话里、左侧栏里找不到生图工具 |
 | 检查登录状态 | 看两个平台能不能用，额度有没有用完 |
 | 更新到最新版 | 登录、设置和图片都会保留 |
 | 重新安装 / 修复 | 出问题时先试这个 |
-| 卸载 | 断开客户端，清理本工具的配置备份、Skill、依赖和编译文件。未改动的安装目录连同源码一起移入回收站，保留已生成的图片 |
+| 卸载 | 选「全部清除」会从所有客户端里移除，并删除登录状态、设置、日志、依赖和程序。安装目录移入回收站，已生成的图片保留 |
 
 Cursor、Cherry Studio 等其他 MCP 客户端、全部命令参数、环境变量、错误码和常见问题，见 **[详细说明](docs/reference.md)**。
 

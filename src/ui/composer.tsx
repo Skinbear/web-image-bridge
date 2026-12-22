@@ -1,8 +1,8 @@
 /** The generation panel on the right of the workbench. */
-import { useEffect, useState } from 'preact/hooks';
-import type { Channel, ChannelChoice, Reasoning } from '../studio/types.js';
-import { isActive, MAX_REFERENCES, useReady } from './app.js';
-import { Button, channelStatus, Choice, FileButton, Icon, imageFiles, Switch, Thumb } from './parts.js';
+import { useCallback, useEffect, useState } from 'preact/hooks';
+import type { Channel, ChannelChoice, ImageView, Reasoning } from '../studio/types.js';
+import { isActive, MAX_REFERENCES, useDraft, useReady, type Draft } from './app.js';
+import { Button, channelStatus, Choice, FileButton, imageFiles, memo, Submit, Switch, Thumb } from './parts.js';
 
 const RATIOS = ['1:1', '4:3', '3:4', '3:2', '2:3', '16:9', '9:16'];
 const RATIO = /^[1-9]\d?:[1-9]\d?$/;
@@ -17,8 +17,8 @@ const LEVELS: Record<Channel, [Reasoning, string][]> = {
   gemini: [['low', '低'], ['medium', '中'], ['high', '高']],
 };
 
-function ModelPicker() {
-  const { state, draft, setDraft, run, toast } = useReady();
+const ModelPicker = memo(function ModelPicker({ provider, mode, reasoning }: Pick<Draft, 'provider' | 'mode' | 'reasoning'>) {
+  const { state, setDraft, run, toast } = useReady();
   const [models, setModels] = useState(MODELS);
   const [loading, setLoading] = useState<Channel>();
   const [refreshed, setRefreshed] = useState<Channel>();
@@ -27,7 +27,6 @@ function ModelPicker() {
     const timer = setTimeout(() => setRefreshed(undefined), 2000);
     return () => clearTimeout(timer);
   }, [refreshed]);
-  const { provider, mode } = draft;
   const auto = provider === 'auto';
   const disabled = auto || (provider === 'gemini' && /^(自动|auto)$/i.test(mode ?? ''));
   const choices = auto ? [] : models[provider];
@@ -49,9 +48,9 @@ function ModelPicker() {
         <div class="field-head">
           <label for="wib-mode">模型</label>
           {!auto && <Button icon={refreshed === provider ? 'check' : 'again'} look="plain"
-            class={loading === provider ? 'refreshing' : refreshed === provider ? 'refreshed' : ''}
+            class={refreshed === provider ? 'refreshed' : ''} busy={loading === provider}
             label={busy ? '请在任务结束后刷新模型' : refreshed === provider ? '模型列表已更新' : '从网页刷新模型'}
-            disabled={!!loading || busy} onClick={() => void refresh()} />}
+            disabled={!!loading || busy} onClick={refresh} />}
         </div>
         <select id="wib-mode" value={auto ? '' : mode ?? ''} onChange={(e) => {
           const select = e.currentTarget;
@@ -71,7 +70,7 @@ function ModelPicker() {
       </div>
       <div class="field">
         <label for="wib-reasoning">推理强度</label>
-        <select id="wib-reasoning" disabled={disabled} value={disabled ? '' : draft.reasoning ?? ''}
+        <select id="wib-reasoning" disabled={disabled} value={disabled ? '' : reasoning ?? ''}
           onChange={(e) => setDraft({ reasoning: e.currentTarget.value as Reasoning || undefined })}>
           <option value="">{disabled ? '自动' : '跟随网页'}</option>
           {!disabled && LEVELS[provider].map(([value, title]) => <option key={value} value={value}>{title}</option>)}
@@ -79,9 +78,9 @@ function ModelPicker() {
       </div>
     </div>
   );
-}
+});
 
-function Ratio({ value, onChange }: { value?: string; onChange: (v?: string) => void }) {
+const Ratio = memo(function Ratio({ value, onChange }: { value?: string; onChange: (v?: string) => void }) {
   const custom = !!value && !RATIOS.includes(value);
   const [typing, setTyping] = useState(false);
   const [text, setText] = useState(custom ? value : '');
@@ -111,40 +110,36 @@ function Ratio({ value, onChange }: { value?: string; onChange: (v?: string) => 
       </div>
     </fieldset>
   );
-}
+});
 
-function References() {
-  const { draft, setDraft, addReferences, upload, setPicking } = useReady();
-  const [busy, setBusy] = useState(false);
-  async function add(files: File[]) {
-    setBusy(true);
-    addReferences(await upload(files));
-    setBusy(false);
-  }
+const References = memo(function References({ images }: { images: ImageView[] }) {
+  const { setDraft, addReferences, upload, setPicking } = useReady();
   return (
     <fieldset class="field">
-      <legend>参考图 <small>{draft.references.length ? `${draft.references.length} / ${MAX_REFERENCES}` : '可拖入或粘贴图片'}</small></legend>
-      {draft.references.length > 0 && (
+      <legend>参考图 <small>{images.length ? `${images.length} / ${MAX_REFERENCES}` : '可拖入或粘贴图片'}</small></legend>
+      {images.length > 0 && (
         <ul class="references">
-          {draft.references.map((r) => (
+          {images.map((r) => (
             <li key={r.id} title={r.name}>
               <Thumb image={r} />
-              <Button icon="close" label={`移除 ${r.name}`} onClick={() => setDraft({ references: draft.references.filter((o) => o.id !== r.id) })} />
+              <Button icon="close" label={`移除 ${r.name}`} onClick={() => setDraft({ references: images.filter((o) => o.id !== r.id) })} />
             </li>
           ))}
         </ul>
       )}
       <div class="row">
-        <FileButton onFiles={(f) => void add(f)}>{busy ? '正在添加…' : '从电脑选择'}</FileButton>
+        <FileButton onFiles={(files) => upload(files).then(addReferences)}>从电脑选择</FileButton>
         <Button icon="library" onClick={() => setPicking(true)}>从素材库选择</Button>
       </div>
     </fieldset>
   );
-}
+});
 
 export function Composer() {
   const app = useReady();
-  const { state, draft, setDraft } = app;
+  const draft = useDraft();
+  const { state, setDraft } = app;
+  const setRatio = useCallback((aspectRatio?: string) => setDraft({ aspectRatio }), [setDraft]);
   const { settings, channels } = state;
   const [sending, setSending] = useState(false);
   const usable = channels.filter((c) => c.enabled);
@@ -186,7 +181,7 @@ export function Composer() {
         <div class="field">
           <div class="field-head">
             <label for="wib-prompt">提示词</label>
-            <Button look="plain" disabled={!draft.prompt.trim()} onClick={() => void app.run('save_prompt', { text: draft.prompt.trim(), aspectRatio: draft.aspectRatio }, '提示词已收藏')}>收藏</Button>
+            <Button look="plain" disabled={!draft.prompt.trim()} onClick={() => app.run('save_prompt', { text: draft.prompt.trim(), aspectRatio: draft.aspectRatio }, '提示词已收藏')}>收藏</Button>
             <Button look="plain" disabled={!draft.prompt && !draft.references.length} onClick={app.clearDraft}>清空</Button>
           </div>
           <textarea id="wib-prompt" rows={7} maxLength={8000} value={draft.prompt} placeholder={withImages ? '说明要怎样改这张图，例如换背景、改风格、加入某个物体…' : '描述主体、构图、风格、光线，以及要出现的文字…'}
@@ -197,7 +192,7 @@ export function Composer() {
               void generate();
             }} />
         </div>
-        {withImages && <References />}
+        {withImages && <References images={draft.references} />}
         <div class="field">
           <label for="wib-provider">渠道</label>
           <select id="wib-provider" value={draft.provider} onChange={(e) => setDraft({ provider: e.currentTarget.value as ChannelChoice, mode: undefined, reasoning: undefined })}>
@@ -209,8 +204,8 @@ export function Composer() {
             })}
           </select>
         </div>
-        {unavailable ? <p class="note" data-warn role="status">该渠道已停用，请重新选择渠道。</p> : <ModelPicker />}
-        <Ratio key={draft.aspectRatio && !RATIOS.includes(draft.aspectRatio) ? 'custom' : 'listed'} value={draft.aspectRatio} onChange={(aspectRatio) => setDraft({ aspectRatio })} />
+        {unavailable ? <p class="note" data-warn role="status">该渠道已停用，请重新选择渠道。</p> : <ModelPicker provider={draft.provider} mode={draft.mode} reasoning={draft.reasoning} />}
+        <Ratio key={draft.aspectRatio && !RATIOS.includes(draft.aspectRatio) ? 'custom' : 'listed'} value={draft.aspectRatio} onChange={setRatio} />
         <fieldset class="field">
           <legend>数量 {draft.count > 1 && <small>{state.serial ? '已开启串行模式' : '本批并行生成'}</small>}</legend>
           <Choice name="数量" value={String(draft.count)} options={[['1', '1 张'], ['2', '2 张'], ['3', '3 张'], ['4', '4 张']]} onChange={(n) => setDraft({ count: Number(n) })} />
@@ -220,7 +215,7 @@ export function Composer() {
         )}
       </div>
       <footer>
-        <button type="submit" class="button primary" disabled={!!missing || sending}><Icon name="draw" />{missing || (sending ? '正在提交…' : '开始生成')}</button>
+        <Submit icon="draw" busy={sending} disabled={!!missing}>{missing || (sending ? '正在提交…' : '开始生成')}</Submit>
         <small>按 Ctrl + Enter 也可以开始</small>
       </footer>
     </form>

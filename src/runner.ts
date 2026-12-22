@@ -190,28 +190,41 @@ export interface Preview {
   mimeType: string;
 }
 
+/** Pictures are decoded next to each other, but not all at once: a large one takes 100 MB and more. */
+const PREVIEWS_AT_ONCE = 3;
+
 /**
  * Small JPEG previews (longest side <= maxSide) of saved images. Scaled on a canvas inside a
  * page of the shared browser (no image library, and no screenshot: background tabs may not
- * paint). null for an image that cannot be read or decoded.
+ * paint). null for an image that cannot be read or decoded. `each` gets every one as soon as it is ready.
  */
-export async function makePreviews(files: readonly string[], maxSide: number, run: RunOptions = {}): Promise<(Preview | null)[]> {
-  const mimeOf = (file: string) => MIME[path.extname(file).slice(1).toLowerCase().replace('jpeg', 'jpg')];
-  if (!files.some(mimeOf)) return files.map(() => null);
+export async function makePreviews(
+  files: readonly string[], maxSide: number, run: RunOptions = {}, each: (index: number, preview: Preview | null) => void = () => undefined,
+): Promise<(Preview | null)[]> {
+  const out: (Preview | null)[] = files.map(() => null);
+  const usable = [...files.keys()].filter((i) => Object.hasOwn(MIME, path.extname(files[i]).slice(1).toLowerCase().replace('jpeg', 'jpg')) && fs.existsSync(files[i]));
+  if (!usable.length) return out;
   // Every use of the shared browser runs under a lock: the keeper treats "no lock held" as idle.
   return runExclusive('preview', () =>
     // Any mode the browser happens to run in will do.
     withSession(!!run.shared, { heldKeys: ['preview'] }, (session) =>
       withPage(session, async (page) => {
-        const out: (Preview | null)[] = [];
-        for (const file of files) {
-          const mime = mimeOf(file);
-          out.push(mime ? await scaleImage(page, file, mime, maxSide).catch((e) => {
-            if (page.isClosed()) throw e;
-            log.warn(`no preview of ${file}`, e);
-            return null;
-          }) : null);
-        }
+        await offerFiles(page, usable.map((i) => files[i]));
+        const left = [...usable.entries()];
+        await Promise.all(Array.from({ length: PREVIEWS_AT_ONCE }, async () => {
+          for (let next = left.shift(); next; next = left.shift()) {
+            const [n, i] = next;
+            out[i] = await scaleImage(page, { index: n, max: maxSide }).catch(async () =>
+              // A browser on another computer (BROWSER_CDP_URL) has to be sent the picture.
+              scaleImage(page, { data: await fs.promises.readFile(files[i], 'base64'), max: maxSide }),
+            ).catch((e) => {
+              if (page.isClosed()) throw e;
+              log.warn(`no preview of ${files[i]}`, e);
+              return null;
+            });
+            each(i, out[i]);
+          }
+        }));
         return out;
       }),
     ),
@@ -222,26 +235,38 @@ export async function makePreview(file: string, maxSide = 512, run: RunOptions =
   return (await makePreviews([file], maxSide, run))[0];
 }
 
-async function scaleImage(page: Page, file: string, mime: string, maxSide: number): Promise<Preview | null> {
-  const dataUrl = `data:${mime};base64,${await fs.promises.readFile(file, 'base64')}`;
-  const jpeg = await page.evaluate(
-    async ({ src, max }: { src: string; max: number }) => {
-      const img = new Image();
-      img.src = src;
-      await img.decode();
-      const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-      const g = canvas.getContext('2d')!;
-      g.imageSmoothingQuality = 'high';
-      g.fillStyle = '#fff';
-      g.fillRect(0, 0, canvas.width, canvas.height);
-      g.drawImage(img, 0, 0, canvas.width, canvas.height);
-      return canvas.toDataURL('image/jpeg', 0.8);
-    },
-    { src: dataUrl, max: maxSide },
-  );
+type Offered = { wibFiles?: HTMLInputElement };
+
+/** The browser reads the files itself: sending them through the DevTools connection took most of the time. */
+async function offerFiles(page: Page, files: string[]): Promise<void> {
+  await page.evaluate(() => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    (window as Offered).wibFiles = input;
+  });
+  const cdp = await page.context().newCDPSession(page);
+  const { result } = await cdp.send('Runtime.evaluate', { expression: 'wibFiles' });
+  await cdp.send('DOM.setFileInputFiles', { files: files.map((f) => path.resolve(f)), objectId: result.objectId });
+  await cdp.detach();
+}
+
+async function scaleImage(page: Page, source: { index?: number; data?: string; max: number }): Promise<Preview | null> {
+  const jpeg = await page.evaluate(async ({ index = 0, data, max }) => {
+    const file = data ? new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))]) : (window as Offered).wibFiles!.files![index];
+    const picture = await createImageBitmap(file);
+    const scale = Math.min(1, max / Math.max(picture.width, picture.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(picture.width * scale));
+    canvas.height = Math.max(1, Math.round(picture.height * scale));
+    const g = canvas.getContext('2d')!;
+    g.imageSmoothingQuality = 'high';
+    g.fillStyle = '#fff';
+    g.fillRect(0, 0, canvas.width, canvas.height);
+    g.drawImage(picture, 0, 0, canvas.width, canvas.height);
+    picture.close();
+    return canvas.toDataURL('image/jpeg', 0.8);
+  }, source);
   const data = jpeg.replace(/^data:image\/jpeg;base64,/, '');
   return data ? { data, mimeType: 'image/jpeg' } : null;
 }

@@ -103,11 +103,12 @@ function nodeProgram(): { command: string; env: NodeJS.ProcessEnv } {
 export async function ensureStudio(): Promise<StudioInfo> {
   const live = await liveStudio();
   if (live && !outdated(live)) return live;
+  // Before anything is written: a client that still runs must not bring the data folder of a removed program back.
+  if (!fs.existsSync(ENTRY)) throw new Error(`web-image-bridge is not installed completely (${ENTRY} is missing)`);
   return withFileLock(RUN_FILE + '.launch.lock', async () => {
     const again = await liveStudio();
     // A busy service finishes its jobs with the old program first.
     if (again && !(outdated(again) && (await stopService(again, false)))) return again;
-    if (!fs.existsSync(ENTRY)) throw new Error(`web-image-bridge is not installed completely (${ENTRY} is missing)`);
     fs.rmSync(ERROR_FILE, { force: true });
     const { command, env } = nodeProgram();
     // Not in the program folder: an update has to replace it while the service runs.

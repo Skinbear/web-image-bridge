@@ -10,61 +10,100 @@ const log = createLogger('previews');
 type Scaled = Exclude<ImageSize, 'full'>;
 const MAX_SIDE: Record<Scaled, number> = { thumb: 400, view: 1600 };
 type Item = Pick<LibraryItem, 'id' | 'path'>;
+/** Made in one go. Pictures that somebody waits for go into the next group. */
+const GROUP = 24;
 
-interface Batch {
-  items: Map<string, Item>;
+interface Wanted {
+  item: Item;
+  file: string;
   done: Promise<void>;
+  finish: () => void;
 }
 
+/** `each` is called for every picture as soon as it is ready, for those that support it. */
+export type MakePreviews = (files: string[], maxSide: number, each: (index: number, preview: Preview | null) => void) => Promise<(Preview | null)[]>;
+
 export class Previews {
-  /** Requests of one moment share one page of the browser. */
-  private readonly next = new Map<Scaled, Batch>();
+  /** Per size: what somebody waits for, and what may be asked for next. */
+  private readonly queues: Record<Scaled, { now: Map<string, Wanted>; later: Map<string, Wanted>; running: boolean }>;
+  /** Not an image the browser can show: do not try again. */
   private readonly failed = new Set<string>();
 
-  constructor(
-    private readonly dir: string,
-    private readonly make: (files: string[], maxSide: number) => Promise<(Preview | null)[]>,
-  ) {}
+  constructor(private readonly dir: string, private readonly make: MakePreviews) {
+    const queue = () => ({ now: new Map<string, Wanted>(), later: new Map<string, Wanted>(), running: false });
+    this.queues = { thumb: queue(), view: queue() };
+  }
 
   private file(id: string, size: Scaled): string {
     return path.join(this.dir, `${id}-${size}.jpg`);
   }
 
-  /** Path of the scaled copy, or null when there is none and it cannot be made now. */
-  async get(item: Item, size: Scaled): Promise<string | null> {
+  /** Path of the scaled copy. null: there is none, and there will be none. undefined: not yet (after `waitMs`), or not now. */
+  async get(item: Item, size: Scaled, waitMs = Infinity): Promise<string | null | undefined> {
     const file = this.file(item.id, size);
-    if (!fs.existsSync(file) && !this.failed.has(file)) await this.request(item, size);
-    return fs.existsSync(file) ? file : null;
+    if (!fs.existsSync(file) && !this.failed.has(file)) {
+      const { done } = this.want(item, size, 'now');
+      await (waitMs === Infinity ? done : Promise.race([done, new Promise((resolve) => setTimeout(resolve, waitMs))]));
+    }
+    return fs.existsSync(file) ? file : this.failed.has(file) ? null : undefined;
   }
 
-  private request(item: Item, size: Scaled): Promise<void> {
-    let batch = this.next.get(size);
-    if (!batch) {
-      const items = new Map<string, Item>();
-      const done = new Promise<void>((resolve) => setTimeout(resolve, 40)).then(() => {
-        this.next.delete(size);
-        return this.run([...items.values()], size);
-      });
-      batch = { items, done };
-      this.next.set(size, batch);
+  /** Have these ready before a page asks for them. */
+  prepare(items: readonly Item[], size: Scaled): void {
+    for (const item of items) {
+      const file = this.file(item.id, size);
+      if (!this.failed.has(file) && !fs.existsSync(file)) this.want(item, size, 'later');
     }
-    batch.items.set(item.id, item);
-    return batch.done;
   }
 
-  private async run(items: Item[], size: Scaled): Promise<void> {
-    try {
-      const previews = await this.make(items.map((i) => i.path), MAX_SIDE[size]);
-      fs.mkdirSync(this.dir, { recursive: true });
-      previews.forEach((p, i) => {
-        const file = this.file(items[i].id, size);
-        if (p) fs.writeFileSync(file, p.data, 'base64');
-        else this.failed.add(file); // Not an image the browser can show: do not try again.
-      });
-    } catch (e) {
-      // The browser is busy or missing. The next request tries again.
-      log.warn(`could not make ${items.length} preview(s)`, e);
+  private want(item: Item, size: Scaled, when: 'now' | 'later'): Wanted {
+    const queue = this.queues[size];
+    const known = queue.now.get(item.id) ?? queue.later.get(item.id);
+    if (known) {
+      if (when === 'now' && queue.later.delete(item.id)) queue.now.set(item.id, known);
+      return known;
     }
+    let finish = () => {};
+    const done = new Promise<void>((resolve) => (finish = resolve));
+    const wanted = { item, file: this.file(item.id, size), done, finish };
+    queue[when].set(item.id, wanted);
+    if (!queue.running) void this.work(size);
+    return wanted;
+  }
+
+  private async work(size: Scaled): Promise<void> {
+    const queue = this.queues[size];
+    queue.running = true;
+    // Requests of one moment share one page of the browser.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    for (;;) {
+      const group = [...queue.now.values(), ...queue.later.values()].slice(0, GROUP);
+      if (!group.length) break;
+      const stored = new Set<number>();
+      const store = (i: number, preview: Preview | null) => {
+        if (stored.has(i)) return;
+        stored.add(i);
+        if (preview) {
+          fs.mkdirSync(this.dir, { recursive: true });
+          fs.writeFileSync(group[i].file, preview.data, 'base64');
+        } else this.failed.add(group[i].file);
+        this.finish(group[i], size);
+      };
+      try {
+        (await this.make(group.map((w) => w.item.path), MAX_SIDE[size], store)).forEach((p, i) => store(i, p));
+      } catch (e) {
+        // The browser is busy or missing. The next request tries again, the others would fail, too.
+        log.warn(`could not make ${group.length - stored.size} preview(s)`, e);
+        for (const w of [...queue.now.values(), ...queue.later.values()]) this.finish(w, size);
+      }
+    }
+    queue.running = false;
+  }
+
+  private finish(wanted: Wanted, size: Scaled): void {
+    this.queues[size].now.delete(wanted.item.id);
+    this.queues[size].later.delete(wanted.item.id);
+    wanted.finish();
   }
 
   remove(ids: readonly string[]): void {
