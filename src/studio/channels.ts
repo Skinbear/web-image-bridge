@@ -2,8 +2,8 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GEMINI_ORIGIN, needsGeminiLogin, setGeminiConnection } from '../browser/gemini-login.js';
-import { lockKeyFor, runExclusive } from '../browser/queue.js';
+import { needsConnection, setConnection } from '../browser/connections.js';
+import { loginLocks, runExclusiveAll } from '../browser/queue.js';
 import { acquireSharedSession, profileDirFor, releaseSharedSession } from '../browser/session.js';
 import { describeError } from '../errors.js';
 import { selectorsFor } from '../providers/config.js';
@@ -16,7 +16,8 @@ import { JsonStore } from './store.js';
 import type { Channel, ChannelView, LoginStatus } from './types.js';
 
 const log = createLogger('channels');
-const ALL: readonly Channel[] = ['chatgpt', 'gemini'];
+/** Muse last: pages show them in this order. */
+const ALL: readonly Channel[] = ['chatgpt', 'gemini', 'muse'];
 const KNOWN: readonly string[] = ['logged_in', 'logged_out', 'captcha_required', 'unknown'] satisfies LoginStatus[];
 
 // Sign out locally only. Never take the cookie filter from a page, custom selectors or MCP input.
@@ -24,27 +25,30 @@ const KNOWN: readonly string[] = ['logged_in', 'logged_out', 'captcha_required',
 // even when the user originally signed in to ChatGPT with Google.
 const SIGN_IN = {
   chatgpt: { origin: 'https://chatgpt.com', domain: /^\.?(?:(?:[\w-]+\.)*chatgpt\.com|(?:(?:auth|chat)\.)?openai\.com)$/i },
-  gemini: { origin: GEMINI_ORIGIN, domain: /^\.?(?:(?:accounts|gemini)\.)?google\.com$/i },
+  gemini: { origin: 'https://gemini.google.com', domain: /^\.?(?:(?:accounts|gemini)\.)?google\.com$/i },
+  // auth.meta.com only signs in to Muse here. Left alone, it would bring back the same account.
+  muse: { origin: 'https://muse.ai', domain: /^\.?(?:(?:[\w-]+\.)*muse\.ai|auth\.meta\.com)$/i },
 };
 const EXTERNAL_BROWSER = '使用外部浏览器时，请在该浏览器中手动退出登录。';
 
+/** Waits for the platform's pictures and videos that are being made. */
 async function clearLogin(channel: Channel): Promise<void> {
-  const key = lockKeyFor(channel);
-  await runExclusive(key, async () => {
-    const session = await acquireSharedSession({ heldKeys: [key] });
+  const heldKeys = loginLocks(channel);
+  await runExclusiveAll(heldKeys, async () => {
+    const session = await acquireSharedSession({ heldKeys });
     try {
       if (session.target.cdpUrl || !session.keeperPid || session.profileDir !== profileDirFor(session.target)) {
         throw new InvalidInputError(EXTERNAL_BROWSER);
       }
       await session.context.clearCookies({ domain: SIGN_IN[channel].domain });
-      if (channel === 'gemini') setGeminiConnection(session.profileDir, false);
+      setConnection(channel, session.profileDir, SIGN_IN[channel].origin, false);
     } finally {
       releaseSharedSession(session);
     }
   });
 }
 
-/** Custom selector files may describe one platform only. */
+/** Custom selector files need not describe all platforms. */
 function siteOf(id: Channel): string {
   try {
     return selectorsFor(id).url;
@@ -64,9 +68,10 @@ export class Channels {
     this.store = new JsonStore<Seen>(file, {});
   }
 
-  private get geminiDisconnected(): boolean {
-    return needsGeminiLogin(this.profileDir, siteOf('gemini'));
-  }
+  private disconnected = (id: Channel): boolean => needsConnection(id, this.profileDir, siteOf(id));
+
+  /** Whether the user has signed in to it once, for those that ask for it. */
+  connected = (id: Channel): boolean => !this.disconnected(id);
 
   view(): ChannelView[] {
     const seen = this.store.read();
@@ -77,7 +82,7 @@ export class Channels {
       label: PROVIDER_LABEL[id],
       site: siteOf(id),
       enabled: enabled.includes(id),
-      ...(id === 'gemini' && this.geminiDisconnected
+      ...(this.disconnected(id)
         ? { login: 'logged_out' as const, needsConnection: true }
         : { login: seen[id]?.login ?? 'unknown', checkedAt: seen[id]?.checkedAt }),
       cooldown: cooldown[id],
@@ -181,5 +186,5 @@ export class Channels {
     child.once('close', ended);
   }
 
-  stamp = () => this.store.stamp() + (this.geminiDisconnected ? '-disconnected' : '');
+  stamp = () => [this.store.stamp(), ...ALL.filter(this.disconnected)].join('-');
 }

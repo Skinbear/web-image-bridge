@@ -19,10 +19,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
+import type { Browser, BrowserContext, Page } from 'playwright-core';
 import { APP_HOME, createLogger } from '../utils/logger.js';
 import { cdpUrlFor, ensureSharedBrowser, idleTimeoutMs, readRunInfo, type KeeperTarget } from './broker.js';
-import { withCdp } from './cdp.js';
+import { connect, withCdp } from './cdp.js';
+import { folderIsKept } from './downloads.js';
 import { satisfies, VIEWPORT, type Visibility } from './visibility.js';
 
 const log = createLogger('session');
@@ -210,6 +211,25 @@ try {
 } catch (e) {}
 `;
 
+const isEdge = (target: KeeperTarget) => target.id === 'msedge' || /msedge/i.test(target.executablePath ?? '');
+
+/**
+ * Edge starts itself again on the first run of a profile when a process without a window started it, and
+ * the process we know ends at once. The new one never opens the DevTools port, and a login window looks
+ * closed while the user is still signing in. Playwright passes the same switch.
+ */
+export function sameProcessArgs(target: KeeperTarget): string[] {
+  return isEdge(target) ? ['--edge-skip-compat-layer-relaunch'] : [];
+}
+
+/**
+ * When one window downloads a file, Edge prepares its downloads panel in all the others. There it is a page that
+ * never answers, and a program that connects while another task still works waits for it in vain.
+ */
+export function noDownloadsPanelArgs(target: KeeperTarget): string[] {
+  return isEdge(target) ? ['--disable-features=msDownloadsHub'] : [];
+}
+
 export async function minimizeWindow(context: BrowserContext, page: Page): Promise<void> {
   try {
     await withCdp(context.newCDPSession(page), async (cdp) => {
@@ -277,7 +297,8 @@ export async function openSession(opts: OpenSessionOptions = {}): Promise<Sessio
   const visibility = run ? (run.visibility as Visibility) : null;
   const cdpUrl = target.cdpUrl ?? cdpUrlFor(run!);
   log.info(`Browser: ${target.label} [source=${target.source}] visibility=${visibility ?? 'yours (BROWSER_CDP_URL)'}`);
-  const browser = await chromium.connectOverCDP(cdpUrl, { timeout: 30_000, noDefaults: true });
+  const browser = await connect(cdpUrl);
+  if (run?.keepsDownloads) folderIsKept(browser);
   const context = browser.contexts()[0];
   if (!context) {
     await browser.close().catch(() => undefined);
@@ -332,7 +353,7 @@ export async function launchNativeForLogin(urls: string[], target = resolveBrows
   const profileDir = profileDirFor(target);
   fs.mkdirSync(profileDir, { recursive: true });
 
-  const args = [`--user-data-dir=${profileDir}`, '--no-first-run', '--no-default-browser-check', '--new-window'];
+  const args = [`--user-data-dir=${profileDir}`, '--no-first-run', '--no-default-browser-check', '--new-window', ...sameProcessArgs(target)];
   const proxyServer = process.env.PROXY_SERVER?.trim();
   if (proxyServer) args.push(`--proxy-server=${proxyServer}`);
   args.push(...urls);

@@ -2,23 +2,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Page } from 'playwright-core';
-import { ProviderError, type GenerateOptions, type ProviderName, type RunHooks } from './providers/types.js';
+import { ProviderError, VIDEO_SECONDS, type GenerateOptions, type ProviderName, type RunHooks } from './providers/types.js';
 import { selectorsFor } from './providers/config.js';
 import { createProvider } from './providers/index.js';
 import { cooldownLeft, cooldownMs, FileQuotaStore } from './providers/quota-state.js';
-import { candidatesFor, PROVIDER_LABEL, routeGenerate, clockZh, type RoutedResult, type RouteRequest } from './providers/router.js';
-import { lockKeyFor, runExclusive, runGeneration } from './browser/queue.js';
+import {
+  candidatesFor, clockZh, PROVIDER_LABEL, providerOrder, routeGenerate, VIDEO_PROVIDER, type RoutedResult, type RouteRequest,
+} from './providers/router.js';
+import { lockKeyFor, runExclusive, runGeneration, videosOf } from './browser/queue.js';
 import { acquireSharedSession, displayEndpoint, openSession, profileDirFor, releaseSharedSession, resolveBrowser, type OpenSessionOptions, type Session } from './browser/session.js';
 import { liveRunInfo } from './browser/broker.js';
-import { needsGeminiLogin } from './browser/gemini-login.js';
+import { needsConnection, setConnection } from './browser/connections.js';
 import { visibilityForTask } from './browser/visibility.js';
 import { cliCommand } from './errors.js';
 import { recordGenerated } from './studio/library.js';
 import { cancellable } from './utils/cancel.js';
-import { imageMarkdown } from './utils/image.js';
+import { imageMarkdown, videoMarkdown } from './utils/image.js';
 import { ASPECT_RATIO, InvalidInputError, outputPath, referencePaths } from './utils/input.js';
 import { createLogger } from './utils/logger.js';
 import { defaultOutputDir, readSettings, routeEnv, type Settings } from './utils/settings.js';
+import { VIDEO_FILE } from './utils/video.js';
 
 const log = createLogger('runner');
 
@@ -39,15 +42,23 @@ export function normalizeOptions(o: GenerationInput, saved: Settings = {}): Gene
   if (o.timeoutMs !== undefined && (!Number.isSafeInteger(o.timeoutMs) || o.timeoutMs <= 0)) {
     throw new InvalidInputError('等待出图的超时时间必须是正整数，单位为毫秒。');
   }
+  const video = o.kind === 'video';
+  if (o.durationSec !== undefined) {
+    const { min, max } = VIDEO_SECONDS;
+    if (!video) throw new InvalidInputError('只有视频可以指定时长。');
+    if (!Number.isInteger(o.durationSec) || o.durationSec < min || o.durationSec > max) throw new InvalidInputError(`视频时长应为 ${min} 到 ${max} 之间的整数，单位为秒。`);
+  }
   return {
+    ...(video ? { kind: 'video', durationSec: o.durationSec } : {}),
     prompt: o.prompt.trim(),
     outputDir: outputPath(o.outputDir || defaultOutputDir(saved)),
     filename: o.filename || undefined,
-    referenceImages: referencePaths(o.referenceImages ?? []),
+    referenceImages: referencePaths(o.referenceImages ?? [], video),
     aspectRatio: o.aspectRatio,
     mode: o.mode || undefined,
     reasoning: o.reasoning || undefined,
-    timeoutMs: o.timeoutMs ?? saved.timeoutMs, // otherwise use the selected provider's generateMs
+    // Otherwise the selected provider's generateMs or videoMs. The saved time is meant for pictures.
+    timeoutMs: o.timeoutMs ?? (video ? undefined : saved.timeoutMs),
   };
 }
 
@@ -75,10 +86,41 @@ async function withPage<T>(session: Session, fn: (page: Page) => Promise<T>): Pr
 /** Check under the provider lock, including after waiting for a concurrent logout.
  * Never open a Gemini page on the strength of ChatGPT's Google sign-in. */
 async function withProviderPage<T>(session: Session, name: ProviderName, fn: (page: Page) => Promise<T>): Promise<T> {
-  if (name === 'gemini' && needsGeminiLogin(session.profileDir, selectorsFor(name).url)) {
-    throw new ProviderError('AUTH_REQUIRED', 'gemini: connect Gemini explicitly with login -P gemini first.');
+  if (needsConnection(name, session.profileDir, selectorsFor(name).url)) {
+    throw new ProviderError('AUTH_REQUIRED', `${name}: connect ${PROVIDER_LABEL[name]} explicitly with login -P ${name} first.`);
   }
   return withPage(session, fn);
+}
+
+/** Muse has signed the user out: from now on it is left out again until the next login. */
+function forgetMuse(session: Session, name: ProviderName): void {
+  if (name === 'muse' && session.profileDir) setConnection(name, session.profileDir, selectorsFor(name).url, false);
+}
+
+function museConnected(profileDir: string): boolean {
+  try {
+    return !needsConnection('muse', profileDir, selectorsFor('muse').url);
+  } catch {
+    return false; // a broken entry in a selector file of the user's own
+  }
+}
+
+const profileInUse = (): string | null => {
+  const target = resolveBrowser();
+  return target.cdpUrl ? null : profileDirFor(target);
+};
+
+/**
+ * Settings for the router. Muse takes part in the automatic choice only once the user has signed in to it:
+ * for everybody else nothing changes. A browser of the user's own does not tell: there the user names Muse
+ * (order or preferred platform). If it is the only platform that is enabled, it stays, and the user hears
+ * that it is signed out.
+ */
+export function routingEnv(saved = readSettings(), profileDir = profileInUse()): Record<string, string | undefined> {
+  const env = routeEnv(process.env, saved);
+  if (profileDir ? museConnected(profileDir) : /\bmuse\b/i.test(env.DEFAULT_PROVIDER_ORDER ?? '')) return env;
+  const without = { ...env, DISABLED_PROVIDERS: [env.DISABLED_PROVIDERS, 'muse'].filter(Boolean).join(',') };
+  return providerOrder(without).includes('muse') ? env : without;
 }
 
 let taskSeq = 0;
@@ -93,11 +135,11 @@ function withTaskLock<T>(fn: (key: string) => Promise<T>): Promise<T> {
 }
 
 export interface GeneratedResult extends RoutedResult {
-  /** Shows the images in a chat when pasted as it is. */
+  /** Shows the images in a chat when pasted as it is. A video becomes a link. */
   markdown: string;
 }
 
-/** Route the request over the platforms (router.ts) inside ONE browser session, and add the images to the library. */
+/** Route the request over the platforms (router.ts) inside ONE browser session, and add the results to the library. */
 export async function generate(
   request: RouteRequest,
   input: GenerationInput,
@@ -106,9 +148,14 @@ export async function generate(
 ): Promise<GeneratedResult> {
   const saved = readSettings();
   const opts = normalizeOptions(input, saved);
-  const env = routeEnv(process.env, saved);
-  const route: RouteRequest = { ...request, allowFallback: request.allowFallback ?? saved.allowFallback };
-  const visibility = visibilityForTask(candidatesFor(route, env));
+  const video = opts.kind === 'video';
+  if (video && request.provider && request.provider !== 'auto' && request.provider !== VIDEO_PROVIDER) {
+    throw new InvalidInputError(`${PROVIDER_LABEL[request.provider]} 不能生成视频。视频只能用 Muse 生成。`);
+  }
+  const env = routingEnv(saved);
+  const route: RouteRequest = { ...request, kind: opts.kind, allowFallback: request.allowFallback ?? saved.allowFallback };
+  // The browser cannot change its mode for minutes while it makes a video: start it in one that suits the pictures, too.
+  const visibility = visibilityForTask([...candidatesFor(route, env), ...(video ? providerOrder(env) : [])]);
   const { signal } = hooks;
   const result = await withTaskLock((key) =>
     withSession(!!run.shared, { visibility, heldKeys: [key] }, (session) =>
@@ -118,7 +165,7 @@ export async function generate(
         onProgress: hooks.onProgress,
         run: (provider) =>
           runGeneration(
-            provider,
+            video ? videosOf(provider) : provider,
             run.parallel,
             () => {
               hooks.onProvider?.(provider);
@@ -127,7 +174,13 @@ export async function generate(
                 ? { ...opts, mode: undefined, reasoning: undefined } : opts;
               // Leaving withPage closes the page, which ends whatever a cancelled provider still waits for.
               const made = withProviderPage(session, provider, (page) => cancellable(() => createProvider(provider).generate(session.context, page, options, hooks), signal));
-              made.then(() => hooks.onAttempt?.(provider), (e) => hooks.onAttempt?.(provider, e));
+              made.then(() => hooks.onAttempt?.(provider), (e) => {
+                if (e instanceof ProviderError) {
+                  e.kind = opts.kind;
+                  if (e.code === 'AUTH_REQUIRED') forgetMuse(session, provider);
+                }
+                hooks.onAttempt?.(provider, e);
+              });
               return made;
             },
             hooks.onProgress,
@@ -136,9 +189,9 @@ export async function generate(
       }),
     ),
   );
-  // The images are safe on disk: a problem with the index must not turn success into an error.
-  await recordGenerated(result, opts).catch((e) => log.warn('could not add the images to the library', e));
-  return { ...result, markdown: result.savedFiles.map((f) => imageMarkdown(f, opts.prompt)).join('\n') };
+  // The files are safe on disk: a problem with the index must not turn success into an error.
+  await recordGenerated(result, opts).catch((e) => log.warn('could not add the results to the library', e));
+  return { ...result, markdown: result.savedFiles.map((f) => (video ? videoMarkdown : imageMarkdown)(f, opts.prompt)).join('\n') };
 }
 
 /** Read the site's model picker in a fresh page, without interrupting a generation. */
@@ -159,6 +212,7 @@ export async function checkLogin(providers: ProviderName[], run: RunOptions = {}
           if (e instanceof ProviderError && e.code === 'AUTH_REQUIRED') return 'logged_out';
           return `error: ${e instanceof Error ? e.message : String(e)}`;
         });
+        if (out[name] === 'logged_out') forgetMuse(session, name);
       }
       return out;
     }),
@@ -194,15 +248,16 @@ export interface Preview {
 const PREVIEWS_AT_ONCE = 3;
 
 /**
- * Small JPEG previews (longest side <= maxSide) of saved images. Scaled on a canvas inside a
- * page of the shared browser (no image library, and no screenshot: background tabs may not
- * paint). null for an image that cannot be read or decoded. `each` gets every one as soon as it is ready.
+ * Small JPEG previews (longest side <= maxSide) of saved images and videos (a frame near the start). Scaled
+ * on a canvas inside a page of the shared browser (no image library, and no screenshot: background tabs may not
+ * paint). null for a file that cannot be read or decoded. `each` gets every one as soon as it is ready.
  */
 export async function makePreviews(
   files: readonly string[], maxSide: number, run: RunOptions = {}, each: (index: number, preview: Preview | null) => void = () => undefined,
 ): Promise<(Preview | null)[]> {
   const out: (Preview | null)[] = files.map(() => null);
-  const usable = [...files.keys()].filter((i) => Object.hasOwn(MIME, path.extname(files[i]).slice(1).toLowerCase().replace('jpeg', 'jpg')) && fs.existsSync(files[i]));
+  const isPicture = (file: string) => Object.hasOwn(MIME, path.extname(file).slice(1).toLowerCase().replace('jpeg', 'jpg'));
+  const usable = [...files.keys()].filter((i) => (isPicture(files[i]) || VIDEO_FILE.test(files[i])) && fs.existsSync(files[i]));
   if (!usable.length) return out;
   // Every use of the shared browser runs under a lock: the keeper treats "no lock held" as idle.
   return runExclusive('preview', () =>
@@ -214,9 +269,10 @@ export async function makePreviews(
         await Promise.all(Array.from({ length: PREVIEWS_AT_ONCE }, async () => {
           for (let next = left.shift(); next; next = left.shift()) {
             const [n, i] = next;
-            out[i] = await scaleImage(page, { index: n, max: maxSide }).catch(async () =>
+            const clip = !isPicture(files[i]);
+            out[i] = await scaleImage(page, { index: n, max: maxSide, clip }).catch(async () =>
               // A browser on another computer (BROWSER_CDP_URL) has to be sent the picture.
-              scaleImage(page, { data: await fs.promises.readFile(files[i], 'base64'), max: maxSide }),
+              scaleImage(page, { data: await fs.promises.readFile(files[i], 'base64'), max: maxSide, clip }),
             ).catch((e) => {
               if (page.isClosed()) throw e;
               log.warn(`no preview of ${files[i]}`, e);
@@ -251,10 +307,26 @@ async function offerFiles(page: Page, files: string[]): Promise<void> {
   await cdp.detach();
 }
 
-async function scaleImage(page: Page, source: { index?: number; data?: string; max: number }): Promise<Preview | null> {
-  const jpeg = await page.evaluate(async ({ index = 0, data, max }) => {
+async function scaleImage(page: Page, source: { index?: number; data?: string; max: number; clip: boolean }): Promise<Preview | null> {
+  const jpeg = await page.evaluate(async ({ index = 0, data, max, clip }) => {
     const file = data ? new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))]) : (window as Offered).wibFiles!.files![index];
-    const picture = await createImageBitmap(file);
+    const video = clip ? document.createElement('video') : null;
+    const event = (name: string, start: () => void) => new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no ${name} within 20 s`)), 20_000);
+      video!.addEventListener(name, () => (clearTimeout(timer), resolve()), { once: true });
+      video!.addEventListener('error', () => (clearTimeout(timer), reject(new Error(video!.error?.message || 'this video cannot be decoded'))), { once: true });
+      start();
+    });
+    if (video) {
+      video.muted = true;
+      video.preload = 'auto';
+      await event('loadeddata', () => (video.src = URL.createObjectURL(file)));
+      // The first frame may still be black.
+      const at = Math.min(0.5, video.duration / 4);
+      if (at > 0) await event('seeked', () => (video.currentTime = at));
+    }
+    const picture = await createImageBitmap(video ?? file);
+    if (video) URL.revokeObjectURL(video.src);
     const scale = Math.min(1, max / Math.max(picture.width, picture.height));
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(picture.width * scale));
@@ -279,6 +351,8 @@ export interface AuthReport {
   allLoggedIn: boolean;
   /** Platforms that ran out of quota recently (generation skips them for a while). */
   quotaCooldown?: Partial<Record<ProviderName, string>>;
+  /** Set when all platforms were checked and Muse is not signed in: only videos need it. Pictures work without. */
+  videoLogin?: string;
   /** provider -> command to run in a terminal (only for providers that need it). */
   fix: Record<string, string>;
   summary: string;
@@ -295,6 +369,9 @@ const STATUS_ZH: Record<string, string> = {
 export async function authReport(providers: ProviderName[], run: RunOptions = {}): Promise<AuthReport> {
   const target = resolveBrowser();
   const status = await checkLogin(providers, run);
+  // Muse is an addition. Without it pictures work as before, so its missing login is not a fault to repair.
+  const videoLogin = providers.length > 1 && status.muse === 'logged_out' ? cliCommand('login -P muse') : undefined;
+  if (videoLogin) delete status.muse;
   const quotaCooldown = quotaCooldowns(providers);
   const fix: Record<string, string> = {};
   for (const [p, st] of Object.entries(status)) {
@@ -302,12 +379,13 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
     else if (st !== 'logged_in') fix[p] = cliCommand('status --check');
   }
   const parts = Object.entries(status).map(([p, st]) => `${p} ${STATUS_ZH[st] ?? st}`);
-  const summary =
+  const pictures =
     Object.keys(fix).length === 0
       ? `${parts.join('；')}。可以直接生图。`
       : Object.values(status).includes('logged_in')
-        ? `${parts.join('；')}。可以直接生图（自动路由会使用已登录的平台）；修复另一个平台后，额度用完时才能自动切换。`
+        ? `${parts.join('；')}。可以直接生图（自动路由会使用已登录的平台）；修复其他平台后，额度用完时才能自动切换。`
       : `${parts.join('；')}。请在终端运行对应的修复命令${Object.values(fix).some((c) => c.includes(' login ')) ? '，在弹出的窗口中手动登录 / 完成验证后关闭窗口' : ''}，然后再生图。`;
+  const summary = videoLogin ? `${pictures}生成视频需要另外登录 Muse（只在用户要视频时才需要）：${videoLogin}` : pictures;
   return {
     browser: {
       name: target.label,
@@ -321,6 +399,7 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
     status,
     allLoggedIn: Object.keys(fix).length === 0,
     ...(Object.keys(quotaCooldown).length ? { quotaCooldown } : {}),
+    ...(videoLogin ? { videoLogin } : {}),
     fix,
     summary,
   };

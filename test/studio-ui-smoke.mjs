@@ -16,13 +16,16 @@ async function exercise(page) {
   const state = {
     version: JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf-8')).version,
     rev: '1', libraryRev: '1', images: {}, jobs: [], prompts: [], imageCount: 0, browser: 'Chromium',
-    channels: ['ChatGPT', 'Gemini'].map((label) => ({ id: label.toLowerCase(), label, site: 'https://example.invalid', enabled: true, login: 'logged_in' })),
+    channels: ['ChatGPT', 'Gemini', 'Muse'].map((label) => ({
+      id: label.toLowerCase(), label, site: 'https://example.invalid', enabled: true, ...(label === 'Muse' ? { login: 'logged_out', needsConnection: true } : { login: 'logged_in' }),
+    })),
     settings: { preferredProvider: 'auto', allowFallback: true, promptPolish: true, timeoutMs: null, outputDir: 'Pictures', fixedBy: {} },
   };
   function call(tool, { op, params }) {
     if (tool === 'query_web_image_studio') {
       if (op === 'state') return state;
       if (op === 'list_images' && params.ids) return { items: params.ids.map((id) => state.images[id]).reverse() };
+      if (op === 'list_images') return { items: [], total: 0, tags: [] };
       if (op === 'check_update') return state.update;
       if (op === 'list_models') return params.provider === 'gemini' ? ['Neon', 'Fixture'] : ['instant', 'thinking'];
       if (op === 'images') {
@@ -40,7 +43,7 @@ async function exercise(page) {
         const { count, ...request } = params;
         const jobs = Array.from({ length: count }, (_, i) => ({
           id: state.rev + '-' + i, batchId: count > 1 ? state.rev : undefined, createdAt: Date.now(), request,
-          status: 'running', provider: request.provider, stage: 'drawing', images: [],
+          status: 'running', provider: request.kind === 'video' ? 'muse' : request.provider, stage: 'drawing', images: [],
         }));
         state.jobs.unshift(...jobs.slice().reverse());
         return jobs;
@@ -49,7 +52,15 @@ async function exercise(page) {
         state.jobs.find((j) => j.id === params.id).status = 'canceled';
         return null;
       }
-      if (op === 'update') return null;
+      if (op === 'update' || op === 'open') return null;
+      if (op === 'save_prompt') {
+        state.prompts.unshift({ id: 'prompt' + state.rev, createdAt: Date.now(), ...params });
+        return state.prompts[0];
+      }
+      if (op === 'login') {
+        Object.assign(state.channels.find((c) => c.id === params.provider), { login: 'logged_in', needsConnection: undefined });
+        return null;
+      }
       if (op === 'logout') {
         Object.assign(state.channels.find((c) => c.id === params.provider), { login: 'logged_out', needsConnection: true });
         return null;
@@ -73,7 +84,7 @@ async function exercise(page) {
     fs.mkdirSync(folder, { recursive: true });
     await page.screenshot({ path: path.join(folder, name + '.png') });
   }
-  const button = (name) => page.getByRole('button', { name, exact: true });
+  const button = (name, within = page) => within.getByRole('button', { name, exact: true });
   await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'no-preference' });
   await page.goto(pageUrl);
   await page.locator('#wib-provider').selectOption('gemini');
@@ -275,7 +286,7 @@ async function exercise(page) {
   assert.deepEqual(await page.locator('.references li').evaluateAll((items) => items.map((i) => i.title)), ['first.png', 'second.png']);
   assert.equal(await button('请重新选择渠道').isDisabled(), true);
   await provider.selectOption('chatgpt');
-  assert.equal(await page.getByRole('switch', { name: /自动换另一个渠道/ }).count(), 0);
+  assert.equal(await page.getByRole('switch', { name: /自动换其他渠道/ }).count(), 0);
   await button('1 张').click();
   await button('开始生成').click();
   await button('取消任务').waitFor();
@@ -287,6 +298,99 @@ async function exercise(page) {
   assert.equal(retry.params.allowFallback, false);
   assert.equal(retry.params.mode, undefined);
   assert.equal(retry.params.reasoning, undefined);
+
+  // Videos have a workbench of their own. They come from Muse, which asks for a login first.
+  assert.equal(await page.locator('.channels-now').getByText('Muse').count(), 0, 'who does not use Muse is not told about it at the top');
+  await provider.selectOption('muse');
+  await page.getByText('Muse 还没有登录，请先登录 muse.ai 的账号。').waitFor();
+  await provider.selectOption('chatgpt');
+  await button('3:2').click();
+  await button('4 张').click();
+  const form = page.locator('.composer');
+  const history = page.locator('.history li');
+  const references = page.locator('.references li');
+  const pictures = { prompt: await page.locator('#wib-prompt').inputValue(), entries: await history.count() };
+  assert.ok(pictures.prompt && pictures.entries > 1);
+  await button('视频工作台').click();
+  await form.getByText('视频由 Muse 生成，请先登录 muse.ai 的账号。').waitFor();
+  assert.equal(await button('请先登录 Muse').isDisabled(), true);
+  assert.deepEqual([await page.locator('#wib-prompt').inputValue(), await references.count(), await history.count()], ['', 0, 0], 'nothing of the pictures is here');
+  assert.equal(await page.locator('#wib-provider, .model-picker, .ground, .thirds').count(), 0, 'nor their choices and tools');
+  assert.equal(await button('1 段').getAttribute('aria-pressed'), 'true');
+  await page.locator('.canvas').getByText('先登录 Muse').waitFor();
+  await shot('video-login');
+  await button('登录 Muse', form).click();
+  await page.getByText('还没有生成过视频').waitFor();
+  assert.deepEqual(writes.at(-1), { op: 'login', params: { provider: 'muse' } });
+  await shot('video-empty');
+  // One starts from a picture. What is in the other form stays there.
+  await button('图片工作台').click();
+  await history.last().getByRole('button').click();
+  await button('修改后再试').waitFor();
+  await history.nth(1).getByRole('button').click();
+  await button('查看第 1 张').click();
+  await button('用这张图生成视频').click();
+  assert.equal(await button('视频工作台').getAttribute('aria-current'), 'page');
+  assert.deepEqual(await references.evaluateAll((items) => items.map((i) => i.title)), ['first.png']);
+  await page.locator('#wib-prompt').fill('纸船漂过湖面，镜头慢慢拉远');
+  await button('9:16').click();
+  await button('收藏', form).click();
+  await page.locator('#wib-length').selectOption('6');
+  await button('2 段').click();
+  await button('开始生成').click();
+  await button('取消第 2 段').waitFor();
+  assert.deepEqual(JSON.parse(JSON.stringify(writes.at(-1))), { op: 'generate', params: {
+    kind: 'video', durationSec: 6, prompt: '纸船漂过湖面，镜头慢慢拉远', aspectRatio: '9:16', references: [one.id], count: 2,
+  } });
+  for (const width of [400, 700, 1280]) {
+    await page.setViewportSize({ width, height: 840 });
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme });
+      const tiles = await page.locator('.drawing').evaluateAll(async (all) => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return all.map((t) => t.getBoundingClientRect().width / t.getBoundingClientRect().height);
+      });
+      assert.ok(tiles.length === 2 && tiles.every((ratio) => Math.abs(ratio - 9 / 16) < 0.02), JSON.stringify({ width, tiles }));
+      for (const part of ['.workbench', '.composer .fields']) assert.ok(await page.locator(part).evaluate((el) => el.scrollWidth <= el.clientWidth), `${part} at ${width}`);
+      await page.locator('#wib-length').scrollIntoViewIfNeeded();
+      await shot(`video-${width}-${colorScheme}`);
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await page.emulateMedia({ colorScheme: 'light' });
+  const [clip] = state.jobs.slice(0, 2).reverse();
+  finish(clip);
+  await button('查看第 1 段').click();
+  // This page may not load a video: a still, and the player of the computer.
+  await page.locator('.film img').waitFor();
+  assert.equal(await page.locator('video').count(), 0);
+  await shot('video-claude');
+  await button('用电脑上的播放器打开').click();
+  await page.waitForFunction(() => true);
+  assert.deepEqual(writes.at(-1), { op: 'open', params: { target: 'player', id: clip.id } });
+  assert.equal(await button('放大').count(), 0, 'nothing to zoom');
+  const calls = writes.length;
+  await page.locator('.composer input[type=file]').setInputFiles({ name: 'boat.mp4', mimeType: 'video/mp4', buffer: Buffer.alloc(100) });
+  await page.getByText('在 Claude 里不能上传视频').waitFor();
+  assert.equal(writes.length, calls);
+  await button('续写或修改这个视频').click();
+  assert.equal(await references.count(), 1, 'the clip alone, not the picture it was made from');
+  // Back to pictures: everything is as it was left, on the canvas too.
+  await button('图片工作台').click();
+  assert.equal(await page.locator('#wib-prompt').inputValue(), pictures.prompt);
+  assert.equal(await provider.inputValue(), 'chatgpt');
+  assert.equal(await button('4 张').getAttribute('aria-pressed'), 'true');
+  assert.equal(await references.count(), 2);
+  assert.equal(await history.count(), pictures.entries);
+  await page.locator('.picture').waitFor();
+  await shot('pictures-again');
+  // A saved prompt goes back to the workbench it came from.
+  await button('收藏', page.locator('.top')).click();
+  await page.getByRole('button', { name: /^提示词/ }).click();
+  await page.getByText(/^视频 · 9:16/).waitFor();
+  await shot('prompts');
+  await button('使用').click();
+  assert.equal(await button('视频工作台').getAttribute('aria-current'), 'page');
   assert.deepEqual(errors, []);
 }
 

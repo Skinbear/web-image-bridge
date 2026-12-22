@@ -57,6 +57,11 @@ export function openFolder(dir: string): void {
   launch(WIN ? 'explorer.exe' : MAC ? 'open' : 'xdg-open', [dir]);
 }
 
+/** With the program that the user has chosen for this kind of file. */
+export function openFile(file: string): void {
+  launch(WIN ? 'explorer.exe' : MAC ? 'open' : 'xdg-open', WIN ? [`"${file}"`] : [file], WIN);
+}
+
 export function openUrl(url: string): void {
   if (WIN) launch('rundll32.exe', ['url.dll,FileProtocolHandler', url]);
   else launch(MAC ? 'open' : 'xdg-open', [url]);

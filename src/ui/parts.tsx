@@ -2,11 +2,13 @@
 import { Component, h, type ComponentChildren, type FunctionComponent } from 'preact';
 import { useContext, useEffect, useRef, useState } from 'preact/hooks';
 import type { ChannelView, ImageSize, ImageView } from '../studio/types.js';
-import { ago, HostContext, useApp } from './app.js';
+import { ago, clock, HostContext, useApp } from './app.js';
 
 const ICONS = {
   library: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
   image: 'M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM3 16.5l5-5 4 4 3-3 6 6M15.5 9h.01',
+  play: 'M8 5.5v13l10.5-6.5z',
+  film: 'M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM10 9.2v5.6l4.8-2.8z',
   star: 'M12 3.6l2.6 5.2 5.8.9-4.2 4.1 1 5.8-5.2-2.8-5.2 2.8 1-5.8-4.2-4.1 5.8-.9z',
   settings: 'M4 7h9.5M18.5 7H20M4 17h1.5M10.5 17H20M13.5 7a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M5.5 17a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0',
   search: 'M11 4.5a6.5 6.5 0 1 0 0 13a6.5 6.5 0 0 0 0-13zM20 20l-4.3-4.3',
@@ -178,6 +180,7 @@ export const Thumb = memo(function Thumb({ image, contain }: { image?: ImageView
         : url && !now?.waiting && <img src={failed ? `${url}&try=${failed}` : url} alt="" loading="lazy" decoding="async" draggable={false} onLoad={() => setReady(url)}
           // Only the service can do better the next time. A picture that is part of the page cannot.
           onError={() => setTried({ url, failed: /^(data|blob):/.test(url) ? Infinity : failed + 1, waiting: true })} />}
+      {image?.kind === 'video' && <span class="length"><Icon name="play" size={12} filled />{!!image.durationSec && <b>{clock(image.durationSec)}</b>}</span>}
     </span>
   );
 });
@@ -266,7 +269,7 @@ export function channelStatus(c: ChannelView): { tone: 'ok' | 'warn' | 'bad' | '
   if (c.busy === 'logout') return { tone: 'idle', text: '正在退出…' };
   if (c.busy === 'checking') return { tone: 'idle', text: '正在检查…' };
   if (!c.enabled) return { tone: 'idle', text: '已停用' };
-  if (c.needsConnection) return { tone: 'warn', text: '未连接' };
+  if (c.needsConnection) return { tone: c.id === 'muse' ? 'idle' : 'warn', text: '未连接' };
   if (c.login === 'logged_out') return { tone: 'bad', text: '未登录' };
   if (c.login === 'captcha_required') return { tone: 'bad', text: '需要人机验证' };
   if (c.cooldown) return { tone: 'warn', text: '额度用完' };
@@ -280,13 +283,13 @@ export function Status({ channel, time }: { channel: ChannelView; time?: boolean
 }
 
 /** A hidden file field behind a normal button. */
-export function FileButton({ children, icon = 'upload', look, onFiles }: { children: ComponentChildren; icon?: IconName; look?: 'primary'; onFiles: (files: File[]) => unknown }) {
+export function FileButton({ children, icon = 'upload', look, videos, onFiles }: { children: ComponentChildren; icon?: IconName; look?: 'primary'; videos?: boolean; onFiles: (files: File[]) => unknown }) {
   const input = useRef<HTMLInputElement>(null);
   const [working, track] = useWorking();
   return (
     <>
       <Button icon={icon} look={look} busy={working} onClick={() => input.current!.click()}>{children}</Button>
-      <input ref={input} type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" multiple hidden onChange={(e) => {
+      <input ref={input} type="file" accept={`image/png,image/jpeg,image/webp,image/gif,image/avif${videos ? ',video/mp4,video/quicktime,video/webm' : ''}`} multiple hidden onChange={(e) => {
         const files = [...(e.currentTarget.files ?? [])];
         e.currentTarget.value = '';
         if (files.length) track(onFiles(files));
@@ -295,7 +298,8 @@ export function FileButton({ children, icon = 'upload', look, onFiles }: { child
   );
 }
 
-export const imageFiles = (data: DataTransfer | null) => [...(data?.files ?? [])].filter((f) => f.type.startsWith('image/'));
+/** The pictures and videos of a drop or a paste. */
+export const mediaFiles = (data: DataTransfer | null) => [...(data?.files ?? [])].filter((f) => /^(image|video)\//.test(f.type));
 
 /** Files may be dropped on the element these handlers are given to. */
 export function useDrop(onFiles: (files: File[]) => void) {
@@ -316,7 +320,7 @@ export function useDrop(onFiles: (files: File[]) => void) {
       e.preventDefault();
       e.stopPropagation();
       setOver(false);
-      onFiles(imageFiles(e.dataTransfer));
+      onFiles(mediaFiles(e.dataTransfer));
     },
   };
 }

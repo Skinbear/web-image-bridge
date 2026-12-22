@@ -578,5 +578,163 @@
     },
     "aspectRatioPromptTemplate": "\n\n画面比例 / Aspect ratio: {ratio}.",
     "freshStartPrompt": "\n\n（只按这条消息和随附的图片来画，不要沿用其他聊天或记忆里的图片、角色、服装、画风和构图。）"
+  },
+  "muse": {
+    "$comment": "Calibrated 2026-12-22 (zh-CN and en UI). Labels are translated, so prefer the data-* hooks. Everything is made in a side chat of its own (/thread/new).",
+    "url": "https://muse.ai/thread/new",
+    "timeouts": {
+      "navigationMs": 60000,
+      "promptReadyMs": 45000,
+      "submitMs": 15000,
+      "uploadMs": 180000,
+      "generateMs": 240000,
+      "videoMs": 900000,
+      "stableMs": 1500,
+      "pollMs": 500,
+      "busyStaleMs": 8000,
+      "idleMs": 15000
+    },
+    "dismissButtons": [
+      "[role='dialog'] button[aria-label='关闭']",
+      "[role='dialog'] button[aria-label='Close' i]"
+    ],
+    "loggedOutIndicators": [
+      "[data-testid='native-auth-access-pane']"
+    ],
+    "captchaIndicators": [
+      "iframe[src*='recaptcha']",
+      "iframe[src*='hcaptcha.com']",
+      "iframe[src*='arkoselabs']",
+      "text=/Verify you are human|confirm you're human|确认你是真人|验证你是真人/i"
+    ],
+    "captchaUrlPatterns": [
+      "/(checkpoint|challenge)/"
+    ],
+    "quotaIndicators": [
+      "[data-hatch-avatar-accessory='status-sidebar-bubble'] span[title='已用完使用额度']",
+      "[data-hatch-avatar-accessory='status-sidebar-bubble'] span[title='已用完。']",
+      "[data-hatch-avatar-accessory='status-sidebar-bubble'] span[title^='Out of usage']"
+    ],
+    "quotaExceededTexts": [
+      "达到[^。\\n]{0,24}(上限|限额|限制)",
+      "(额度|次数|配额|用量)[^。\\n]{0,10}(用完|用尽|用光|耗尽|不足|已满)",
+      "(用完|用尽|用光|耗尽|超出|超过)[^。\\n]{0,16}(额度|次数|配额|限额|上限)",
+      "(上限|限额|配额|额度)[^。\\n]{0,24}(重置|恢复)",
+      "(reached|hit|exceeded|used up|used all( of)?)\\s+(the|your|our)?[^.\\n]{0,60}\\b(limit|maximum|quota)\\b",
+      "limit (will )?resets?\\b",
+      "\\b(run|ran|are|'re) out of [^.\\n]{0,20}(usage|images?|videos?|generations?|credits?)\\b"
+    ],
+    "quotaWeakTexts": [
+      "稍后再试",
+      "明天再试",
+      "try again (later|tomorrow|in|after|at)"
+    ],
+    "quotaContextTexts": [
+      "limit",
+      "quota",
+      "\\busage\\b",
+      "上限",
+      "限额",
+      "额度",
+      "配额",
+      "次数"
+    ],
+    "quotaIgnoreTexts": [
+      "(接近|即将|快要|临近)[^。\\n]{0,10}(达到|上限|限额)",
+      "(approaching|close to|nearing|almost at)[^.\\n]{0,30}limit",
+      "字符|characters"
+    ],
+    "quotaExcludeAncestors": [
+      "[data-message-role='user']",
+      "[data-hatch-status-panel-card]",
+      "[data-testid='hatch-side-chats-panel-shell']",
+      "[data-hatch-composer-root]",
+      "nav"
+    ],
+    "pageReady": [
+      "[data-hatch-shell-hydration-state='hydrated']"
+    ],
+    "promptInput": [
+      "[data-hatch-composer-root] textarea",
+      "textarea[aria-label='消息']",
+      "textarea[aria-label='Message']"
+    ],
+    "sendButton": [
+      "[data-hatch-composer-root] button[data-pel-click='chat_send_message']:not([disabled])",
+      "[data-hatch-composer-root] button[aria-label='发送']:not([disabled])",
+      "[data-hatch-composer-root] button[aria-label='Send' i]:not([disabled])"
+    ],
+    "busyIndicators": [
+      "button[data-pel-click='chat_stop_response']",
+      "[data-testid='hatch-chat-typing-indicator']"
+    ],
+    "idleIndicators": [
+      "[data-hatch-avatar-accessory='status-sidebar-bubble'] .text-text-success",
+      "[data-hatch-avatar-accessory='status-sidebar-bubble'] span[title='已连接']",
+      "[data-hatch-avatar-accessory='status-sidebar-bubble'] span[title='Connected']"
+    ],
+    "uploadStrategy": [
+      "input",
+      "chooser"
+    ],
+    "fileInput": [
+      "[data-hatch-composer-root] input[type='file']"
+    ],
+    "uploadSteps": [
+      [
+        "[data-hatch-composer-root] button[data-pel-click='chat_tap_attachment']"
+      ]
+    ],
+    "uploadPreview": [
+      "[data-hatch-composer-root] img[src^='blob:']"
+    ],
+    "uploadPendingIndicators": [
+      "[data-hatch-composer-root] span[role='img'][aria-label]",
+      "[data-hatch-composer-root] button[data-pel-click='chat_send_message'][disabled]"
+    ],
+    "responseContainer": [
+      "[data-message-item][data-message-role='assistant']"
+    ],
+    "generatedImage": [
+      "[data-message-role='assistant'] [data-testid='hatch-chat-attachment-presentation-image'] [data-hatch-thread-media]"
+    ],
+    "generatedVideo": [
+      "[data-message-role='assistant'] [data-testid='hatch-chat-attachment-presentation-video'] [data-hatch-thread-media]"
+    ],
+    "downloadSteps": [
+      [
+        "[role='menuitem'][data-pel-click='media_download']",
+        "[role='menuitem']:text-is('下载')",
+        "[role='menuitem']:text-is('Download')"
+      ]
+    ],
+    "viewerMedia": [
+      "[role='dialog'] video",
+      "[role='dialog'] img[alt]:not([alt=''])"
+    ],
+    "errorTexts": [
+      "无法生成",
+      "不能生成",
+      "没法生成",
+      "不能帮",
+      "无法帮",
+      "违反",
+      "政策",
+      "can't create",
+      "can't generate",
+      "can't make",
+      "can't help",
+      "unable to",
+      "not able to",
+      "policy",
+      "guidelines"
+    ],
+    "taskPrompt": {
+      "image": "\n\n（请直接用图片工具，按这条消息{files}生成 1 张图片，不要先提问，也不要沿用其他对话或记忆里的图片和内容。{details}）",
+      "video": "\n\n（请直接用视频工具，按这条消息{files}生成 1 段视频，不要先提问，也不要沿用其他对话或记忆里的图片和内容。{details}）",
+      "files": "和随附的文件",
+      "duration": "时长：{seconds} 秒。",
+      "aspectRatio": "画面比例：{ratio}。"
+    }
   }
 }

@@ -1,7 +1,7 @@
-/** The image library: search, filters, details, several images at once. */
+/** The library of pictures and videos: search, filters, details, several images at once. */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import type { Channel, ImageView, LibraryPage, LibraryQuery } from '../studio/types.js';
-import { ago, CHANNEL, fileSize, keepAll, MAX_REFERENCES, useApp, useDraft, useReady } from './app.js';
+import type { Channel, ImageView, Kind, LibraryPage, LibraryQuery } from '../studio/types.js';
+import { ago, CHANNEL, clock, fileSize, keepAll, kindOf, MAX_REFERENCES, NOUN, UNIT, useApp, useDraft, useReady } from './app.js';
 import type { Host } from './host.js';
 import { Button, Choice, Dialog, Empty, FileButton, Icon, memo, Spinner, Submit, Thumb, useDrop, useWorking } from './parts.js';
 
@@ -145,8 +145,10 @@ function Details({ image, onClose, onOther }: { image: ImageView; onClose: () =>
     };
   }, [image.id, sources]);
   const { prompt } = image;
+  const kind = kindOf(image);
+  const video = kind === 'video';
   return (
-    <aside class="details" aria-label="图片详情">
+    <aside class="details" aria-label={`${NOUN[kind]}详情`}>
       <header>
         <input class="title" aria-label="名称" key={image.id + image.name} defaultValue={image.name} maxLength={100} onKeyDown={(e) => e.key === 'Enter' && !e.isComposing && e.currentTarget.blur()} onBlur={(e) => {
           const name = e.currentTarget.value.trim();
@@ -155,14 +157,12 @@ function Details({ image, onClose, onOther }: { image: ImageView; onClose: () =>
         }} />
         <Button icon="close" label="关闭详情" look="plain" onClick={onClose} />
       </header>
-      <button type="button" class="preview" title="在工作台打开" onClick={() => app.openImage(image)}><Thumb image={image} contain /></button>
-      {image.missing && <p class="note" data-bad>找不到这张图片的文件，它可能已被移动或删除。</p>}
+      <button type="button" class="preview" title={`在${NOUN[kind]}工作台打开`} onClick={() => app.openImage(image)}><Thumb image={image} contain /></button>
+      {image.missing && <p class="note" data-bad>找不到这个文件，它可能已被移动或删除。</p>}
       <div class="row">
         <Button icon="open" look="primary" onClick={() => app.openImage(image)}>在工作台打开</Button>
-        <Button icon="reference" onClick={() => {
-          app.addReferences([image]);
-          app.go('workbench');
-        }}>设为参考图</Button>
+        {!video && <Button icon="reference" onClick={() => app.addReferences('image', [image])}>设为参考图</Button>}
+        <Button icon={video ? 'reference' : 'film'} onClick={() => app.videoFrom([image])}>{video ? '续写或修改' : '生成视频'}</Button>
       </div>
       <div class="row icons">
         <Button icon="star" filled={image.favorite} pressed={!!image.favorite} label={image.favorite ? '取消收藏' : '收藏'} onClick={() => void app.update([image], { favorite: !image.favorite })} />
@@ -180,11 +180,12 @@ function Details({ image, onClose, onOther }: { image: ImageView; onClose: () =>
           <p class="quote long">{prompt}</p>
         </section>
       )}
-      {from.length > 0 && <section><h3>参考图</h3><div class="strip">{from.map((i) => <button type="button" key={i.id} title={i.name} onClick={() => onOther(i)}><Thumb image={i} /></button>)}</div></section>}
+      {from.length > 0 && <section><h3>参考</h3><div class="strip">{from.map((i) => <button type="button" key={i.id} title={i.name} onClick={() => onOther(i)}><Thumb image={i} /></button>)}</div></section>}
       <section><h3>标签</h3><Tags image={image} key={image.id} /></section>
       <dl>
         <dt>来源</dt><dd>{image.source === 'imported' ? '导入' : image.provider ? `${CHANNEL[image.provider]} 生成` : '生成'}</dd>
         {image.width && image.height && <><dt>尺寸</dt><dd>{image.width} × {image.height}</dd></>}
+        {!!image.durationSec && <><dt>时长</dt><dd>{clock(image.durationSec)}</dd></>}
         <dt>大小</dt><dd>{fileSize(image.bytes)}</dd>
         <dt>时间</dt><dd>{ago(image.createdAt)}</dd>
         <dt>文件</dt><dd class="path">{image.path}</dd>
@@ -215,7 +216,7 @@ export function Library({ favorites }: { favorites?: boolean }) {
 
   async function add(files: File[]) {
     const added = await app.upload(files);
-    if (added.length) app.toast(`已导入 ${added.length} 张图片`);
+    if (added.length) app.toast(`已导入 ${added.length} 个文件`);
   }
   function click(i: ImageView, e: MouseEvent) {
     if (!several && !e.ctrlKey && !e.metaKey && !e.shiftKey) return setOpen(i);
@@ -234,7 +235,7 @@ export function Library({ favorites }: { favorites?: boolean }) {
   }
   async function scan() {
     const found = await app.run('scan_folder', {});
-    if (found) app.toast(found.added ? `从输出文件夹加入了 ${found.added} 张图片` : '输出文件夹里没有新图片');
+    if (found) app.toast(found.added ? `从输出文件夹加入了 ${found.added} 个文件` : '输出文件夹里没有新的图片或视频');
   }
 
   const filtered = !!(query.query || query.provider || query.tag || (!favorites && query.filter !== 'all'));
@@ -243,17 +244,17 @@ export function Library({ favorites }: { favorites?: boolean }) {
       <div class="browse">
         <div class="bar">
           <label class="search" data-busy={(loading && ready) || undefined}>{loading && ready ? <Spinner /> : <Icon name="search" />}<input type="search" aria-label="搜索素材" placeholder="搜索名称、提示词、标签" value={query.query ?? ''} onInput={(e) => change({ query: e.currentTarget.value || undefined })} /></label>
-          {!favorites && <Choice<Filter> name="来源" value={query.filter ?? 'all'} options={[['all', '全部'], ['generated', '生成'], ['imported', '导入'], ['favorite', '收藏']]} onChange={(filter) => change({ filter })} />}
+          {!favorites && <Choice<Filter> name="来源" value={query.filter ?? 'all'} options={[['all', '全部'], ['generated', '生成'], ['imported', '导入'], ['video', '视频'], ['favorite', '收藏']]} onChange={(filter) => change({ filter })} />}
           <select aria-label="渠道" value={query.provider ?? ''} onChange={(e) => change({ provider: (e.currentTarget.value || undefined) as Channel | undefined })}>
-            <option value="">所有渠道</option><option value="chatgpt">ChatGPT</option><option value="gemini">Gemini</option>
+            <option value="">所有渠道</option>{Object.entries(CHANNEL).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
           <select aria-label="排序" value={query.sort} onChange={(e) => change({ sort: e.currentTarget.value as 'newest' | 'oldest' })}>
             <option value="newest">最新在前</option><option value="oldest">最早在前</option>
           </select>
           <span class="gap" />
           <Button icon="check" pressed={several} onClick={() => (several ? leave() : (setSeveral(true), setOpen(null)))}>多选</Button>
-          {!favorites && <Button icon="folder" onClick={scan} label="把输出文件夹里还没收录的图片加进来">扫描文件夹</Button>}
-          {!favorites && <FileButton look="primary" onFiles={add}>导入图片</FileButton>}
+          {!favorites && <Button icon="folder" onClick={scan} label="把输出文件夹里还没收录的图片和视频加进来">扫描文件夹</Button>}
+          {!favorites && <FileButton look="primary" videos={app.host.kind !== 'claude'} onFiles={add}>导入</FileButton>}
         </div>
         {tags.length > 0 && (
           <div class="tags filter" role="group" aria-label="标签">
@@ -262,15 +263,13 @@ export function Library({ favorites }: { favorites?: boolean }) {
         )}
         {several && (
           <div class="bar chosen">
-            <strong>已选 {picked.length} 张</strong>
+            <strong>已选 {picked.length} 个</strong>
             <Button look="plain" onClick={() => setChosen(new Set(items.map((i) => i.id)))}>全选</Button>
             <span class="gap" />
             <Button icon="star" disabled={!picked.length} onClick={() => app.update(picked, { favorite: !picked.every((i) => i.favorite) }).then(leave)}>{picked.length && picked.every((i) => i.favorite) ? '取消收藏' : '收藏'}</Button>
             <Button icon="tag" disabled={!picked.length} onClick={() => setTagging(true)}>加标签</Button>
-            <Button icon="reference" disabled={!picked.length} onClick={() => {
-              app.addReferences(picked);
-              app.go('workbench');
-            }}>设为参考图</Button>
+            <Button icon="reference" disabled={!picked.length || picked.some((i) => i.kind === 'video')} onClick={() => app.addReferences('image', picked)}>设为参考图</Button>
+            <Button icon="film" disabled={!picked.length} onClick={() => app.videoFrom(picked)}>生成视频</Button>
             <Button icon="trash" disabled={!picked.length} onClick={() => void app.remove(picked).then((gone) => gone && leave())}>删除</Button>
             <Button icon="close" label="退出多选" look="plain" onClick={leave} />
           </div>
@@ -280,12 +279,12 @@ export function Library({ favorites }: { favorites?: boolean }) {
           {items.length > 0 && <Grid items={items} chosen={several ? chosen : undefined} current={shown?.id} onClick={click} />}
           {items.length > 0 && items.length < total && <End onSeen={more} key={items.length} />}
           {ready && !items.length && (filtered
-            ? <Empty icon="search" title="没有符合条件的图片"><Button onClick={() => setQuery({ filter: favorites ? 'favorite' : 'all', sort: query.sort })}>清除筛选</Button></Empty>
+            ? <Empty icon="search" title="没有符合条件的内容"><Button onClick={() => setQuery({ filter: favorites ? 'favorite' : 'all', sort: query.sort })}>清除筛选</Button></Empty>
             : favorites
-              ? <Empty icon="star" title="还没有收藏的图片"><p>在工作台或素材库里点星标，图片就会出现在这里。</p></Empty>
-              : <Empty icon="library" title="素材库还是空的"><p>生成的图片会自动出现在这里。也可以拖入图片，或点「导入图片」。</p></Empty>)}
+              ? <Empty icon="star" title="还没有收藏"><p>在工作台或素材库里点星标，图片和视频就会出现在这里。</p></Empty>
+              : <Empty icon="library" title="素材库还是空的"><p>生成的图片和视频会自动出现在这里。也可以拖入文件，或点「导入」。</p></Empty>)}
         </div>
-        {items.length > 0 && <p class="note bar">共 {total} 张</p>}
+        {items.length > 0 && <p class="note bar">共 {total} 个</p>}
       </div>
       {shown && <Details image={shown} onClose={() => setOpen(null)} onOther={setOpen} />}
       {drop['data-over'] && <div class="drop-hint">松开鼠标，导入到素材库</div>}
@@ -303,7 +302,7 @@ function TagDialog({ images, onClose }: { images: ImageView[]; onClose: (done: b
   const [saving, track] = useWorking();
   const tags = [...new Set(text.split(/[,，、\s]+/).filter(Boolean).map((t) => t.slice(0, 30)))];
   return (
-    <Dialog title={`给 ${images.length} 张图片加标签`} onClose={() => onClose(false)}>
+    <Dialog title={`给 ${images.length} 个文件加标签`} onClose={() => onClose(false)}>
       <form onSubmit={(e) => {
         e.preventDefault();
         if (tags.length) track(update(images, { addTags: tags }, '标签已添加').then(onClose));
@@ -315,17 +314,19 @@ function TagDialog({ images, onClose }: { images: ImageView[]; onClose: (done: b
   );
 }
 
-/** Choose reference images from the library. */
-export function Picker() {
+/** Choose references for a workbench from the library: a video may also use videos. */
+export function Picker({ kind }: { kind: Kind }) {
   const { addReferences, setPicking } = useReady();
-  const draft = useDraft();
-  const [query, setQuery] = useState<LibraryQuery>({});
+  const draft = useDraft(kind);
+  const video = kind === 'video';
+  const unit = video ? '个' : UNIT.image;
+  const [query, setQuery] = useState<LibraryQuery>(video ? {} : { filter: 'picture' });
   const { items, total, ready, more } = useLibrary(query);
   const [chosen, setChosen] = useState<ReadonlyMap<string, ImageView>>(new Map());
   const free = MAX_REFERENCES - draft.references.length;
   return (
-    <Dialog title="从素材库选择参考图" wide onClose={() => setPicking(false)}>
-      <label class="search"><Icon name="search" /><input type="search" aria-label="搜索素材" placeholder="搜索名称、提示词、标签" value={query.query ?? ''} onInput={(e) => setQuery({ query: e.currentTarget.value || undefined })} /></label>
+    <Dialog title={video ? '从素材库选择参考' : '从素材库选择参考图'} wide onClose={() => setPicking(null)}>
+      <label class="search"><Icon name="search" /><input type="search" aria-label="搜索素材" placeholder="搜索名称、提示词、标签" value={query.query ?? ''} onInput={(e) => setQuery({ ...query, query: e.currentTarget.value || undefined })} /></label>
       <div class="scroll">
         {!ready && <Placeholders />}
         <Grid items={items} chosen={new Set(chosen.keys())} onClick={(i) => {
@@ -337,12 +338,12 @@ export function Picker() {
         {ready && !items.length && <Empty icon="library" title={query.query ? '没有找到' : '素材库还是空的'} />}
       </div>
       <footer>
-        <span class="note">还可以加 {free - chosen.size} 张</span>
-        <Button onClick={() => setPicking(false)}>取消</Button>
+        <span class="note">还可以加 {free - chosen.size} {unit}</span>
+        <Button onClick={() => setPicking(null)}>取消</Button>
         <Button look="primary" disabled={!chosen.size} onClick={() => {
-          addReferences([...chosen.values()]);
-          setPicking(false);
-        }}>加入 {chosen.size || ''} 张</Button>
+          addReferences(kind, [...chosen.values()]);
+          setPicking(null);
+        }}>加入 {chosen.size || ''} {unit}</Button>
       </footer>
     </Dialog>
   );

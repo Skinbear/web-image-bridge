@@ -1,7 +1,7 @@
-/** The middle of the workbench: a batch in progress or a single picture to inspect. */
+/** The middle of the workbench: a batch in progress, or a single picture or video to inspect. */
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import type { ImageView, Job, JobStage } from '../studio/types.js';
-import { ago, CHANNEL, hints, isActive, useApp, useReady } from './app.js';
+import type { ChannelView, ImageView, Job, JobStage, Kind } from '../studio/types.js';
+import { ago, CHANNEL, clock, hints, isActive, isUsable, kindOf, NOUN, UNIT, useApp, useReady } from './app.js';
 import { Button, Empty, Icon, Thumb, useImage } from './parts.js';
 
 type Zoom = 'fit' | number;
@@ -121,18 +121,45 @@ function Picture({ image, zoom, onZoom, onScale, view }: {
   );
 }
 
+/** Films are played by the browser. Claude's page may not load one: a still there, and the user's own player. */
+function Film({ video }: { video: ImageView }) {
+  const { host, run } = useApp();
+  const still = useImage(host.video ? undefined : video, 'view');
+  const [broken, setBroken] = useState(false);
+  const play = () => run('open', { target: 'player', id: video.id });
+  if (video.missing || broken) {
+    return (
+      <Empty icon="alert" title={video.missing ? '找不到这个视频的文件' : '这个视频在这里播放不了'}>
+        {video.missing ? <p>它可能已被移动、改名或删除。</p> : <Button icon="play" onClick={play}>用电脑上的播放器打开</Button>}
+      </Empty>
+    );
+  }
+  return (
+    <div class="film">
+      {host.video
+        ? <video style={video.width && video.height ? { '--ratio': `${video.width / video.height}` } : undefined} src={host.video(video)} controls loop playsInline preload="metadata" aria-label={video.prompt ?? video.name} onError={() => setBroken(true)} />
+        : <>
+          {still && <img src={still} alt={video.prompt ?? video.name} />}
+          <Button icon="play" look="primary" onClick={play}>用电脑上的播放器打开</Button>
+        </>}
+    </div>
+  );
+}
+
 function ImageActions({ image, job }: { image: ImageView; job?: Job }) {
   const app = useApp();
   const { prompt } = image;
+  const video = kindOf(image) === 'video';
   return (
     <div class="image-bar">
       <div class="about">
         <strong title={image.name}>{image.name}</strong>
-        <small>{[image.width && image.height ? `${image.width} × ${image.height}` : '', image.provider ? CHANNEL[image.provider] : '导入', ago(image.createdAt)].filter(Boolean).join(' · ')}</small>
+        <small>{[image.width && image.height ? `${image.width} × ${image.height}` : '', image.durationSec ? clock(image.durationSec) : '', image.provider ? CHANNEL[image.provider] : '导入', ago(image.createdAt)].filter(Boolean).join(' · ')}</small>
       </div>
       <Button icon="star" filled={image.favorite} pressed={!!image.favorite} label={image.favorite ? '取消收藏' : '收藏'} look="plain" onClick={() => void app.update([image], { favorite: !image.favorite }, image.favorite ? '已取消收藏' : '已加入收藏')} />
-      <Button icon="reference" label="设为参考图" look="plain" onClick={() => app.addReferences([image])} />
-      {prompt && <Button icon="again" label="沿用这张图的提示词和参数" look="plain" onClick={() => app.reuse(job?.request ?? { ...image, prompt })} />}
+      {!video && <Button icon="reference" label="设为参考图" look="plain" onClick={() => app.addReferences('image', [image])} />}
+      <Button icon={video ? 'reference' : 'film'} label={video ? '续写或修改这个视频' : '用这张图生成视频'} look="plain" onClick={() => app.videoFrom([image])} />
+      {prompt && <Button icon="again" label={`沿用这${video ? '个视频' : '张图'}的提示词和参数`} look="plain" onClick={() => app.reuse(job?.request ?? { ...image, prompt })} />}
       {prompt && <Button icon="copy" label="复制提示词" look="plain" onClick={() => void app.copy(prompt)} />}
       {app.host.download && !image.missing && <a class="button plain round" href={app.host.download(image)} download title="下载" aria-label="下载"><Icon name="download" /></a>}
       <Button icon="folder" label="打开所在文件夹" look="plain" onClick={() => app.run('open', { target: 'image', id: image.id })} />
@@ -142,7 +169,7 @@ function ImageActions({ image, job }: { image: ImageView; job?: Job }) {
 }
 
 const STAGES: Record<JobStage, string> = {
-  queued: '排队中', opening: '打开网页', uploading: '上传参考图', typing: '填写提示词', drawing: '正在生成', saving: '保存图片',
+  queued: '排队中', opening: '打开网页', uploading: '上传参考文件', typing: '填写提示词', drawing: '正在生成', saving: '正在保存',
 };
 
 /** Try each column count so e.g. two portraits can sit side by side and two landscapes can stack. */
@@ -156,7 +183,7 @@ function tileSize(width: number, height: number, count: number, ratio: number, g
   return { width: `${Math.max(60, Math.floor(w))}px`, height: `${Math.max(60, Math.floor(w / ratio))}px` };
 }
 
-function Generation({ jobs, thirds }: { jobs: Job[]; thirds: boolean }) {
+function Generation({ kind, jobs, thirds }: { kind: Kind; jobs: Job[]; thirds: boolean }) {
   const { state, run, show } = useReady();
   const grid = useRef<HTMLDivElement>(null);
   const [room, setRoom] = useState({ w: 0, h: 0 });
@@ -168,16 +195,16 @@ function Generation({ jobs, thirds }: { jobs: Job[]; thirds: boolean }) {
     observer.observe(box);
     return () => observer.disconnect();
   }, []);
-  const [x, y] = (jobs[0].request.aspectRatio ?? '1:1').split(':').map(Number);
+  const [x, y] = (jobs[0].request.aspectRatio ?? (kind === 'video' ? '16:9' : '1:1')).split(':').map(Number);
   const gap = 12;
   const size = tileSize(room.w, room.h, jobs.length, x / y, gap);
   return (
     <div ref={grid} class="generation" style={{ gap: `${gap}px` }}>
       {jobs.map((job, i) => {
-        const label = `第 ${i + 1} 张`;
+        const label = `第 ${i + 1} ${UNIT[kind]}`;
         const image = state.images[job.images[0]];
         const failed = job.status === 'failed';
-        const reason = failed ? '生成失败' : job.status === 'canceled' ? '已取消' : '图片已移除';
+        const reason = failed ? '生成失败' : job.status === 'canceled' ? '已取消' : `${NOUN[kind]}已移除`;
         return (
           <div class="generation-tile" key={job.id} style={{ ...size, '--delay': `${-i * 1.3}s` }}>
             {isActive(job) ? <>
@@ -191,7 +218,7 @@ function Generation({ jobs, thirds }: { jobs: Job[]; thirds: boolean }) {
               <Button class="cancel" label={jobs.length === 1 ? '取消任务' : `取消${label}`} icon="close" onClick={() => run('cancel_job', { id: job.id })} />
             </> : (
               <button type="button" class="inspect" data-bad={failed || undefined} aria-label={image ? `查看${label}` : `${label}，${reason}，查看详情`}
-                onClick={() => show({ job: job.id, index: 0, detail: true })}>
+                onClick={() => show(kind, { job: job.id, index: 0, detail: true })}>
                 {image ? <Thumb image={image} contain /> : <><Icon name={failed ? 'alert' : 'close'} />{reason}</>}
               </button>
             )}
@@ -203,15 +230,18 @@ function Generation({ jobs, thirds }: { jobs: Job[]; thirds: boolean }) {
   );
 }
 
-function Failure({ job }: { job: Job }) {
+function Failure({ kind, job }: { kind: Kind; job: Job }) {
   const app = useReady();
   const { error } = job;
   const busy = app.state.channels.some((c) => c.busy);
-  const disabled = app.state.channels.some((c) => c.id === job.request.provider && !c.enabled);
-  const signIn = /AUTH|CAPTCHA|UNAVAILABLE/.test(error?.code ?? '') ? app.state.channels.filter((c) => c.enabled && ['logged_out', 'captcha_required'].includes(c.login)) : [];
+  const video = kind === 'video';
+  // Videos are always made by Muse, also when it is switched off for pictures.
+  const disabled = !video && app.state.channels.some((c) => c.id === job.request.provider && !c.enabled);
+  const asked = (c: ChannelView) => (video || job.request.provider === 'muse' ? c.id === 'muse' : isUsable(c));
+  const signIn = /AUTH|CAPTCHA|UNAVAILABLE/.test(error?.code ?? '') ? app.state.channels.filter((c) => asked(c) && ['logged_out', 'captcha_required'].includes(c.login)) : [];
   return (
     <div class="card job" data-bad={job.status === 'failed' || undefined}>
-      <h2>{job.status === 'canceled' ? '任务已取消' : '没有生成图片'}</h2>
+      <h2>{job.status === 'canceled' ? '任务已取消' : `没有生成${NOUN[kind]}`}</h2>
       {error && <p>{error.reason}</p>}
       {error?.platforms && <ul>{error.platforms.map((p) => <li key={p}>{p}</li>)}</ul>}
       {error && hints(error.recovery).map((r) => <p class="note" key={r}>{r}</p>)}
@@ -225,8 +255,8 @@ function Failure({ job }: { job: Job }) {
   );
 }
 
-export function Canvas({ image, job, index, overview, canGoBack }: {
-  image?: ImageView; job?: Job; index: number; overview?: Job[]; canGoBack: boolean;
+export function Canvas({ kind, image, job, index, overview, canGoBack }: {
+  kind: Kind; image?: ImageView; job?: Job; index: number; overview?: Job[]; canGoBack: boolean;
 }) {
   const app = useReady();
   const [view, setView] = useView();
@@ -249,20 +279,23 @@ export function Canvas({ image, job, index, overview, canGoBack }: {
   const larger = STEPS.find((s) => s > scale + 0.005);
   const smaller = STEPS.findLast((s) => s < scale - 0.005);
   const percent = `${Math.round(scale * 100)}%`;
+  // Background, lines and zoom are for judging a picture. A video has the controls of its player.
+  const video = kind === 'video';
+  const thirds = view.thirds && !video;
 
   return (
     <section class="canvas" ref={frame} data-large={large || undefined} aria-label="画布" onKeyDown={(e) => e.key === 'Escape' && setLarge(false)}>
       <div class="tools">
-        {canGoBack && job && <Button icon="library" label="返回本批图片" look="plain" onClick={() => app.show({ job: job.id, index: 0 })} />}
-        <div class="grounds" role="group" aria-label="背景">
+        {canGoBack && job && <Button icon="library" label={`返回本批${NOUN[kind]}`} look="plain" onClick={() => app.show(kind, { job: job.id, index: 0 })} />}
+        {!video && <div class="grounds" role="group" aria-label="背景">
           {GROUNDS.map(([g, label]) => <button type="button" key={g} class="ground" data-ground={g} title={`背景：${label}`} aria-label={`背景：${label}`} aria-pressed={view.ground === g} onClick={() => setView({ ground: g })} />)}
           <label class="ground" title="背景：自选颜色" data-pressed={view.ground.startsWith('#') || undefined}>
             <input type="color" aria-label="自选背景颜色" value={view.ground.startsWith('#') ? view.ground : '#7a8290'} onInput={(e) => setView({ ground: e.currentTarget.value })} />
           </label>
-        </div>
-        <Button icon="thirds" label="九宫格构图线" look="plain" pressed={view.thirds} onClick={() => setView({ thirds: !view.thirds })} />
+        </div>}
+        {!video && <Button icon="thirds" label="九宫格构图线" look="plain" pressed={view.thirds} onClick={() => setView({ thirds: !view.thirds })} />}
         <span class="gap" />
-        {image && <>
+        {image && !video && <>
           <Button icon="minus" label="缩小" look="plain" disabled={!smaller} onClick={() => setZoom(smaller!)} />
           <select aria-label="缩放" value={zoom === 'fit' ? 'fit' : 'now'} onChange={(e) => setZoom(e.currentTarget.value === 'fit' ? 'fit' : Number(e.currentTarget.value))}>
             <option value="fit">适应窗口</option>
@@ -273,17 +306,18 @@ export function Canvas({ image, job, index, overview, canGoBack }: {
         </>}
         <Button icon={large ? 'shrink' : 'expand'} label={large ? '退出全屏' : '全屏'} look="plain" onClick={toggleLarge} />
       </div>
-      <div class="frame" data-ground={view.ground.startsWith('#') ? 'color' : view.ground} style={{ '--ground': view.ground }}>
-        {image ? <Picture key={image.id} image={image} zoom={zoom} view={view} onZoom={setZoom} onScale={setScale} />
-          : overview ? <Generation jobs={overview} thirds={view.thirds} />
-          : job && isActive(job) ? <Generation jobs={[job]} thirds={view.thirds} />
-            : job && job.status !== 'done' ? <Failure job={job} />
-              : job ? <Empty icon="image" title="图片已不在素材库里"><p>它可能已被删除。</p></Empty>
-                : <Welcome />}
+      <div class="frame" data-ground={video ? 'plain' : view.ground.startsWith('#') ? 'color' : view.ground} style={{ '--ground': view.ground }}>
+        {image && video ? <Film key={image.id} video={image} />
+          : image ? <Picture key={image.id} image={image} zoom={zoom} view={view} onZoom={setZoom} onScale={setScale} />
+          : overview ? <Generation kind={kind} jobs={overview} thirds={thirds} />
+          : job && isActive(job) ? <Generation kind={kind} jobs={[job]} thirds={thirds} />
+            : job && job.status !== 'done' ? <Failure kind={kind} job={job} />
+              : job ? <Empty icon={video ? 'film' : 'image'} title={`${NOUN[kind]}已不在素材库里`}><p>它可能已被删除。</p></Empty>
+                : <Welcome kind={kind} />}
       </div>
       {!overview && job && job.images.length > 1 && (
         <div class="strip">
-          {job.images.map((id, i) => <button type="button" key={id} aria-label={`第 ${i + 1} 张`} aria-pressed={i === index} onClick={() => app.show({ job: job.id, index: i, detail: true })}><Thumb image={app.state.images[id]} /></button>)}
+          {job.images.map((id, i) => <button type="button" key={id} aria-label={`第 ${i + 1} 张`} aria-pressed={i === index} onClick={() => app.show(kind, { job: job.id, index: i, detail: true })}><Thumb image={app.state.images[id]} /></button>)}
         </div>
       )}
       {job?.fallbackReason && image && <p class="note bar">{job.fallbackReason}，这张图由 {job.provider ? CHANNEL[job.provider] : '另一个渠道'} 完成。</p>}
@@ -292,22 +326,25 @@ export function Canvas({ image, job, index, overview, canGoBack }: {
   );
 }
 
-function Welcome() {
+/** Nothing made here yet. */
+function Welcome({ kind }: { kind: Kind }) {
   const { state, login, run } = useReady();
-  const usable = state.channels.filter((c) => c.enabled);
-  const ready = usable.some((c) => c.login === 'logged_in');
-  const checking = usable.some((c) => c.busy);
+  const video = kind === 'video';
+  // Muse makes the videos also when it is switched off for pictures.
+  const channels = state.channels.filter((c) => (video ? c.id === 'muse' : c.enabled));
+  const ready = channels.some((c) => c.login === 'logged_in');
+  const busy = state.channels.some((c) => c.busy);
+  const checking = channels.some((c) => c.busy === 'checking');
+  if (ready) {
+    return <Empty icon={video ? 'film' : 'image'} title={`还没有生成过${NOUN[kind]}`}><p>写好提示词，点「开始生成」。{video ? '也可以加入图片，让它动起来。' : ''}</p></Empty>;
+  }
   return (
-    <Empty icon="image" title={ready ? '还没有选中图片' : '先登录一个渠道'}>
-      {ready
-        ? <p>从左侧选择一张图片，或在右侧开始新的生成。</p>
-        : <>
-          <p>工作室用你自己的 ChatGPT 或 Gemini 网页账号生图。登录一次就会记住。</p>
-          <div class="row">
-            {usable.map((c) => <Button key={c.id} icon="login" busy={c.busy === 'login'} disabled={checking} onClick={() => login(c.id)}>登录 {c.label}</Button>)}
-          </div>
-          <Button look="plain" busy={usable.some((c) => c.busy === 'checking')} disabled={checking} onClick={() => run('check_login', {})}>{checking ? '正在检查登录状态…' : '以前登录过？检查登录状态'}</Button>
-        </>}
+    <Empty icon={video ? 'film' : 'image'} title={video ? '先登录 Muse' : '先登录一个渠道'}>
+      <p>{video ? '视频由 Muse 生成，用的是你自己的 muse.ai 网页账号。' : '图片由你自己的网页账号生成。'}登录一次就会记住。</p>
+      <div class="row">
+        {channels.map((c) => <Button key={c.id} icon="login" busy={c.busy === 'login'} disabled={busy} onClick={() => login(c.id)}>登录 {c.label}</Button>)}
+      </div>
+      {channels.some((c) => !c.needsConnection) && <Button look="plain" busy={checking} disabled={busy} onClick={() => run('check_login', video ? { provider: 'muse' } : {})}>{checking ? '正在检查登录状态…' : '以前登录过？检查登录状态'}</Button>}
     </Empty>
   );
 }

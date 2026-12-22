@@ -8,9 +8,12 @@
  *   quotaIgnoreTexts        limits that do not stop image generation (e.g. "replies will use another model")
  *   quotaExcludeAncestors   sidebar, composer, the user's own message
  *   quotaHttpPatterns       POST URLs whose 429 means the generation was rejected
+ *   quotaIndicators         selectors of what only shows while the account is out of quota
  */
 import type { Page, Response } from 'playwright-core';
 import type { Logger } from '../utils/logger.js';
+import { firstVisible } from './locators.js';
+import type { MediaKind } from './types.js';
 
 export interface QuotaConfig {
   quotaExceededTexts?: string[];
@@ -19,6 +22,7 @@ export interface QuotaConfig {
   quotaIgnoreTexts?: string[];
   quotaExcludeAncestors?: string[];
   quotaHttpPatterns?: string[];
+  quotaIndicators?: string[];
 }
 
 /** One place on the page whose text matches a quota pattern. */
@@ -182,6 +186,9 @@ export async function scanQuotaTexts(page: Page, cfg: QuotaConfig): Promise<Quot
 /** A limit message must stay this long while the site still looks busy (it may be about to deliver). */
 const BUSY_CONFIRM_MS = 5000;
 
+/** Limits that are on the page before anything was sent count when they are about what is to be made. */
+const ABOUT: Record<MediaKind, RegExp> = { image: /图|image|picture/i, video: /视频|video/i };
+
 interface HttpLimit {
   message: string;
   retryHint?: string;
@@ -199,6 +206,7 @@ export class QuotaWatcher {
     private readonly cfg: QuotaConfig,
     private readonly prompt: string,
     private readonly log: Logger,
+    private readonly kind: MediaKind = 'image',
   ) {}
 
   start(): void {
@@ -240,18 +248,34 @@ export class QuotaWatcher {
    * on the page (often about chat) cannot explain a later timeout or failed upload.
    */
   async before(): Promise<QuotaHit | null> {
+    const sign = await this.sign();
+    if (sign) return sign;
     const hits = await this.texts();
-    const image = hits.find((h) => /图|image|picture/i.test(h.text));
-    if (image) return QuotaWatcher.toHit(image);
+    const about = hits.find((h) => ABOUT[this.kind].test(h.text));
+    if (about) return QuotaWatcher.toHit(about);
     this.baseline = new Set(hits.map((h) => h.text));
     return null;
+  }
+
+  /** The site itself says that the account is out of quota. */
+  private async sign(): Promise<QuotaHit | null> {
+    if (!this.cfg.quotaIndicators?.length || this.page.isClosed()) return null;
+    const found = await firstVisible(this.page, this.cfg.quotaIndicators, 0);
+    if (!found) return null;
+    const message = (await found.innerText({ timeout: 1000 }).catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 300);
+    return { source: 'text', message: message || 'out of usage', retryHint: extractRetryHint(message) };
   }
 
   private async freshText(): Promise<QuotaTextHit | undefined> {
     return (await this.texts()).find((h) => !this.baseline.has(h.text));
   }
 
-  /** While waiting for the result or explaining a failure. */
+  /** After a failure: whether a limit was the reason. */
+  async explain(): Promise<QuotaHit | null> {
+    return await this.sign() ?? this.check();
+  }
+
+  /** While waiting for the result. The site's sign is not enough here: the last result may be on its way. */
   async check(busy = false): Promise<QuotaHit | null> {
     if (this.http) return this.httpHit(this.http);
     const fresh = await this.freshText();

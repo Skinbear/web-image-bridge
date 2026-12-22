@@ -49,11 +49,11 @@ export function UpdateNotice() {
   }
   return (
     <div class="update" role="status" data-bad={!step && !done && !!failed || undefined}>
-      {step ? <><span class="spinner" /><p>{step}…<small>更新完成前请不要生成图片，也不要关掉电脑。{host.kind === 'web' && '完成后会自动打开新页面。'}</small></p></>
+      {step ? <><span class="spinner" /><p>{step}…<small>更新完成前请不要开始生成，也不要关掉电脑。{host.kind === 'web' && '完成后会自动打开新页面。'}</small></p></>
         : done ? <><Icon name="check" /><p>已更新到 {done}<small>{RESTART[host.kind]}</small></p><Button icon="close" look="plain" label="知道了" onClick={hide} /></>
           : <>
               <Icon name={failed ? 'alert' : 'download'} />
-              <p>{failed ? '更新没有完成' : `有新版本 ${latest}`}<small>{failed ?? `现在是 ${version}。登录、设置和图片都会保留。`}</small></p>
+              <p>{failed ? '更新没有完成' : `有新版本 ${latest}`}<small>{failed ?? `现在是 ${version}。登录、设置和已保存的文件都会保留。`}</small></p>
               <Button look="primary" busy={starting} onClick={start}>{starting ? '正在开始…' : failed ? '再试一次' : '更新'}</Button>
               <Button look="plain" onClick={hide}>以后再说</Button>
             </>}

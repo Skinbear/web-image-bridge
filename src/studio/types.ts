@@ -1,14 +1,17 @@
 /** Data and operations shared by the studio service and its pages (src/ui). No imports. */
 
-export type Channel = 'chatgpt' | 'gemini';
+export type Channel = 'chatgpt' | 'gemini' | 'muse';
 export type ChannelChoice = 'auto' | Channel;
 export const REASONING = ['instant', 'low', 'medium', 'high', 'max'] as const;
 export type Reasoning = typeof REASONING[number];
+export type Kind = 'image' | 'video';
 
 // ----- library ---------------------------------------------------------------------------
 
 export interface LibraryItem {
   id: string;
+  /** Absent for a picture. */
+  kind?: 'video';
   /** Absolute path of the file. */
   path: string;
   name: string;
@@ -17,10 +20,12 @@ export interface LibraryItem {
   width: number | null;
   height: number | null;
   bytes: number;
+  /** Of a video, in seconds. */
+  durationSec?: number;
   prompt?: string;
   provider?: Channel;
   aspectRatio?: string;
-  /** Library ids of the reference images it was made from. */
+  /** Library ids of the reference files it was made from. */
   references?: string[];
   favorite?: boolean;
   tags?: string[];
@@ -39,7 +44,7 @@ export interface LibraryQuery {
   ids?: string[];
   /** Words that must all occur in the name, prompt or tags. */
   query?: string;
-  filter?: 'all' | 'generated' | 'imported' | 'favorite';
+  filter?: 'all' | 'generated' | 'imported' | 'favorite' | 'picture' | 'video';
   provider?: Channel;
   tag?: string;
   sort?: 'newest' | 'oldest';
@@ -56,6 +61,8 @@ export interface LibraryPage {
 
 export interface SavedPrompt {
   id: string;
+  /** Absent for a picture. */
+  kind?: 'video';
   title?: string;
   text: string;
   aspectRatio?: string;
@@ -65,6 +72,10 @@ export interface SavedPrompt {
 // ----- jobs ------------------------------------------------------------------------------
 
 export interface GenerateRequest {
+  /** Default "image". A video is made by Muse, whatever `provider` says. */
+  kind?: Kind;
+  /** Length of a video in seconds. Muse decides when omitted. */
+  durationSec?: number;
   /** Goes to the web app as it is. */
   prompt: string;
   provider?: ChannelChoice;
@@ -74,9 +85,9 @@ export interface GenerateRequest {
   reasoning?: Reasoning;
   /** Without effect: pages up to 0.5.3 send it. */
   polish?: boolean;
-  /** Library ids. */
+  /** Library ids. For a video also of clips. */
   references?: string[];
-  /** Independent images: one job each. */
+  /** Independent results: one job each. */
   count?: number;
 }
 
@@ -119,7 +130,7 @@ export interface ChannelView {
   enabled: boolean;
   /** Last known state; "unknown" before the first check. */
   login: LoginStatus;
-  /** An existing Google session alone does not connect Gemini to the bridge. */
+  /** Needs a login of its own first: a Google session alone does not connect Gemini, and Muse is an addition. */
   needsConnection?: boolean;
   checkedAt?: number;
   /** Quota ran out a moment ago: a readable sentence. */
@@ -177,6 +188,7 @@ export interface StudioState {
   version: string;
   /** WIB_SERIAL overrides the default parallel workbench. */
   serial?: boolean;
+  /** Newest first, and the newest of each kind: pictures and videos have separate histories. */
   jobs: Job[];
   /** Results and reference images of `jobs`, by id. */
   images: Record<string, ImageView>;
@@ -194,8 +206,11 @@ export type ImageSize = 'thumb' | 'view' | 'full';
 
 /** name: [parameters, result]. */
 export interface ReadOps {
-  /** `since` + `waitMs`: answer when something changed, or after the wait. */
-  state: [{ since?: string; waitMs?: number }, StudioState];
+  /**
+   * `since` + `waitMs`: answer when something changed, or after the wait. `muse`: the page knows Muse and
+   * videos. Pages up to 0.6.0 do not (a copy in Claude's sidebar may be one) and get what they can show.
+   */
+  state: [{ since?: string; waitMs?: number; muse?: boolean }, StudioState];
   list_images: [LibraryQuery, LibraryPage];
   /** Opens the channel's site in the background to see whether it is signed in. */
   check_login: [{ provider?: Channel }, ChannelView[]];
@@ -213,7 +228,7 @@ export interface WriteOps {
   /** Moves the files to the recycle bin unless `keepFiles`. */
   delete_images: [{ ids: string[]; keepFiles?: boolean }, { deleted: number }];
   scan_folder: [Record<string, never>, { added: number }];
-  save_prompt: [{ id?: string; title?: string; text: string; aspectRatio?: string }, SavedPrompt];
+  save_prompt: [{ id?: string; kind?: Kind; title?: string; text: string; aspectRatio?: string }, SavedPrompt];
   delete_prompts: [{ ids: string[] }, null];
   save_settings: [SettingsPatch, StudioSettings];
   clear_cooldown: [{ provider: Channel }, null];
@@ -221,8 +236,8 @@ export interface WriteOps {
   login: [{ provider: Channel }, null];
   /** Sign out locally, only in the dedicated profile. */
   logout: [{ provider: Channel }, null];
-  /** Shows the image in its folder, the output folder, or the studio in the browser. */
-  open: [{ target: 'image' | 'folder' | 'studio'; id?: string }, null];
+  /** Shows the file in its folder, plays it in the user's own program, shows the output folder, or the studio in the browser. */
+  open: [{ target: 'image' | 'player' | 'folder' | 'studio'; id?: string }, null];
   /** Installs the newest version. `state` tells how far it is. `reopen`: then opens the studio in the browser. */
   update: [{ reopen?: boolean }, null];
 }

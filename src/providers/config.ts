@@ -27,10 +27,14 @@ const selectors = {
   loggedOutIndicators: strings.default([]),
   loggedOutStrongIndicators: strings.optional(),
   captchaIndicators: strings.optional(),
+  /** Present as soon as the page reacts to what is typed or attached. */
+  pageReady: strings.optional(),
   promptInput: strings.min(1),
   sendButton: strings.default([]),
   busyIndicators: strings.default([]),
   doneIndicators: strings.optional(),
+  /** The site has nothing left to do. For sites that go on working after their answer has ended. */
+  idleIndicators: strings.optional(),
   fileInput: strings.default([]),
   uploadPreview: strings.optional(),
   uploadPendingIndicators: strings.default([]),
@@ -38,8 +42,13 @@ const selectors = {
   responseContainer: strings.default([]),
   conversationLinks: strings.optional(),
   generatedImage: strings,
+  generatedVideo: strings.optional(),
+  /** The opened result: its file is the original. */
+  viewerMedia: strings.optional(),
   excludeAncestors: strings.optional(),
   quotaExcludeAncestors: strings.optional(),
+  /** Visible only while the account cannot make anything. */
+  quotaIndicators: strings.optional(),
   downloadButton: strings.default([]),
   modelListButton: strings.optional(),
   modelRows: strings.optional(),
@@ -58,9 +67,11 @@ const config = z.object({
     submitMs: ms.default(10_000),
     uploadMs: ms.default(90_000),
     generateMs: ms.default(240_000),
+    videoMs: ms.default(900_000),
     stableMs: z.number().int().nonnegative(),
     pollMs: ms,
     busyStaleMs: ms.optional(),
+    idleMs: ms.default(15_000),
   }),
   captchaUrlPatterns: patterns,
   captchaTitlePatterns: patterns,
@@ -88,13 +99,24 @@ const config = z.object({
   aspectRatioPromptTemplate: z.string().optional(),
   /** Added to every prompt on sites that carry pictures over from earlier chats. */
   freshStartPrompt: z.string().optional(),
+  /** Sites where a chat makes everything: the lines after the prompt say what to make. */
+  taskPrompt: z.object({
+    image: z.string(),
+    video: z.string(),
+    /** Replaces {files} when something is attached. */
+    files: z.string(),
+    /** Joined, they replace {details}. */
+    duration: z.string(),
+    aspectRatio: z.string(),
+  }).optional(),
 });
 export type ProviderConfig = z.infer<typeof config>;
 
 let cached: { file: string; raw: Record<string, unknown>; parsed: Partial<Record<ProviderName, ProviderConfig>> } | undefined;
 
 export function selectorsFor(name: ProviderName): ProviderConfig {
-  const file = process.env.WIB_SELECTORS || path.join(PROJECT_ROOT, 'config', 'selectors.json');
+  const bundled = path.join(PROJECT_ROOT, 'config', 'selectors.json');
+  const file = process.env.WIB_SELECTORS || bundled;
   if (cached?.file !== file) {
     try {
       const raw = readJson(file);
@@ -106,7 +128,9 @@ export function selectorsFor(name: ProviderName): ProviderConfig {
   }
   const existing = cached.parsed[name];
   if (existing) return existing;
-  const parsed = config.safeParse(cached.raw[name]);
+  // A file of the user's own from before 0.7.0 has no Muse.
+  const entry = cached.raw[name] ?? (name === 'muse' ? (readJson(bundled) as Record<string, unknown>).muse : undefined);
+  const parsed = config.safeParse(entry);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     const field = [name, ...issue.path].join('.');

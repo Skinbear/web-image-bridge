@@ -1,4 +1,4 @@
-/** Image persistence: validation, extension detection, collision-free naming, de-duplication. */
+/** Results on disk: validation, extension detection, collision-free naming, de-duplication. Videos: video.ts. */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -45,9 +45,12 @@ export function imageMarkdown(file: string, alt: string): string {
   return `![${text || path.parse(file).name.replace(/[[\]\\]/g, '')}](<${address}>)`;
 }
 
+/** Chats do not play local videos: a link opens the file. */
+export const videoMarkdown = (file: string, alt: string): string => imageMarkdown(file, alt).slice(1);
+
 export function sanitizeBaseName(name: string): string {
   const cleaned = name
-    .replace(/\.(png|jpe?g|webp|gif|avif|bmp|heic|heif)$/i, '') // extension comes from the actual bytes
+    .replace(/\.(png|jpe?g|webp|gif|avif|bmp|heic|heif|mp4|webm|mov|m4v)$/i, '') // extension comes from the actual bytes
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
     .replace(/\s+/g, '_')
     .replace(/^\.+/, '')
@@ -94,8 +97,9 @@ export function writeUnique(dir: string, base: string, ext: string, buf: Buffer)
   }
 }
 
-export class ImageSaver {
-  readonly images: SavedImage[] = [];
+/** Saves the results of one task under one name. */
+export abstract class Saver<T extends { path: string }> {
+  readonly saved: T[] = [];
   private readonly seen = new Set<string>();
   private readonly base: string;
 
@@ -109,18 +113,33 @@ export class ImageSaver {
     this.base = filename ? sanitizeBaseName(filename) : `${provider}-${timestamp()}-${slugFromPrompt(prompt)}`;
   }
 
+  /** The file extension. Throws on invalid data. */
+  protected abstract check(buf: Buffer): string;
+  protected abstract describe(file: string, buf: Buffer): T;
+
   /** Returns the absolute saved path, or null when the buffer is a duplicate. Throws on invalid data. */
   save(buf: Buffer): string | null {
-    const v = validateImage(buf);
-    if (!v.ok) throw new Error(`Invalid image data: ${v.reason}`);
+    const ext = this.check(buf);
     const hash = crypto.createHash('sha1').update(buf).digest('hex');
     if (this.seen.has(hash)) return null;
-    const name = this.images.length ? this.base + '_' + (this.images.length + 1) : this.base;
-    const file = writeUnique(this.outputDir, name, v.ext, buf);
-    const size = imageSize(buf);
-    this.images.push({ path: file, width: size?.width ?? null, height: size?.height ?? null, bytes: buf.length });
+    const name = this.saved.length ? this.base + '_' + (this.saved.length + 1) : this.base;
+    const file = writeUnique(this.outputDir, name, ext, buf);
+    this.saved.push(this.describe(file, buf));
     this.seen.add(hash);
     return file;
+  }
+}
+
+export class ImageSaver extends Saver<SavedImage> {
+  protected check(buf: Buffer): string {
+    const v = validateImage(buf);
+    if (!v.ok) throw new Error(`Invalid image data: ${v.reason}`);
+    return v.ext;
+  }
+
+  protected describe(file: string, buf: Buffer): SavedImage {
+    const size = imageSize(buf);
+    return { path: file, width: size?.width ?? null, height: size?.height ?? null, bytes: buf.length };
   }
 }
 

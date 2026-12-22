@@ -123,7 +123,7 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
     QUOTA_COOLDOWN_MINUTES: '20',
     PROXY_SERVER: 'http://127.0.0.1:1', BROWSER_VISIBILITY: 'headless', SHOW_BROWSER: '0',
   };
-  for (const k of ['BROWSER_CDP_URL', 'GEMINI_VISIBILITY', 'CHATGPT_VISIBILITY', 'WIB_DEBUG', 'WIB_SERIAL', 'PROMPT_POLISH']) delete env[k];
+  for (const k of ['BROWSER_CDP_URL', 'GEMINI_VISIBILITY', 'CHATGPT_VISIBILITY', 'MUSE_VISIBILITY', 'WIB_DEBUG', 'WIB_SERIAL', 'PROMPT_POLISH']) delete env[k];
   const cli = async (...args) => (await promisify(execFile)(process.execPath, [dist('cli'), ...args], {
     env, encoding: 'utf-8', windowsHide: true, timeout: 100_000,
   })).stdout;
@@ -186,6 +186,12 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
     assert.equal(info.appHome, path.join(home, '.web-image-bridge'));
     assert.equal(info.sharedBrowser, 'not running');
     isolated = true;
+    // What the browser would do with a file that nobody takes. Never the real folder of whoever runs this test.
+    const stray = path.join(home, 'stray');
+    const preferences = path.join(info.appHome, 'profiles', info.browser.id, 'Default', 'Preferences');
+    fs.mkdirSync(stray);
+    fs.mkdirSync(path.dirname(preferences), { recursive: true });
+    fs.writeFileSync(preferences, JSON.stringify({ download: { default_directory: stray }, savefile: { default_directory: stray } }), 'utf-8');
     // Both guest pages show the composer before the sign-in link. Use the real
     // bundled login selectors, with all requests confined to loopback.
     const normalConfig = fs.readFileSync(file, 'utf-8');
@@ -297,6 +303,8 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
     const unread = await client.callTool({ name: 'query_web_image_studio', arguments: { op: 'list_models', params: { provider: 'gemini' } } });
     assert.ok(unread.isError && unread.content[0].text.includes('没有加载完'), unread.content[0].text);
     assert.equal(loading.length, 0);
+
+    assert.deepEqual(fs.readdirSync(stray), [], 'every download of the parallel pages was taken');
 
     // A change in the studio reaches a chat model that is already connected.
     const rule = async () => (await client.listTools()).tools.find((t) => t.name === 'generate_web_image').description.match(/提示词润色：(已..)/)[1];

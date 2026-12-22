@@ -48,6 +48,9 @@ function explain(e: unknown): OpError {
 
 /** Large photos are scaled down until they fit. */
 async function encode(file: File, limit: number): Promise<{ name: string; data: string }> {
+  if (file.type.startsWith('video/')) {
+    throw failure('INVALID_INPUT', `「${file.name}」没有加入：在 Claude 里不能上传视频。`, ['请在浏览器里打开工作室再上传；也可以把视频放进保存位置，再到素材库点「扫描文件夹」。']);
+  }
   const picture = await createImageBitmap(file).catch(() => {
     throw failure('INVALID_INPUT', `「${file.name}」不是可用的图片。支持 PNG、JPG、WebP、GIF、AVIF。`);
   });

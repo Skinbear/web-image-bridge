@@ -5,15 +5,16 @@
 import { serialMode } from '../browser/queue.js';
 import type { ErrorReport } from '../errors.js';
 import type { RoutedResult, RouteRequest } from '../providers/router.js';
-import type { RunHooks } from '../providers/types.js';
+import type { MediaKind, RunHooks } from '../providers/types.js';
 import { CancelledError } from '../utils/cancel.js';
 import { createLogger } from '../utils/logger.js';
 import { newId } from './library.js';
 import { JsonStore } from './store.js';
-import type { Channel, GenerateRequest, Job, JobError, JobStage } from './types.js';
+import type { GenerateRequest, Job, JobError, JobStage } from './types.js';
 
 const log = createLogger('jobs');
 const HISTORY = 200;
+/** For pictures and for videos: four videos take minutes and must not hold up the pictures. */
 const MAX_PARALLEL = 4;
 
 export interface JobDeps {
@@ -23,8 +24,8 @@ export interface JobDeps {
   /** Library ids of the saved files. */
   idsOf: (files: string[]) => string[];
   describe: (e: unknown, provider?: string) => ErrorReport;
-  /** Platform a request would try first. Keep separate batches on the same platform in order. */
-  firstPlatform: (route: RouteRequest) => Channel;
+  /** Where a request would start (a platform, or its videos). Separate batches in the same place stay in order. */
+  firstPlace: (route: RouteRequest) => string;
   onChange: () => void;
   /** Queued jobs wait while this is true; call start() when it no longer is. */
   onHold?: () => boolean;
@@ -38,15 +39,21 @@ function stageOf(message: string): JobStage | undefined {
   if (/^Uploading/.test(message)) return 'uploading';
   if (/^Typing/.test(message)) return 'typing';
   if (/^(Prompt submitted|Following|Waiting)/.test(message)) return 'drawing';
-  if (/^Got \d+ image/.test(message)) return 'saving';
+  if (/^Got \d+ (image|video)/.test(message)) return 'saving';
   return undefined;
+}
+
+/** Newest first. Counted for each kind: many pictures must not push the videos out of their own history. */
+function newest(jobs: readonly Job[], limit: number): Job[] {
+  const seen = { image: 0, video: 0 };
+  return [...jobs].reverse().filter((j) => ++seen[j.request.kind ?? 'image'] <= limit);
 }
 
 export class JobQueue {
   private readonly store: JsonStore<Job[]>;
   /** Oldest first. The file only follows it: this process is the only writer. */
   private jobs: Job[];
-  private readonly runningJobs = new Map<string, { platform: Channel; batchId?: string; abort: AbortController }>();
+  private readonly runningJobs = new Map<string, { kind: MediaKind; place: string; batchId?: string; abort: AbortController }>();
   private stopping = false;
 
   constructor(private readonly deps: JobDeps) {
@@ -55,7 +62,8 @@ export class JobQueue {
     for (const job of this.jobs) {
       if (job.status === 'queued' || job.status === 'running') {
         // The previous service ended (shutdown, power loss) in the middle of it.
-        this.finish(job, 'failed', { code: 'INTERRUPTED', reason: '工作室服务中途退出，任务没有完成。', recovery: ['图片可能已经在网页里生成，先到网页历史里看看，再决定是否重试。'] });
+        const what = job.request.kind === 'video' ? '视频' : '图片';
+        this.finish(job, 'failed', { code: 'INTERRUPTED', reason: '工作室服务中途退出，任务没有完成。', recovery: [`${what}可能已经在网页里生成，先到网页历史里看看，再决定是否重试。`] });
       }
     }
   }
@@ -68,9 +76,8 @@ export class JobQueue {
     return this.jobs.filter((j) => j.status === 'queued' || j.status === 'running').length;
   }
 
-  /** Newest first. */
   list(limit = 60): Job[] {
-    return this.jobs.slice(-limit).reverse();
+    return newest(this.jobs, limit);
   }
 
   async submit({ count = 1, ...request }: GenerateRequest): Promise<Job[]> {
@@ -98,22 +105,23 @@ export class JobQueue {
   }
 
   private route(job: Job): RouteRequest {
-    return { provider: job.request.provider, allowFallback: job.request.allowFallback };
+    const { kind, provider, allowFallback } = job.request;
+    return { kind, provider, allowFallback };
   }
 
-  /** Independent pages in a batch can draw together. Other batches wait for that platform. */
+  /** Independent pages in a batch can draw together. Other batches wait until their place is free. */
   start(): void {
     if (this.stopping || this.deps.onHold?.()) return;
-    const limit = serialMode() ? 1 : MAX_PARALLEL;
     let started = false;
     for (const job of this.jobs) {
-      if (this.running >= limit) break;
       if (job.status !== 'queued') continue;
-      const platform = this.deps.firstPlatform(this.route(job));
-      const { batchId } = job;
-      if ([...this.runningJobs.values()].some((r) => r.platform === platform && (!batchId || r.batchId !== batchId))) continue;
+      const running = [...this.runningJobs.values()];
+      const { batchId, request: { kind = 'image' } } = job;
+      if (serialMode() ? running.length : running.filter((r) => r.kind === kind).length >= MAX_PARALLEL) continue;
+      const place = this.deps.firstPlace(this.route(job));
+      if (running.some((r) => r.place === place && (!batchId || r.batchId !== batchId))) continue;
       const abort = new AbortController();
-      this.runningJobs.set(job.id, { platform, batchId, abort });
+      this.runningJobs.set(job.id, { kind, place, batchId, abort });
       started = true;
       void this.run(job, abort.signal).finally(() => {
         this.runningJobs.delete(job.id);
@@ -168,7 +176,10 @@ export class JobQueue {
 
   private async changed(): Promise<void> {
     this.deps.onChange();
-    if (this.jobs.length > HISTORY) this.jobs = this.jobs.filter((j, i) => i >= this.jobs.length - HISTORY || !j.finishedAt);
+    if (this.jobs.length > HISTORY) {
+      const kept = new Set(newest(this.jobs, HISTORY));
+      this.jobs = this.jobs.filter((j) => kept.has(j) || !j.finishedAt);
+    }
     try {
       await this.store.update((saved) => {
         saved.splice(0, saved.length, ...this.jobs);

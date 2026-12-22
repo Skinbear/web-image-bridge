@@ -3,9 +3,9 @@
  * 一键部署菜单 / setup menu. Uses Node built-ins only: it runs before `npm install`.
  *
  *   node scripts/setup.mjs                 menu
- *   node scripts/setup.mjs install [--login chatgpt|gemini|all|none] [--polish on|off] [--connect claude,claude-code,dsh|none] [--no-shortcut]
+ *   node scripts/setup.mjs install [--login chatgpt|gemini|muse|all|none] [--polish on|off] [--connect claude,claude-code,dsh|none] [--no-shortcut]
  *   node scripts/setup.mjs uninstall [--yes] [--keep-data]
- *   node scripts/setup.mjs studio | login | polish | connect | generate | status | check-update | update
+ *   node scripts/setup.mjs studio | login | polish | connect | generate | video | status | check-update | update
  *
  * "install" can be repeated at any time. It connects every client it finds and asks only which account to sign in to.
  */
@@ -496,14 +496,22 @@ function checkBrowser() {
 }
 
 const LOGIN_ZH = { logged_in: green('已登录'), logged_out: red('未登录'), captcha_required: yellow('需要人机验证'), unknown: yellow('未知（页面没有正常加载）') };
-const NAME = { chatgpt: 'ChatGPT', gemini: 'Gemini' };
+const NAME = { chatgpt: 'ChatGPT', gemini: 'Gemini', muse: 'Muse' };
+/** Pictures do not need this one, so it is no failure when nobody signs in to it. */
+const EXTRA = 'muse';
+const hasProfile = () => {
+  const dir = path.join(APP_HOME, 'profiles');
+  return fs.existsSync(dir) && fs.readdirSync(dir).length > 0;
+};
 
 function showStatus(which = 'all') {
   say(dim('正在后台检查登录状态（约 10～40 秒，不会弹出窗口）……'));
   const status = cliJson(['status', '--check', '--json', ...(which === 'all' ? [] : ['-P', which])]);
   if (!status?.login) return bad('检查失败，请稍后在菜单里再试一次');
   for (const [p, label] of Object.entries(NAME)) {
-    if (which === 'all' || p === which) say(`  ${label.padEnd(8)} ${LOGIN_ZH[status.login[p]] ?? status.login[p]}`);
+    if (which !== 'all' && p !== which) continue;
+    const skipped = which === 'all' && p === EXTRA && status.login[p] === 'logged_out';
+    say(`  ${label.padEnd(8)} ${skipped ? dim('未登录（可选，生成视频时才需要）') : LOGIN_ZH[status.login[p]] ?? status.login[p]}`);
   }
   return status;
 }
@@ -512,21 +520,23 @@ async function doLogin(preset) {
   const which =
     preset ??
     (await choose('要登录哪个平台？（需要你自己的账号，密码只在官网页面里输入）', [
-      ['chatgpt', 'ChatGPT（OpenAI）'],
-      ['gemini', 'Gemini（Google）'],
-      ['all', '两个都登录（允许使用两个账号，额度用完时可自动切换）'],
+      ['chatgpt', 'ChatGPT（OpenAI）：图片'],
+      ['gemini', 'Gemini（Google）：图片'],
+      ['muse', 'Muse（Meta，muse.ai）：视频和图片'],
+      ['all', '全部登录（额度用完时可自动切换；不需要视频可以跳过 Muse）'],
       ['none', '暂时不登录'],
     ], 1));
   if (which === 'none') return true;
-  // The platform the user picked goes first; with both, the default order (ChatGPT first) applies.
-  if (!cli(['config', '--provider', which === 'all' ? 'auto' : which]).ok) return bad('优先平台保存失败');
+  // The platform the user picked goes first; with all of them, the default order (ChatGPT first) applies.
+  // Who adds Muse for its videos keeps the platform for pictures.
+  if ((which !== EXTRA || !hasProfile()) && !cli(['config', '--provider', which === 'all' ? 'auto' : which]).ok) return bad('优先平台保存失败');
   say(`\n正在打开一个浏览器窗口：
-  1. 在网页里正常登录 ${which === 'all' ? 'ChatGPT 和 Gemini（两个标签页）' : NAME[which]}
+  1. 在网页里正常登录 ${which === 'all' ? 'ChatGPT、Gemini 和 Muse（三个标签页）' : NAME[which]}
   2. ${bold('登录完成后，把这个浏览器窗口关掉')}，这里会自动继续`);
   if (!cli(['login', '-P', which]).ok) return bad('登录窗口没有正常打开，可以稍后在菜单里重试');
   const status = showStatus(which);
   if (!status) return false;
-  const missing = (which === 'all' ? Object.keys(NAME) : [which]).filter((p) => status.login[p] !== 'logged_in');
+  const missing = (which === 'all' ? Object.keys(NAME).filter((p) => p !== EXTRA) : [which]).filter((p) => status.login[p] !== 'logged_in');
   if (missing.length) return bad(`${missing.map((p) => NAME[p]).join('、')} 还没有登录成功，可以在菜单里选「登录账号」重试`);
   ok('登录成功');
   return true;
@@ -542,7 +552,7 @@ async function doPolish(preset) {
           [false, '关闭：AI 原样使用你说的话'],
         ], now === false ? 2 : 1));
   if (!cli(['config', '--polish', on ? 'on' : 'off']).ok) return bad('设置保存失败');
-  ok(`提示词润色已${on ? '开启' : '关闭'}，对 AI 对话立即生效。图片工作台总是原样发送你写的提示词`);
+  ok(`提示词润色已${on ? '开启' : '关闭'}，对 AI 对话立即生效。工作台总是原样发送你写的提示词`);
   return true;
 }
 
@@ -561,10 +571,8 @@ async function doInstall(opt = {}) {
   removeStray();
   // Last, because only this needs the user: whoever gives up here has everything else.
   step('4/4 登录账号');
-  const profiles = path.join(APP_HOME, 'profiles');
-  const hasProfile = fs.existsSync(profiles) && fs.readdirSync(profiles).length > 0;
   let loginOk = true;
-  if (!opt.login && hasProfile && Object.values(showStatus()?.login ?? {}).includes('logged_in')) ok('沿用已有的登录');
+  if (!opt.login && hasProfile() && Object.values(showStatus()?.login ?? {}).includes('logged_in')) ok('沿用已有的登录');
   else {
     try {
       loginOk = await doLogin(opt.login);
@@ -585,13 +593,14 @@ function doStudio() {
   ok('已在浏览器里打开生图工作室');
 }
 
-async function doGenerate() {
-  const prompt = await readLine('想画什么？（直接回车使用示例） ');
-  say(dim('正在后台生成，约 30 秒～4 分钟，请不要关闭窗口……'));
+async function doGenerate(video = false) {
+  const prompt = await readLine(video ? '想看什么样的视频？（直接回车使用示例） ' : '想画什么？（直接回车使用示例） ');
+  say(dim(`正在后台生成，约 ${video ? '1～5 分钟' : '30 秒～4 分钟'}，请不要关闭窗口……`));
   // On failure the CLI prints the reason and the recovery steps on stderr.
-  const result = cliJson(['gen', '--json', `--prompt=${prompt || '一只戴着墨镜的橘猫在海边冲浪，插画风'}`]);
+  const example = video ? '一只橘猫在海边冲浪，镜头跟着它越过浪尖' : '一只戴着墨镜的橘猫在海边冲浪，插画风';
+  const result = cliJson([video ? 'video' : 'gen', '--json', `--prompt=${prompt || example}`]);
   if (!result) return false;
-  ok(`${NAME[result.actualProvider] ?? result.actualProvider} 已生成 ${result.savedFiles.length} 张图片：`);
+  ok(`${NAME[result.actualProvider] ?? result.actualProvider} 已生成 ${result.savedFiles.length} ${video ? '段视频' : '张图片'}：`);
   for (const f of result.savedFiles) say(`  ${f}`);
   if (result.fallbackReason) warn(`自动切换了平台：${result.fallbackReason}`);
   if (WIN && (await yes('打开看看吗？'))) spawnSync('explorer.exe', [result.savedFiles[0]]);
@@ -855,7 +864,7 @@ async function doUninstall(opt = {}) {
 // ---------------------------------------------------------------------------
 
 function banner(inst) {
-  say(`\n${bold('web-image-bridge')} ${dim(`v${version()}`)}  用你自己的 ChatGPT / Gemini 账号生图`);
+  say(`\n${bold('web-image-bridge')} ${dim(`v${version()}`)}  用你自己的 ChatGPT / Gemini / Muse 账号生成图片和视频`);
   say(dim('────────────────────────────────────────────'));
   say(`  安装状态   ${inst ? green('已安装') : yellow('未安装')}`);
   if (!inst) return;
@@ -875,9 +884,10 @@ async function menu() {
     banner(inst);
     const action = await choose('请选择', inst
       ? [
-          ['studio', '打开生图工作室（素材库 / 图片工作台 / 设置）'],
+          ['studio', '打开生图工作室（图片 / 视频 / 素材库 / 设置）'],
           ['generate', '生成图片'],
-          ['login', '登录账号（ChatGPT / Gemini）'],
+          ['video', '生成视频（Muse）'],
+          ['login', '登录账号（ChatGPT / Gemini / Muse）'],
           ['polish', '提示词润色 开 / 关'],
           ['connect', '接入 AI 客户端（Claude / DeepSeek Harness 等）'],
           ['status', '检查登录状态'],
@@ -910,7 +920,8 @@ const ACTIONS = {
     if (connected.length) await finishClients(connected);
     return complete;
   },
-  generate: doGenerate,
+  generate: () => doGenerate(),
+  video: () => doGenerate(true),
   status: doStatus,
   'check-update': doCheckUpdate,
   update: doUpdate,
@@ -939,14 +950,14 @@ async function main() {
   const oneOf = (name, list) => {
     if (values[name] !== undefined && !list.includes(values[name])) throw new Error(`--${name} 只能是 ${list.join(' | ')}`);
   };
-  oneOf('login', ['chatgpt', 'gemini', 'all', 'none']);
+  oneOf('login', [...Object.keys(NAME), 'all', 'none']);
   oneOf('polish', ['on', 'off']);
   values.connect = parseClients(values.connect);
   const [command] = positionals;
   if (positionals.length > 1) throw new Error(`多余参数：${positionals.slice(1).join(' ')}`);
   if (!command) return menu();
   if (!Object.hasOwn(ACTIONS, command)) throw new Error(`未知命令 ${command}（可选 ${Object.keys(ACTIONS).join('、')}）`);
-  if (['studio', 'login', 'polish', 'connect', 'generate'].includes(command) && !installed()) throw new Error('还没有安装，请先运行一次安装');
+  if (['studio', 'login', 'polish', 'connect', 'generate', 'video'].includes(command) && !installed()) throw new Error('还没有安装，请先运行一次安装');
   if ((await ACTIONS[command](values)) === false) process.exitCode = 1;
 }
 

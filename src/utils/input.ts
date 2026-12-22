@@ -2,12 +2,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { detectImageExt } from './image.js';
+import { detectVideoExt } from './video.js';
 
 export const ASPECT_RATIO = /^[1-9]\d?:[1-9]\d?$/;
 
 export class InvalidInputError extends Error {}
 
-function isReferenceImage(file: string): boolean {
+function isReference(file: string, clips: boolean): boolean {
   try {
     if (!fs.statSync(file).isFile()) return false;
     const fd = fs.openSync(file, 'r');
@@ -16,6 +17,7 @@ function isReferenceImage(file: string): boolean {
       const head = Buffer.alloc(1024);
       const bytes = head.subarray(0, fs.readSync(fd, head));
       if (detectImageExt(bytes)) return true;
+      if (clips && /^(mp4|mov)$/.test(detectVideoExt(bytes) ?? '')) return true;
       return /^(BM|II\x2a\x00|MM\x00\x2a)/.test(bytes.toString('latin1', 0, 4)) ||
         /^\s*(?:<\?xml[^>]*>\s*)?<svg[\s>]/i.test(bytes.toString('utf-8'));
     } finally {
@@ -26,14 +28,19 @@ function isReferenceImage(file: string): boolean {
   }
 }
 
-export function referencePaths(files: readonly string[]): string[] {
+/** `clips`: a video may also be made from other videos. */
+export function referencePaths(files: readonly string[], clips = false): string[] {
   const paths = files.map((file) => path.resolve(file));
-  const invalid = paths.filter((file) => !isReferenceImage(file));
-  if (invalid.length) throw new InvalidInputError('参考图不存在、无法读取或没有可识别的图片文件头。请检查路径和格式。' + invalid.join('、'));
+  const invalid = paths.filter((file) => !isReference(file, clips));
+  if (invalid.length) {
+    throw new InvalidInputError((clips
+      ? '参考文件不存在、无法读取，或不是图片和 MP4 / MOV 视频。请检查路径和格式。'
+      : '参考图不存在、无法读取或没有可识别的图片文件头。请检查路径和格式。') + invalid.join('、'));
+  }
   return paths;
 }
 
-/** A missing directory can be created by ImageSaver. An existing file in the path cannot. */
+/** A missing directory can be created by the savers. An existing file in the path cannot. */
 export function outputPath(dir: string): string {
   const absolute = path.resolve(dir);
   let ancestor = absolute;

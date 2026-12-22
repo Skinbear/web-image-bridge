@@ -1,18 +1,58 @@
 /**
  * Browser downloads that work with a SHARED browser.
  *
- * The download directory and Browser.download* events are browser-wide. Attach with
- * noDefaults to keep other clients from changing the directory mid-download, and only
- * accept a download initiated by a frame belonging to this page.
+ * The folder is a setting of the whole browser, and the browser drops it as soon as the connection that set it
+ * ends. A task that is done would send the file of another one, which starts later, to the user's own download
+ * folder. So the keeper sets it once, for as long as the browser runs, and a task only listens to its own page.
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Page } from 'playwright-core';
+import type { Browser, CDPSession, Page } from 'playwright-core';
 import { APP_HOME, createLogger } from '../utils/logger.js';
-import { withCdp } from './cdp.js';
 
 const log = createLogger('downloads');
 export const DOWNLOAD_DIR = path.join(APP_HOME, 'run', 'downloads');
+
+/** Holds for as long as this session stays open. */
+export async function setDownloadFolder(session: CDPSession): Promise<void> {
+  fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
+  await session.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: DOWNLOAD_DIR });
+}
+
+const kept = new WeakSet<Browser>();
+/** The keeper of this browser has set the folder. */
+export const folderIsKept = (browser: Browser): void => void kept.add(browser);
+
+/** The user's own browser, or a keeper of an older version: this process sets the folder while a task waits for a file. */
+const held = new WeakMap<Browser, { users: number; session: Promise<CDPSession> }>();
+
+async function useFolder(browser: Browser): Promise<() => Promise<void>> {
+  if (kept.has(browser)) return async () => undefined;
+  const hold = held.get(browser) ?? {
+    users: 0,
+    session: browser.newBrowserCDPSession().then(async (session) => {
+      await setDownloadFolder(session).catch(async (e) => {
+        await session.detach().catch(() => undefined);
+        throw e;
+      });
+      return session;
+    }),
+  };
+  held.set(browser, hold);
+  hold.users++;
+  const release = async () => {
+    if (--hold.users) return;
+    held.delete(browser);
+    await hold.session.then((session) => session.detach()).catch(() => undefined);
+  };
+  try {
+    await hold.session;
+  } catch (e) {
+    await release();
+    throw e;
+  }
+  return release;
+}
 
 export interface ArmedDownload {
   /** Resolves with the downloaded bytes, or null (canceled / timed out / unsupported). */
@@ -36,19 +76,15 @@ export async function armDownload(page: Page, timeoutMs = 90_000): Promise<Armed
   const context = page.context();
   const browser = context.browser();
   if (!browser) throw new Error('Native download requires a CDP browser');
-  fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
-  const cdp = await browser.newBrowserCDPSession();
-  const frames = new Set<string>();
+  const release = await useFolder(browser);
+  let cdp: CDPSession | undefined;
   try {
-    const { frameTree } = await withCdp(context.newCDPSession(page), (s) => s.send('Page.getFrameTree'));
-    const add = (tree: typeof frameTree) => {
-      frames.add(tree.frame.id);
-      tree.childFrames?.forEach(add);
-    };
-    add(frameTree);
-    await cdp.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: DOWNLOAD_DIR, eventsEnabled: true });
+    // The events of a page: Browser.download* need the setting above, and would drop it again.
+    cdp = await context.newCDPSession(page);
+    await cdp.send('Page.enable');
   } catch (error) {
-    await cdp.detach().catch(() => undefined);
+    await cdp?.detach().catch(() => undefined);
+    await release();
     throw error;
   }
 
@@ -61,12 +97,12 @@ export async function armDownload(page: Page, timeoutMs = 90_000): Promise<Armed
     clearTimeout(timer);
     controller.abort();
   });
-  cdp.on('Browser.downloadWillBegin', (e) => {
-    if (guid || !frames.has(e.frameId) || !/^[a-zA-Z0-9_-]+$/.test(e.guid)) return;
+  cdp.on('Page.downloadWillBegin', (e) => {
+    if (guid || !/^[a-zA-Z0-9_-]+$/.test(e.guid)) return;
     guid = e.guid;
     log.debug(`download started: ${e.suggestedFilename}`);
   });
-  cdp.on('Browser.downloadProgress', (e) => {
+  cdp.on('Page.downloadProgress', (e) => {
     if (!guid || e.guid !== guid || controller.signal.aborted) return;
     if (e.state === 'completed') {
       const file = path.join(DOWNLOAD_DIR, guid);
@@ -84,6 +120,7 @@ export async function armDownload(page: Page, timeoutMs = 90_000): Promise<Armed
     dispose: async () => {
       finish(null);
       await cdp.detach().catch(() => undefined);
+      await release();
     },
   };
 }

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/images/hero.webp" width="100%" alt="web-image-bridge：用你自己的 ChatGPT / Gemini 账号生图">
+<img src="docs/images/hero.webp" width="100%" alt="web-image-bridge：用你自己的 ChatGPT、Gemini、Muse 账号，生成图片和视频">
 
 <br>
 
@@ -15,7 +15,7 @@
 
 ## 介绍
 
-你在网页上能用 ChatGPT 或 Gemini 画图，就能用它。web-image-bridge 在后台操作你电脑上已登录的浏览器，替你输入提示词、等待出图，再把图片存到本地。不用 API Key，用的就是你账号自带的生图额度。
+你在网页上能用 ChatGPT、Gemini 或 Muse 生成图片，就能用它；有 Muse 账号，还能生成视频。web-image-bridge 在后台操作你电脑上已登录的浏览器，替你输入提示词、等待结果，再把文件存到本地。不用 API Key，用的就是你账号自带的额度。
 
 ```mermaid
 flowchart LR
@@ -24,50 +24,53 @@ flowchart LR
     C["命令行"] --> W
     W(["web-image-bridge<br/>在你的电脑上运行"]) --> G["ChatGPT 网页"]
     W --> M["Gemini 网页"]
-    G --> P[("图片文件夹")]
+    W --> U["Muse 网页"]
+    G --> P[("图片")]
     M --> P
+    U --> P
+    U --> V[("视频")]
 ```
 
 <table>
 <tr>
 <td width="50%" valign="top">
 
-**在对话里画图**<br>
-对 Claude 或 DeepSeek Harness 说「画一张……」，AI 会替你生图，并告诉你图片存在哪里。
+**在对话里生成**<br>
+对 Claude 或 DeepSeek Harness 说「画一张……」「做一段视频……」，AI 会替你完成，并告诉你文件存在哪里。
 
 </td>
 <td width="50%" valign="top">
 
-**可视化工作室**<br>
-选模型、比例和张数，一次最多 4 张。所有图片自动进素材库。
+**一句话生成视频**<br>
+用文字生成，让图片动起来，或者接着改一段视频。由 Muse 生成，720p，带声音。
 
 </td>
 </tr>
 <tr>
 <td valign="top">
 
-**两个平台自动切换**<br>
-先用 ChatGPT。没登录、额度用完或要人机验证时，自动换 Gemini。
+**可视化工作室**<br>
+图片和视频各有一个工作台，可以同时生成，一次最多 4 张图或 4 段视频。结果自动进素材库。
 
 </td>
+<td valign="top">
+
+**画图自动换平台**<br>
+先用 ChatGPT。没登录、额度用完或要人机验证时，自动换 Gemini，再换你登录过的 Muse。
+
+</td>
+</tr>
+<tr>
 <td valign="top">
 
 **提示词润色**<br>
 你说一句话，由对话里的 AI 补全构图、光线和风格。可以随时关掉。
 
 </td>
-</tr>
-<tr>
 <td valign="top">
 
-**安静地在后台运行**<br>
-生图时不弹窗口，你可以继续做别的事。
-
-</td>
-<td valign="top">
-
-**登录信息留在本机**<br>
-密码只在官网页面里输入。用的是独立的浏览器资料，不碰你日常的浏览器。
+**安静，也不碰你的浏览器**<br>
+生成时不弹窗口。密码只在官网页面里输入，用的是一份独立的浏览器资料，只存在本机。
 
 </td>
 </tr>
@@ -88,15 +91,15 @@ cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Gi
 | **1** | 检查环境。没有 Git 或 Node.js 时自动安装，Windows 弹窗询问时选「是」 |
 | **2** | 安装依赖并编译 |
 | **3** | 接入检测到的 Claude 桌面版、Claude Code 和 DeepSeek Harness，给 DeepSeek Harness 装好侧栏插件，在桌面放一个「管理菜单」快捷方式 |
-| **4** | 弹出浏览器，登录 ChatGPT、Gemini 或两个都登录。**登录完把浏览器窗口关掉**，安装会自动继续 |
+| **4** | 弹出浏览器，登录 ChatGPT、Gemini、Muse 中的一个或全部。**登录完把浏览器窗口关掉**，安装会自动继续 |
 
 正在运行的客户端要重启才会生效，安装程序会问你要不要现在重启。
 
 > [!TIP]
-> 这行命令可以放心重复运行：已经装过就更新并修复，登录和图片都会保留。后来才装上 Claude 或 DeepSeek Harness，再运行一次就会接好。
+> 这行命令可以放心重复运行：已经装过就更新并修复，登录和文件都会保留。后来才装上 Claude 或 DeepSeek Harness，再运行一次就会接好。
 
 > [!NOTE]
-> 需要 Edge、Chrome 或 Brave 浏览器，以及一个能在网页上生图的 ChatGPT 或 Google 账号。
+> 需要 Edge、Chrome 或 Brave 浏览器，以及一个能在网页上生图的 ChatGPT、Google 或 Muse 账号。生成视频需要 [Muse](https://muse.ai/) 账号，不做视频可以不登录它。
 
 <details>
 <summary><b>想装到别的位置</b></summary>
@@ -129,7 +132,18 @@ cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Gi
 
 > 把 D:\pics\me.jpg 改成水彩风格
 
-一张图大约需要 30 秒到 4 分钟。图片默认保存在 `图片\web-image-bridge`。
+> 做一段视频：红色纸船漂在清晨的湖面上，镜头慢慢推近
+
+> 让这张图里的猫转过头来看镜头
+
+<p align="center">
+<img src="docs/images/cat.webp" width="40%" alt="一张水彩画：橘猫坐在窗边，背对着我们看雨">
+<img src="docs/images/cat-moves.webp" width="40%" alt="同一张画变成的视频：橘猫摇摇尾巴，转过头来看镜头">
+<br>
+<sub>左边是用 Muse 画的图，右边是用它生成的 4 秒视频。</sub>
+</p>
+
+一张图大约需要 30 秒到 4 分钟，一段视频一般 1 到 5 分钟。文件默认保存在 `图片\web-image-bridge`。
 
 ### 在生图工作室里
 
@@ -142,18 +156,27 @@ cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Gi
 </picture>
 </p>
 
-写提示词，选渠道、模型、比例和张数，点「开始生成」。也可以上传图片当参考图，在原图上修改。
+**图片工作台**：写提示词，选渠道、模型、比例和张数，点「开始生成」。也可以上传图片当参考图，在原图上修改。
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/video-dark.webp">
+  <img src="docs/images/video-light.webp" width="100%" alt="视频工作台：左边是历史记录，中间是播放中的视频，右边是提示词、参考文件、比例、时长和数量">
+</picture>
+</p>
+
+**视频工作台**：写提示词，选比例和时长。也可以加一张图让它动起来，或者加一段视频接着改。
 
 <p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/library-dark.webp">
-  <img src="docs/images/library-light.webp" width="100%" alt="素材库：图片网格、搜索、标签和右侧的图片详情">
+  <img src="docs/images/library-light.webp" width="100%" alt="素材库：图片和视频的网格、搜索、标签和右侧的详情">
 </picture>
 </p>
 
-对话、工作室和命令行生成的图片都会进素材库。可以搜索、打标签、收藏，或者直接沿用以前的提示词。
+**素材库**：对话、工作室和命令行生成的图片、视频都在这里。可以搜索、打标签、收藏，或者直接沿用以前的提示词。
 
-<sub>横幅和界面里的图片都是用本工具通过 Gemini 生成的，名称和历史记录是为截图准备的示例。</sub>
+<sub>标志、横幅和界面里的图片、视频都是用本工具通过 ChatGPT、Gemini 和 Muse 生成的，名称和历史记录是为截图准备的示例。</sub>
 
 工作室也能放进左侧栏：
 
@@ -168,6 +191,7 @@ cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Gi
 node dist\cli.js gen -p "一只戴着墨镜的橘猫在海边冲浪，插画风"
 node dist\cli.js gen -P gemini -p "雨夜霓虹街头的橘猫，电影感" --ar 16:9
 node dist\cli.js gen -p "把这张照片改成水彩风格" -r D:\pics\me.jpg
+node dist\cli.js video -p "红色纸船漂在清晨的湖面上，镜头缓慢推近" -d 5
 ```
 
 ### 日常管理
@@ -176,25 +200,25 @@ node dist\cli.js gen -p "把这张照片改成水彩风格" -r D:\pics\me.jpg
 
 | 菜单 | 什么时候用 |
 |---|---|
-| 登录账号 | 提示未登录，或者需要人机验证 |
+| 登录账号 | 提示未登录、需要人机验证，或者想加上 Muse 做视频 |
 | 提示词润色 | 开启或关闭 |
-| 接入 AI 客户端 | 装了新的客户端，或者对话里、左侧栏里找不到生图工具 |
-| 检查登录状态 | 看两个平台能不能用，额度有没有用完 |
-| 更新到最新版 | 登录、设置和图片都会保留 |
+| 接入 AI 客户端 | 装了新的客户端，或者对话里、左侧栏里找不到这个工具 |
+| 检查登录状态 | 看各个平台能不能用，额度有没有用完 |
+| 更新到最新版 | 登录、设置和文件都会保留 |
 | 重新安装 / 修复 | 出问题时先试这个 |
-| 卸载 | 选「全部清除」会从所有客户端里移除，并删除登录状态、设置、日志、依赖和程序。安装目录移入回收站，已生成的图片保留 |
+| 卸载 | 选「全部清除」会从所有客户端里移除，并删除登录状态、设置、日志、依赖和程序。安装目录移入回收站，已生成的图片和视频保留 |
 
 Cursor、Cherry Studio 等其他 MCP 客户端、全部命令参数、环境变量、错误码和常见问题，见 **[详细说明](docs/reference.md)**。
 
 > [!IMPORTANT]
-> 本项目与 OpenAI、Google 无关。它自动操作的是你本人的网页会话，可能不符合平台的服务条款，账号有被限制的风险，请自行判断，只用于个人用途。
+> 本项目与 OpenAI、Google、Meta 无关。它自动操作的是你本人的网页会话，可能不符合平台的服务条款，账号有被限制的风险，请自行判断，只用于个人用途。
 >
 > 不要把 `%USERPROFILE%\.web-image-bridge` 文件夹发给任何人，里面有你的登录状态。
 
 <div align="center">
 <br>
 
-<img src="docs/images/logo.svg" width="72" alt="web-image-bridge 的标志：一只熊抱着一幅画">
+<img src="docs/images/logo.webp" width="88" alt="web-image-bridge 的标志：一只熊抱着一幅画，画上有播放键">
 
 [MIT 许可](LICENSE) · [详细说明](docs/reference.md) · [反馈问题](https://github.com/Skinbear/web-image-bridge/issues)
 

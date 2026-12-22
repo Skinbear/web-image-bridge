@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 /**
  * web-image-bridge CLI
- *   login   [--provider gemini|chatgpt|all]
- *   status  [--check] [--provider gemini|chatgpt|all]
- *   gen     --prompt "..." [--provider auto|chatgpt|gemini] [--no-fallback] [--out DIR] [--filename NAME]
+ *   login   [--provider chatgpt|gemini|muse|all]
+ *   status  [--check] [--provider chatgpt|gemini|muse|all]
+ *   gen     --prompt "..." [--provider auto|chatgpt|gemini|muse] [--no-fallback] [--out DIR] [--filename NAME]
  *           [--ref a.png --ref b.png] [--ar 16:9] [--mode thinking] [--timeout 240000] [--json]
- *   config  [--provider auto|chatgpt|gemini] [--polish on|off]   show / change saved settings
- *   studio                       open the studio page (library, workbench, settings) in the browser
- *   inspect --provider gemini|chatgpt [--url URL]
+ *   video   --prompt "..." [--ref a.png --ref b.mp4] [--ar 16:9] [--duration 10] [--out DIR] [--filename NAME]
+ *           [--timeout 900000] [--json]                         made by Muse
+ *   config  [--provider auto|chatgpt|gemini|muse] [--polish on|off]   show / change saved settings
+ *   studio                       open the studio page (library, workbenches, settings) in the browser
+ *   inspect --provider chatgpt|gemini|muse [--url URL]
  *   stop                         close the shared browser and the studio service
  */
 import fs from 'node:fs';
@@ -16,26 +18,29 @@ import { parseArgs } from 'node:util';
 import { displayEndpoint, launchNativeForLogin, openSession, profileDirFor, readDefaultBrowserProgId, resolveBrowser } from './browser/session.js';
 import { visibilityForProvider } from './browser/visibility.js';
 import { liveRunInfo, stopSharedBrowser, withLoginWindow } from './browser/broker.js';
-import { GEMINI_ORIGIN, setGeminiConnection } from './browser/gemini-login.js';
+import { setConnection } from './browser/connections.js';
 import { heldLocks, lockKeyFor, runExclusive } from './browser/queue.js';
 import { anyVisible, simplifiedDom } from './providers/base.js';
 import { selectorGroups, selectorsFor, type ProviderConfig } from './providers/config.js';
-import { isProviderName, PROVIDERS, type ProviderName } from './providers/types.js';
-import { PROVIDER_CHOICES, providerOrder, type ProviderChoice } from './providers/router.js';
-import { checkLogin, generate, quotaCooldowns } from './runner.js';
+import { isProviderName, PROVIDERS, VIDEO_SECONDS, type MediaKind, type ProviderName } from './providers/types.js';
+import { PROVIDER_CHOICES, providerOrder, VIDEO_PROVIDER, type ProviderChoice } from './providers/router.js';
+import { checkLogin, generate, quotaCooldowns, routingEnv } from './runner.js';
 import { cliCommand, describeError, formatErrorReport } from './errors.js';
 import { callStudio, stopStudio } from './studio/client.js';
 import { APP_HOME } from './utils/logger.js';
-import { defaultOutputDir, polishSetting, promptRule, readSettings, routeEnv, saveSettings, SETTINGS_FILE, type Settings } from './utils/settings.js';
+import { defaultOutputDir, polishSetting, promptRule, readSettings, saveSettings, SETTINGS_FILE, type Settings } from './utils/settings.js';
 
-const HELP = `web-image-bridge — drive Gemini / ChatGPT web image generation with your logged-in browser
+const ONE = PROVIDER_CHOICES.slice(1).join('|');
+
+const HELP = `web-image-bridge — make images with ChatGPT / Gemini / Muse and videos with Muse, in your logged-in browser
 
 Usage:
-  web-image-bridge login   [--provider gemini|chatgpt|all]     Open a visible browser to sign in; close the window when done
-  web-image-bridge status  [--check] [-P gemini|chatgpt|all]    Show browser/profile info; --check probes the selected platforms
-  web-image-bridge gen     -p "prompt" [options]
-      -P, --provider NAME    auto|chatgpt|gemini (auto uses saved order, ChatGPT first by default; switches to the other
-                             platform when one is signed out, out of quota or asks for verification)
+  web-image-bridge login   [-P ${ONE}|all]   Open a visible browser to sign in; close the window when done
+  web-image-bridge status  [--check] [-P ${ONE}|all]   Show browser/profile info; --check probes the selected platforms
+  web-image-bridge gen     -p "prompt" [options]                Make an image
+      -P, --provider NAME    ${PROVIDER_CHOICES.join('|')} (auto uses saved order, ChatGPT first by default; switches to another
+                             platform when one is signed out, out of quota or asks for verification. Muse takes part
+                             once you have signed in to it with "login -P muse", after the others)
           --no-fallback      only try the first / given platform
       -o, --out DIR          output directory (default: ${defaultOutputDir()})
       -f, --filename NAME    base file name (no extension)
@@ -44,12 +49,18 @@ Usage:
       -m, --mode MODE        chatgpt: instant|thinking ; gemini: model/option label
       -t, --timeout MS       default 240000
           --json             print result as JSON; "markdown" shows the images in a chat, paste it unchanged
+  web-image-bridge video   -p "prompt" [options]                Make a video with Muse (sign in once with "login -P muse")
+      -r, --ref PATH         reference image or clip (.mp4, .mov), repeatable (image-to-video, change or extend a clip)
+          --ar RATIO         16:9 (default), 9:16, 4:3, 3:4, 1:1, 21:9
+      -d, --duration SEC     ${VIDEO_SECONDS.min} to ${VIDEO_SECONDS.max}; Muse decides when omitted (about 10)
+      -t, --timeout MS       default 900000
+      -o, -f, --json         as for "gen"
 
       The prompt is sent as written. For AI assistants: ${promptRule()}
       每次都按用户这次的话重新画；用户没有要求时，不要沿用以前的提示词，也不要拿以前的图片当参考图。
-  web-image-bridge studio                                       Open the studio in the browser: image library, workbench, channel settings
-  web-image-bridge config  [-P auto|chatgpt|gemini] [--polish on|off]   Show or change the saved defaults
-  web-image-bridge inspect -P gemini|chatgpt [--url URL]       Dump screenshot + simplified DOM + selector hits
+  web-image-bridge studio                                       Open the studio in the browser: library, image and video workbench, settings
+  web-image-bridge config  [-P ${PROVIDER_CHOICES.join('|')}] [--polish on|off]   Show or change the saved defaults
+  web-image-bridge inspect -P ${ONE} [--url URL]       Dump screenshot + simplified DOM + selector hits
   web-image-bridge stop                                         Close the shared browser and the studio service now (interrupts running tasks)
 
 All commands share ONE browser (started on demand, closed after BROWSER_IDLE_MS idle), so several
@@ -57,7 +68,7 @@ All commands share ONE browser (started on demand, closed after BROWSER_IDLE_MS 
 Use "login -P gemini" or "login -P all" once to connect Gemini, including after upgrading from 0.5.5.
 Signing in to ChatGPT with Google alone does not connect Gemini.
 
-The browser runs headless (no window). BROWSER_VISIBILITY / CHATGPT_VISIBILITY / GEMINI_VISIBILITY =
+The browser runs headless (no window). BROWSER_VISIBILITY / CHATGPT_VISIBILITY / GEMINI_VISIBILITY / MUSE_VISIBILITY =
 headless|offscreen|minimized|visible change that; SHOW_BROWSER=1 shows it for debugging.
 
 Env: PROMPT_POLISH, DEFAULT_PROVIDER_ORDER, DISABLED_PROVIDERS, QUOTA_COOLDOWN_MINUTES, BROWSER_CDP_URL, BROWSER_PATH, BROWSER_CHANNEL, PROXY_SERVER,
@@ -69,7 +80,7 @@ function out(s: string): void {
 }
 
 function parseProviders(v: string | undefined, allowAll: boolean): ProviderName[] {
-  if (!v || (allowAll && v === 'all')) return allowAll ? [...PROVIDERS] : fail('--provider is required (gemini|chatgpt)');
+  if (!v || (allowAll && v === 'all')) return allowAll ? [...PROVIDERS] : fail(`--provider is required (${ONE})`);
   if (!isProviderName(v)) fail(`Unknown provider "${v}" (expected ${PROVIDERS.join('|')}${allowAll ? '|all' : ''})`);
   return [v];
 }
@@ -92,6 +103,7 @@ async function cmdLogin(argv: string[]): Promise<void> {
     out(`Browser: ${target.label}`);
     out(`Profile: ${profileDir}`);
     out('\nSign in to each opened tab. When you are done, CLOSE THE BROWSER WINDOW (all windows) to save the session.');
+    if (providers.length > 1) out('Muse makes videos, and images as a third platform. Leave its tab as it is if you do not need it.');
     const code = await exited;
     if (code !== 0 || Date.now() - started < 4000) {
       out(
@@ -101,9 +113,7 @@ async function cmdLogin(argv: string[]): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    if (providers.includes('gemini') && new URL(selectorsFor('gemini').url).origin === GEMINI_ORIGIN) {
-      setGeminiConnection(profileDir, true);
-    }
+    providers.forEach((p, i) => setConnection(p, profileDir, urls[i], true));
     out(`Session saved. Verify with: ${cliCommand('status --check' + (providers.length === 1 ? ' -P ' + providers[0] : ''))}`);
   });
 }
@@ -124,7 +134,8 @@ async function cmdStatus(argv: string[]): Promise<void> {
     proxy: process.env.PROXY_SERVER ? displayEndpoint(process.env.PROXY_SERVER) : '(system)',
     sharedBrowser: target.cdpUrl ? '(BROWSER_CDP_URL)' : ((await liveRunInfo(target.id)) ?? 'not running'),
     visibility: Object.fromEntries(PROVIDERS.map((p) => [p, visibilityForProvider(p)])),
-    providerOrder: providerOrder(routeEnv(process.env, saved)),
+    providerOrder: providerOrder(routingEnv(saved)),
+    videoProvider: VIDEO_PROVIDER,
     promptPolish: polishSetting(process.env, saved) ?? false,
     promptRule: promptRule(polishSetting(process.env, saved)),
     quotaCooldown: quotaCooldowns(PROVIDERS),
@@ -135,17 +146,19 @@ async function cmdStatus(argv: string[]): Promise<void> {
   if (values.check) {
     const login = await checkLogin(providers);
     info.login = login;
-    const fix = Object.entries(login)
-      .filter(([, st]) => st === 'logged_out' || st === 'captcha_required')
-      .map(([p]) => cliCommand(`login -P ${p}`));
-    if (fix.length) info.fix = fix.join('  |  ');
+    const broken = Object.keys(login).filter((p) => login[p] === 'logged_out' || login[p] === 'captcha_required');
+    // Images work without Muse.
+    const optional = broken.filter((p) => providers.length > 1 && p === VIDEO_PROVIDER && login[p] === 'logged_out');
+    const fix = broken.filter((p) => !optional.includes(p));
+    if (fix.length) info.fix = fix.map((p) => cliCommand(`login -P ${p}`)).join('  |  ');
+    if (optional.length) info.forVideos = cliCommand(`login -P ${VIDEO_PROVIDER}`);
     if (!target.cdpUrl) info.sharedBrowser = (await liveRunInfo(target.id)) ?? 'not running';
   }
   if (values.json) return out(JSON.stringify(info, null, 2));
   for (const [k, v] of Object.entries(info)) out(`${k.padEnd(22)} ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`);
 }
 
-async function cmdGen(argv: string[]): Promise<void> {
+async function cmdGen(argv: string[], kind: MediaKind): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
@@ -157,6 +170,7 @@ async function cmdGen(argv: string[]): Promise<void> {
       ref: { type: 'string', short: 'r', multiple: true },
       ar: { type: 'string' },
       mode: { type: 'string', short: 'm' },
+      duration: { type: 'string', short: 'd' },
       timeout: { type: 'string', short: 't' },
       'no-fallback': { type: 'boolean' },
       // Up to 0.5.3 the web app could be asked to expand the prompt. Old commands keep working.
@@ -170,18 +184,21 @@ async function cmdGen(argv: string[]): Promise<void> {
   const prompt = values.prompt ?? positionals.join(' ');
   if (!prompt.trim()) fail('--prompt is required');
   if (values.polish) process.stderr.write('Note: --polish has no effect any more, the prompt is sent as written. An AI assistant expands it before calling this command.\n');
+  const number = (v: string | undefined) => (v === undefined ? undefined : Number(v));
   const opts = {
+    kind,
     prompt,
     outputDir: values.out,
     filename: values.filename,
     referenceImages: values.ref,
     aspectRatio: values.ar,
     mode: values.mode,
-    timeoutMs: values.timeout === undefined ? undefined : Number(values.timeout),
+    durationSec: number(values.duration),
+    timeoutMs: number(values.timeout),
   };
   const result = await generate({ provider, allowFallback: values['no-fallback'] ? false : undefined }, opts);
   if (values.json) return out(JSON.stringify(result, null, 2));
-  out(`✔ ${result.actualProvider}: ${result.savedFiles.length} image(s) in ${(result.durationMs / 1000).toFixed(1)}s`);
+  out(`✔ ${result.actualProvider}: ${result.savedFiles.length} ${kind}(s) in ${(result.durationMs / 1000).toFixed(1)}s`);
   result.savedFiles.forEach((f) => out(`  ${f}`));
   out(`  markdown: ${result.markdown.replaceAll('\n', '\n            ')}`);
   if (result.notes) out(`  note: ${result.notes}`);
@@ -192,7 +209,7 @@ async function cmdConfig(argv: string[]): Promise<void> {
   const patch: Settings = {};
   if (values.provider !== undefined) {
     const p = values.provider.toLowerCase();
-    if (p !== 'auto' && !isProviderName(p)) fail(`Unknown provider "${values.provider}" (expected auto|chatgpt|gemini)`);
+    if (p !== 'auto' && !isProviderName(p)) fail(`Unknown provider "${values.provider}" (expected ${PROVIDER_CHOICES.join('|')})`);
     patch.preferredProvider = p === 'auto' ? undefined : p;
   }
   if (values.polish !== undefined) {
@@ -265,7 +282,9 @@ async function main(): Promise<void> {
       return cmdStatus(rest);
     case 'gen':
     case 'generate':
-      return cmdGen(rest);
+      return cmdGen(rest, 'image');
+    case 'video':
+      return cmdGen(rest, 'video');
     case 'config':
       return cmdConfig(rest);
     case 'inspect':
@@ -301,7 +320,7 @@ process.on('SIGINT', () => process.exit(130));
 // Let Node flush piped JSON and preserve a failure code set by a command.
 main().catch((e) => {
   if (String((e as NodeJS.ErrnoException)?.code).startsWith('ERR_PARSE_ARGS')) fail(`${(e as Error).message}\n\nSee: web-image-bridge --help`);
-  const provider = process.argv.find((a, i) => /^(-P|--provider)$/.test(process.argv[i - 1] ?? '') && /^(gemini|chatgpt)$/.test(a));
+  const provider = process.argv.find((a, i) => /^(-P|--provider)$/.test(process.argv[i - 1] ?? '') && isProviderName(a));
   process.stderr.write(`\n${formatErrorReport(describeError(e, provider))}\n`);
   process.exitCode = 1;
 });

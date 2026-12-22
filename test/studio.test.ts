@@ -13,9 +13,10 @@ import { Library, recordGenerated } from '../src/studio/library.js';
 import { Previews } from '../src/studio/previews.js';
 import { startService } from '../src/studio/service.js';
 import { JsonStore } from '../src/studio/store.js';
-import type { Channel, ImageView, Job, StudioState } from '../src/studio/types.js';
+import type { ImageView, Job, SavedPrompt, StudioState } from '../src/studio/types.js';
 import { Updates } from '../src/studio/updates.js';
 import { cancellable, CancelledError } from '../src/utils/cancel.js';
+import { mp4 } from './media.js';
 
 delete process.env.WIB_SERIAL;
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-studio-'));
@@ -100,6 +101,29 @@ describe('library', () => {
     assert.equal(library.size, 2, 'the automatic scan runs once');
     assert.equal(await library.scan(out), 1);
     assert.equal(await library.scan(out), 0);
+  });
+
+  test('videos: generated, imported and found in the folder, with their size and length', async () => {
+    const library = new Library(newDir());
+    const out = newDir();
+    const picture = await library.import('船.png', png(1), out);
+    const clip = await library.import('湖面.mov', mp4({ brand: 'qt  ', headerLast: true, seconds: 6 }), out);
+    assert.deepEqual([clip.kind, clip.name, clip.width, clip.height, clip.durationSec], ['video', '湖面', 1280, 720, 6]);
+    assert.equal(path.basename(clip.path), '湖面.mov');
+    const file = path.join(out, 'muse-20261222-101500-boat.mp4');
+    fs.writeFileSync(file, mp4({ fill: 1 }));
+    const videos = [{ path: file, width: 1280, height: 720, bytes: 20_000, durationSec: 4 }];
+    await recordGenerated({ images: [], videos, actualProvider: 'muse' } as unknown as RoutedResult, { kind: 'video', prompt: '纸船', outputDir: out, referenceImages: [picture.path, clip.path] }, library);
+    const [made] = library.byPath([file]);
+    assert.deepEqual([made.kind, made.provider, made.durationSec, made.references], ['video', 'muse', 4, [picture.id, clip.id]]);
+    fs.writeFileSync(path.join(out, 'muse-20261222-111500-second.mp4'), mp4({ fill: 2, turned: true }));
+    fs.writeFileSync(path.join(out, 'fake.mp4'), 'text');
+    assert.equal(await library.scan(out), 1);
+    const names = (filter: 'video' | 'picture') => library.list({ filter }).items.map((i) => i.name).sort();
+    assert.deepEqual(names('video'), ['second', '湖面', '纸船']);
+    assert.deepEqual(names('picture'), ['船']);
+    const second = library.list({ query: 'second' }).items[0];
+    assert.deepEqual([second.provider, second.width, second.height], ['muse', 720, 1280]);
   });
 
   test('search, filters, tags, pages', async () => {
@@ -189,7 +213,7 @@ describe('jobs', () => {
       },
       idsOf: (files) => files.map((f) => 'id-' + f),
       describe: describeError,
-      firstPlatform: (route) => (route.provider === 'gemini' ? 'gemini' : 'chatgpt'),
+      firstPlace: (route) => (route.kind === 'video' ? 'video' : route.provider === 'gemini' ? 'gemini' : 'chatgpt'),
       onChange: () => undefined,
       onHold,
       onDone: (job) => ended.push(job.request.prompt),
@@ -228,6 +252,66 @@ describe('jobs', () => {
     assert.deepEqual(ended.sort(), ['a', 'g']);
   });
 
+  test('four videos of one batch leave the pictures their own places, unless everything is done one by one', async (t) => {
+    t.after(() => { delete process.env.WIB_SERIAL; });
+    const running: string[] = [];
+    let release!: () => void;
+    const ended = new Promise<void>((r) => (release = r));
+    const { queue: q } = queue(async (prompt) => {
+      running.push(prompt);
+      await ended;
+      return [];
+    });
+    const count = (prompt: string) => running.filter((p) => p === prompt).length;
+    await q.submit({ prompt: 'film', kind: 'video', count: 4 });
+    await q.submit({ prompt: 'picture', count: 4 });
+    await q.submit({ prompt: 'elsewhere', provider: 'gemini' });
+    await until(() => running.length === 8);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual([count('film'), count('picture'), count('elsewhere')], [4, 4, 0]);
+    release();
+    await until(() => q.active === 0);
+    assert.equal(count('elsewhere'), 1);
+    process.env.WIB_SERIAL = '1';
+    const { queue: one } = queue(async (prompt) => {
+      assert.equal(one.running, 1);
+      return [prompt];
+    });
+    await one.submit({ prompt: 'film', kind: 'video', count: 2 });
+    await one.submit({ prompt: 'picture' });
+    await until(() => one.active === 0);
+    assert.ok(one.list().every((j) => j.status === 'done'));
+  });
+
+  test('a video does not hold up pictures, and one video waits for another', async () => {
+    const running: string[] = [];
+    const release = new Map<string, () => void>();
+    const kinds: unknown[] = [];
+    const { queue: q, file } = queue(async (prompt, hooks, route) => {
+      running.push(prompt);
+      kinds.push(route.kind);
+      hooks.onProgress?.('Got 1 video(s), downloading');
+      await new Promise<void>((r) => release.set(prompt, r));
+      return [prompt + '.mp4'];
+    });
+    await q.submit({ prompt: 'film', kind: 'video' });
+    await q.submit({ prompt: 'film 2', kind: 'video' });
+    await q.submit({ prompt: 'picture' });
+    await until(() => running.length === 2);
+    assert.deepEqual(running, ['film', 'picture']);
+    assert.deepEqual(kinds, ['video', undefined]);
+    assert.equal(q.list().find((j) => j.request.prompt === 'film')!.stage, 'saving');
+    release.get('film')!();
+    await until(() => running.includes('film 2'));
+    // The service ends in the middle of the second one.
+    const next = queue(async () => [], file).queue.list().find((j) => j.request.prompt === 'film 2')!;
+    assert.equal(next.error?.code, 'INTERRUPTED');
+    assert.match(next.error!.recovery.join(), /视频可能已经在网页里生成/);
+    release.get('film 2')!();
+    release.get('picture')!();
+    await until(() => q.active === 0);
+  });
+
   test('a batch runs together up to four pages; each running or waiting job can be canceled', async () => {
     const seen: AbortSignal[] = [];
     const { queue: q, ended } = queue(async (_, hooks) => {
@@ -259,6 +343,21 @@ describe('jobs', () => {
     await until(() => q.running === 0);
     assert.equal(q.active, 0);
     assert.deepEqual(ended, []);
+  });
+
+  test('pictures and videos have a history each: many of one kind do not push out the other', async () => {
+    const file = path.join(newDir(), 'jobs.json');
+    const old = (n: number, kind?: 'video'): Job => ({ id: `${kind ?? 'image'}${n}`, createdAt: n + 1, finishedAt: n + 1, status: 'done', request: { prompt: 'a', kind }, images: [] });
+    fs.writeFileSync(file, JSON.stringify([...Array.from({ length: 3 }, (_, n) => old(n, 'video')), ...Array.from({ length: 250 }, (_, n) => old(n))]), 'utf-8');
+    const { queue: q } = queue(async () => [], file);
+    const listed = (kind: string) => q.list().filter((j) => (j.request.kind ?? 'image') === kind).map((j) => j.id);
+    assert.deepEqual(listed('video'), ['video2', 'video1', 'video0']);
+    assert.equal(listed('image').length, 60);
+    assert.equal(listed('image')[0], 'image249');
+    // A change is saved with the newest 200 of each.
+    await q.remove(['image249']);
+    const saved = JSON.parse(fs.readFileSync(file, 'utf-8')) as Job[];
+    assert.deepEqual([saved.length, saved[0].id, saved[3].id, saved.at(-1)!.id], [203, 'video0', 'image49', 'image248']);
   });
 
   test('WIB_SERIAL=1 also limits a multi-image studio submission to one page', async (t) => {
@@ -388,6 +487,22 @@ test('service: access, uploads, images, parameters, long polling', async () => {
   assert.match((await api('save_settings', { enabled: { chatgpt: false, gemini: false } })).body.error!.reason, /至少要启用一个/);
   assert.match((await api('save_settings', { outputDir: 'relative' })).body.error!.reason, /完整路径/);
 
+  // Muse and videos. A page from before Muse (the copy in Claude's sidebar) is not shown what it cannot handle.
+  const ids = async (params: object) => (await api<StudioState>('state', params)).body.channels.map((c) => c.id);
+  assert.deepEqual(await ids({}), ['chatgpt', 'gemini']);
+  assert.deepEqual(await ids({ muse: true }), ['chatgpt', 'gemini', 'muse']);
+  assert.equal((await api('save_settings', { preferredProvider: 'muse' })).status, 200);
+  assert.equal((await api<StudioState>('state')).body.settings.preferredProvider, 'auto');
+  assert.equal((await api<StudioState>('state', { muse: true })).body.settings.preferredProvider, 'muse');
+  await api('save_settings', { preferredProvider: 'auto' });
+  assert.match((await api('save_settings', { enabled: { chatgpt: false, gemini: false, muse: true } })).body.error!.reason, /Muse 登录后才能/);
+  assert.deepEqual((await api('list_models', { provider: 'muse' })).body, []);
+  for (const [request, reason] of [
+    [{ prompt: 'a', kind: 'video', durationSec: 3 }, /durationSec/],
+    [{ prompt: 'a', durationSec: 5 }, /只有视频/],
+    [{ prompt: 'a', provider: 'muse', mode: 'thinking' }, /Muse 会自己选用模型/],
+  ] as const) assert.match((await api('generate', request)).body.error!.reason, reason);
+
   // Upload, image access by key, state changes
   const before = (await api<StudioState>('state')).body;
   assert.equal(before.imageCount, 0);
@@ -407,6 +522,27 @@ test('service: access, uploads, images, parameters, long polling', async () => {
   assert.equal((await fetch(`${base}/image/${image.id}/full`)).status, 401);
   assert.equal((await fetch(`${base}/upload?name=a.png`, { method: 'POST', headers: auth, body: 'text' })).status, 400);
 
+  // A clip: played in parts, never the reference of a picture
+  const film = mp4();
+  const [clip] = (await (await fetch(`${base}/upload?name=boat.mp4`, { method: 'POST', headers: auth, body: film })).json()) as ImageView[];
+  assert.deepEqual([clip.kind, clip.durationSec, clip.width], ['video', 4, 1280]);
+  const play = (range?: string) => fetch(`${base}/image/${clip.id}/full?key=${clip.key}`, { headers: range ? { range } : {} });
+  const whole = await play();
+  assert.deepEqual([whole.status, whole.headers.get('content-type'), whole.headers.get('accept-ranges')], [200, 'video/mp4', 'bytes']);
+  assert.deepEqual(Buffer.from(await whole.arrayBuffer()), film);
+  for (const [range, from, to] of [['bytes=0-', 0, film.length], ['bytes=100-299', 100, 300], ['bytes=20000-9999999', 20_000, film.length], ['bytes=-50', film.length - 50, film.length]] as const) {
+    const part = await play(range);
+    assert.equal(part.status, 206, range);
+    assert.equal(part.headers.get('content-range'), `bytes ${from}-${to - 1}/${film.length}`);
+    assert.equal(part.headers.get('content-length'), String(to - from));
+    assert.deepEqual(Buffer.from(await part.arrayBuffer()), film.subarray(from, to));
+  }
+  assert.equal((await play(`bytes=${film.length}-`)).status, 416);
+  assert.equal((await play('lines=1-2')).status, 200, 'an unknown unit is ignored');
+  assert.match((await api('generate', { prompt: 'a', references: [clip.id] })).body.error!.reason, /图片不能用视频作参考/);
+  assert.equal((await api<{ total: number }>('list_images', { filter: 'video' })).body.total, 1);
+  await api('delete_images', { ids: [clip.id], keepFiles: true });
+
   // Library and prompts
   const { body: changed } = await api<ImageView[]>('update_images', { ids: [image.id], favorite: true, addTags: ['动物', '动物'], name: '小猫' });
   assert.deepEqual([changed[0].favorite, changed[0].tags, changed[0].name], [true, ['动物'], '小猫']);
@@ -415,7 +551,12 @@ test('service: access, uploads, images, parameters, long polling', async () => {
   const { body: saved } = await api<{ id: string }>('save_prompt', { text: '夕阳' });
   assert.equal((await api<{ id: string }>('save_prompt', { text: '夕阳', title: '黄昏' })).body.id, saved.id);
   assert.deepEqual((await api<StudioState>('state')).body.prompts.map((p) => p.title), ['黄昏']);
-  await api('delete_prompts', { ids: [saved.id] });
+  // The same words can be kept for pictures and for videos. Editing does not move them.
+  const { body: moving } = await api<SavedPrompt>('save_prompt', { text: '夕阳', kind: 'video', aspectRatio: '21:9' });
+  assert.notEqual(moving.id, saved.id);
+  await api('save_prompt', { id: moving.id, text: '夕阳落下' });
+  assert.deepEqual((await api<StudioState>('state')).body.prompts.map((p) => [p.kind, p.text]), [['video', '夕阳落下'], [undefined, '夕阳']]);
+  await api('delete_prompts', { ids: [saved.id, moving.id] });
   assert.deepEqual((await api('delete_images', { ids: [image.id], keepFiles: true })).body, { deleted: 1 });
   assert.ok(fs.existsSync(image.path));
 

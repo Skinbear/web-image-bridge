@@ -11,7 +11,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { BrowserContext, Locator, Page } from 'playwright-core';
 import { APP_HOME, createLogger, type Logger } from '../utils/logger.js';
-import { ImageSaver, validateImage, type SavedImage } from '../utils/image.js';
+import { ImageSaver, validateImage } from '../utils/image.js';
+import { VideoSaver } from '../utils/video.js';
 import { anyVisible, firstVisible, sleep } from './locators.js';
 import { ModelPicker } from './picker.js';
 import { InvalidInputError } from '../utils/input.js';
@@ -19,7 +20,9 @@ import { NetworkImageCapture } from './capture.js';
 import { armDownload } from '../browser/downloads.js';
 import { QuotaWatcher, type QuotaHit } from './quota.js';
 import { selectorsFor, type ProviderConfig } from './config.js';
-import { ProviderError, type GenerateOptions, type GenerateResult, type LoginState, type ProviderErrorCode, type ProviderName, type RunHooks } from './types.js';
+import {
+  ProviderError, type GenerateOptions, type GenerateResult, type LoginState, type MediaKind, type ProviderErrorCode, type ProviderName, type RunHooks,
+} from './types.js';
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -71,6 +74,8 @@ export abstract class BaseProvider {
   protected readonly log: Logger;
   protected cfg: ProviderConfig;
   private quota?: QuotaWatcher;
+  /** What the running task makes. */
+  protected kind: MediaKind = 'image';
 
   protected constructor(readonly name: ProviderName, private readonly minImageSide: number) {
     this.log = createLogger(name);
@@ -87,8 +92,10 @@ export abstract class BaseProvider {
       hooks.onProgress?.(m);
     };
     const refs = opts.referenceImages ?? [];
+    this.kind = opts.kind ?? 'image';
+    const video = this.kind === 'video';
     const capture = new NetworkImageCapture(page, this.cfg.networkImagePatterns ?? [], this.cfg.networkImageExclude ?? [], this.log);
-    const quota = (this.quota = new QuotaWatcher(page, this.cfg, opts.prompt, this.log));
+    const quota = (this.quota = new QuotaWatcher(page, this.cfg, opts.prompt, this.log, this.kind));
     quota.start();
 
     try {
@@ -98,29 +105,7 @@ export abstract class BaseProvider {
       const already = await quota.before();
       if (already) throw this.quotaError(already);
 
-      if (opts.mode || opts.reasoning) {
-        const picker = new ModelPicker(page, input, this.cfg);
-        // Nothing has been sent yet, so a page that did not finish loading can be opened again.
-        if (!await picker.ready() && hooks.requireSelection) {
-          this.log.warn('the model picker did not load, opening the page again');
-          await this.openFresh(page);
-          await this.waitForPromptOrLogin(page);
-          if (!await picker.ready()) throw this.pickerMissing();
-        }
-        // Older pages and CLI clients used mode to express a ChatGPT reasoning choice.
-        const legacy = this.name === 'chatgpt' && /^(instant|thinking)$/i.test(opts.mode ?? '');
-        const level = opts.reasoning ?? (legacy ? (opts.mode!.toLowerCase() === 'instant' ? 'instant' : 'medium') : undefined);
-        if (opts.mode && !legacy) {
-          const ok = await picker.selectModel(opts.mode);
-          if (!ok && hooks.requireSelection) throw new InvalidInputError('网页未提供所选模型。请刷新模型列表后重选，或选择「跟随网页」。');
-          notes.push(ok ? `mode "${opts.mode}" selected` : `mode "${opts.mode}" could not be selected (UI not found); used default`);
-        }
-        if (level) {
-          const ok = await picker.selectReasoning(level) || (legacy && !opts.reasoning && await picker.selectModel(opts.mode!));
-          if (!ok && hooks.requireSelection) throw new InvalidInputError('当前网页模型不支持所选推理强度。请更换模型或将推理强度改为「跟随网页」。');
-          notes.push(ok ? `reasoning "${level}" selected` : `reasoning "${level}" unavailable; used default`);
-        }
-      }
+      if (opts.mode || opts.reasoning) notes.push(...await this.selectModel(page, input, opts, hooks));
 
       let ratioApplied = false;
       if (opts.aspectRatio && this.cfg.aspectRatioControl) {
@@ -129,7 +114,7 @@ export abstract class BaseProvider {
       }
 
       if (refs.length) {
-        progress(`Uploading ${refs.length} reference image(s)`);
+        progress(`Uploading ${refs.length} reference ${video ? 'file' : 'image'}(s)`);
         await this.uploadReferences(page, refs);
       }
 
@@ -138,37 +123,38 @@ export abstract class BaseProvider {
       await this.typePrompt(page, input, prompt);
 
       const candidates = await this.submitAndWait(page, input, {
-        timeoutMs: opts.timeoutMs ?? this.cfg.timeouts.generateMs,
+        timeoutMs: opts.timeoutMs ?? (video ? this.cfg.timeouts.videoMs : this.cfg.timeouts.generateMs),
         progress,
         capture,
         // ChatGPT serves attachments and results from the same endpoint. With references
         // only accept a network response when it matches a generated DOM image's URL.
         allowNetworkFallback: !refs.length || !!this.cfg.nativeDownload,
       });
-      progress(`Got ${candidates.length} image(s), downloading`);
+      progress(`Got ${candidates.length} ${this.kind}(s), downloading`);
       await capture.settle();
 
-      let images: SavedImage[];
+      let made: Pick<GenerateResult, 'images' | 'videos'>;
       try {
-        const saver = new ImageSaver(opts.outputDir, this.name, opts.prompt, opts.filename);
+        const args = [opts.outputDir, this.name, opts.prompt, opts.filename] as const;
+        const saver = video ? new VideoSaver(...args) : new ImageSaver(...args);
         for (const img of candidates) {
           saver.save(await this.downloadImage(context, page, img, capture, candidates.length));
         }
-        images = saver.images;
+        made = saver instanceof VideoSaver ? { images: [], videos: saver.saved } : { images: saver.saved };
       } catch (e) {
         // A generated result already exists. Never retry on another provider, even if a
         // challenge appeared during download or writing to the destination failed.
         if (e instanceof ProviderError && e.code === 'DOWNLOAD_FAILED') throw e;
         throw new ProviderError('DOWNLOAD_FAILED', `${this.name}: ${e instanceof Error ? e.message : String(e)}`);
       }
-      if (!images.length) throw new ProviderError('DOWNLOAD_FAILED', 'Images were detected but none could be saved');
-      const savedFiles = images.map((image) => image.path);
+      const savedFiles = [...made.images, ...(made.videos ?? [])].map((file) => file.path);
+      if (!savedFiles.length) throw new ProviderError('DOWNLOAD_FAILED', `The ${this.kind}s were detected but none could be saved`);
 
       if (process.env.WIB_DEBUG === '1') {
         const dir = await this.saveDebugArtifacts(page, null, capture).catch(() => undefined);
         if (dir) notes.push(`debug: ${dir}`);
       }
-      return { provider: this.name, savedFiles, images, durationMs: Date.now() - started, notes: notes.join('; ') || undefined };
+      return { provider: this.name, savedFiles, ...made, durationMs: Date.now() - started, notes: notes.join('; ') || undefined };
     } catch (caught) {
       // Only reinterpret failures before the result is obtained.
       let e = caught;
@@ -177,7 +163,7 @@ export abstract class BaseProvider {
         if (await this.detectCaptcha(page)) {
           e = new ProviderError('CAPTCHA_REQUIRED', `${this.name}: the site shows a human-verification page (${page.url().slice(0, 100)}).`);
         } else if (code) {
-          const limit = await quota.check();
+          const limit = await quota.explain();
           if (limit) e = this.quotaError(limit);
         }
       }
@@ -185,6 +171,7 @@ export abstract class BaseProvider {
       const suffix = debugDir ? `\n(debug artifacts: ${debugDir})` : '';
       if (e instanceof ProviderError) {
         e.debugDir = debugDir;
+        e.kind = this.kind;
         e.message += suffix;
         throw e;
       }
@@ -198,12 +185,39 @@ export abstract class BaseProvider {
     }
   }
 
+  /** Choose the model and reasoning level before anything is sent. Returns notes about the choice. */
+  protected async selectModel(page: Page, input: Locator, opts: GenerateOptions, hooks: RunHooks): Promise<string[]> {
+    const notes: string[] = [];
+    const picker = new ModelPicker(page, input, this.cfg);
+    // Nothing has been sent yet, so a page that did not finish loading can be opened again.
+    if (!await picker.ready() && hooks.requireSelection) {
+      this.log.warn('the model picker did not load, opening the page again');
+      await this.openFresh(page);
+      await this.waitForPromptOrLogin(page);
+      if (!await picker.ready()) throw this.pickerMissing();
+    }
+    // Older pages and CLI clients used mode to express a ChatGPT reasoning choice.
+    const legacy = this.name === 'chatgpt' && /^(instant|thinking)$/i.test(opts.mode ?? '');
+    const level = opts.reasoning ?? (legacy ? (opts.mode!.toLowerCase() === 'instant' ? 'instant' : 'medium') : undefined);
+    if (opts.mode && !legacy) {
+      const ok = await picker.selectModel(opts.mode);
+      if (!ok && hooks.requireSelection) throw new InvalidInputError('网页未提供所选模型。请刷新模型列表后重选，或选择「跟随网页」。');
+      notes.push(ok ? `mode "${opts.mode}" selected` : `mode "${opts.mode}" could not be selected (UI not found); used default`);
+    }
+    if (level) {
+      const ok = await picker.selectReasoning(level) || (legacy && !opts.reasoning && await picker.selectModel(opts.mode!));
+      if (!ok && hooks.requireSelection) throw new InvalidInputError('当前网页模型不支持所选推理强度。请更换模型或将推理强度改为「跟随网页」。');
+      notes.push(ok ? `reasoning "${level}" selected` : `reasoning "${level}" unavailable; used default`);
+    }
+    return notes;
+  }
+
   private pickerMissing(): ProviderError {
     return new ProviderError('PAGE_NOT_READY', `${this.name}: the model picker did not load`);
   }
 
   private quotaError(hit: QuotaHit): ProviderError {
-    return new ProviderError('QUOTA_EXCEEDED', `${this.name}: image quota reached (${hit.source}): ${hit.message}`, undefined, hit.retryHint);
+    return new ProviderError('QUOTA_EXCEEDED', `${this.name}: ${this.kind} quota reached (${hit.source}): ${hit.message}`, undefined, hit.retryHint);
   }
 
   /** Stop waiting as soon as the site rejects the generation for quota reasons. */
@@ -921,7 +935,7 @@ export async function simplifiedDom(page: Page, maxChars = 400_000): Promise<str
     clone.querySelectorAll('script, style, noscript, link[rel="stylesheet"], meta, path, defs, symbol').forEach((n) => n.remove());
     clone.querySelectorAll('*').forEach((el) => {
       for (const attr of Array.from(el.attributes)) {
-        const keep = /^(id|class|role|aria-[\w-]+|data-testid|data-test-id|data-message-author-role|type|name|placeholder|data-placeholder|contenteditable|alt|src|href|disabled|accept|title)$/i.test(attr.name);
+        const keep = /^(id|class|role|aria-[\w-]+|data-testid|data-test-id|data-message-(?:author-)?role|data-pel-click|data-hatch-[\w-]+|type|name|placeholder|data-placeholder|contenteditable|alt|src|href|disabled|accept|title)$/i.test(attr.name);
         if (!keep) el.removeAttribute(attr.name);
         else if (attr.value.length > 160) el.setAttribute(attr.name, attr.value.slice(0, 160) + '…');
       }

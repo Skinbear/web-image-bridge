@@ -42,7 +42,7 @@ async function pass(req, res) {
     const info = await findService()
     const { studioRequest } = await bridge()
     answer = await studioRequest(info, req.method, path + url.search, {
-      headers: some(req.headers, ['content-type', 'content-length']),
+      headers: some(req.headers, ['content-type', 'content-length', 'range']),
       body: req.method === 'POST' ? req : undefined,
       signal: left.signal,
     })
@@ -54,7 +54,9 @@ async function pass(req, res) {
     }
     return fail(res, 503, 'STUDIO_UNAVAILABLE', `工作室服务没有启动：${error?.message ?? error}`, ['稍等几秒会自动重试。', '一直不行时，双击 install.bat，选择「重新安装 / 修复」。'])
   }
-  res.writeHead(answer.statusCode, some(answer.headers, ['content-type', 'content-length', 'content-disposition', 'cache-control', 'x-content-type-options']))
+  // A player asks for the parts of a video that it needs.
+  const kept = ['content-type', 'content-length', 'content-range', 'accept-ranges', 'content-disposition', 'cache-control', 'x-content-type-options']
+  res.writeHead(answer.statusCode, some(answer.headers, kept))
   await pipeline(answer, res).catch(() => res.destroy())
 }
 

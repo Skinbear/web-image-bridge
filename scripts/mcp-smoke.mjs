@@ -92,14 +92,14 @@ try {
   const list = await request(2, 'tools/list', {});
   const tools = list.result?.tools ?? [];
   const names = tools.map((t) => t.name).sort();
-  check('exactly the expected tools', JSON.stringify(names) === JSON.stringify(['check_web_image_auth', 'generate_web_image', 'query_web_image_studio', 'update_web_image_studio']), names.join(', '));
+  check('exactly the expected tools', JSON.stringify(names) === JSON.stringify(['check_web_image_auth', 'generate_web_image', 'generate_web_video', 'query_web_image_studio', 'update_web_image_studio']), names.join(', '));
 
   const gen = tools.find((t) => t.name === 'generate_web_image');
   const gp = gen?.inputSchema?.properties ?? {};
   const expected = ['provider', 'allow_fallback', 'prompt', 'output_dir', 'filename', 'reference_images', 'aspect_ratio', 'mode', 'timeout_ms', 'return_preview'];
   check('generate_web_image has exactly the expected parameters', Object.keys(gp).length === expected.length && expected.every((k) => k in gp), Object.keys(gp).join(', '));
   check('generate_web_image requires only prompt', JSON.stringify(gen?.inputSchema?.required ?? []) === JSON.stringify(['prompt']), JSON.stringify(gen?.inputSchema?.required));
-  check('provider enum = auto | chatgpt | gemini, default auto', JSON.stringify(gp.provider?.enum) === JSON.stringify(['auto', 'chatgpt', 'gemini']) && gp.provider?.default === 'auto');
+  check('provider enum = auto | chatgpt | gemini | muse, default auto', JSON.stringify(gp.provider?.enum) === JSON.stringify(['auto', 'chatgpt', 'gemini', 'muse']) && gp.provider?.default === 'auto');
   check('allow_fallback is an optional boolean: the saved setting applies when it is left out', gp.allow_fallback?.type === 'boolean' && gp.allow_fallback?.default === undefined);
   check('aspect_ratio has a W:H pattern', typeof gp.aspect_ratio?.pattern === 'string');
   check('timeout_ms bounded 30000..900000', gp.timeout_ms?.minimum === 30000 && gp.timeout_ms?.maximum === 900000);
@@ -110,8 +110,17 @@ try {
   check('generate_web_image states how to write the prompt', /提示词润色：已(开启|关闭)。/.test(gen?.description ?? ''));
   check('descriptions are bilingual', /[\u4e00-\u9fff]/.test(gen?.description ?? '') && /[A-Za-z]{4,}/.test(gen?.description ?? ''));
 
+  const video = tools.find((t) => t.name === 'generate_web_video');
+  const vp = video?.inputSchema?.properties ?? {};
+  const wanted = ['prompt', 'reference_files', 'aspect_ratio', 'duration_seconds', 'output_dir', 'filename', 'timeout_ms', 'return_preview'];
+  check('generate_web_video has exactly the expected parameters', Object.keys(vp).length === wanted.length && wanted.every((k) => k in vp), Object.keys(vp).join(', '));
+  check('generate_web_video requires only prompt', JSON.stringify(video?.inputSchema?.required ?? []) === JSON.stringify(['prompt']));
+  check('duration_seconds bounded 4..30', vp.duration_seconds?.minimum === 4 && vp.duration_seconds?.maximum === 30);
+  check('generate_web_video can answer "running" and says how to go on', JSON.stringify(video?.outputSchema?.properties?.status?.enum) === JSON.stringify(['done', 'running']) && /完全相同的参数再调用一次/.test(video?.description ?? ''));
+  check('generate_web_video states how to write the prompt', /提示词润色：已(开启|关闭)。/.test(video?.description ?? ''));
+
   const auth = tools.find((t) => t.name === 'check_web_image_auth');
-  check('check_web_image_auth provider enum = gemini | chatgpt | all', JSON.stringify(auth?.inputSchema?.properties?.provider?.enum) === JSON.stringify(['gemini', 'chatgpt', 'all']));
+  check('check_web_image_auth provider enum = gemini | chatgpt | muse | all', JSON.stringify(auth?.inputSchema?.properties?.provider?.enum) === JSON.stringify(['gemini', 'chatgpt', 'muse', 'all']));
   check('check_web_image_auth has no required params', !(auth?.inputSchema?.required ?? []).length);
 
   // The page in Claude names these tools; it may only look without asking the user when a tool is marked read-only.
@@ -136,17 +145,21 @@ try {
 
   // Check individual arguments with browser startup disabled.
   if (!withAuth) {
-    for (const [id, field, args] of [
+    const notMedia = path.join(root, 'package.json');
+    for (const [id, field, args, name = 'generate_web_image'] of [
       [5, 'prompt', { prompt: '   ' }],
       [6, 'aspect_ratio', { prompt: 'x', aspect_ratio: '0:3' }],
-      [7, 'reference_images', { prompt: 'x', reference_images: [path.join(root, 'package.json')] }],
-      [8, 'output_dir', { prompt: 'x', output_dir: path.join(root, 'package.json') }],
+      [7, 'reference_images', { prompt: 'x', reference_images: [notMedia] }],
+      [8, 'output_dir', { prompt: 'x', output_dir: notMedia }],
+      [9, 'aspect_ratio', { prompt: 'x', aspect_ratio: '3:2' }, 'generate_web_video'],
+      [10, 'duration_seconds', { prompt: 'x', duration_seconds: 31 }, 'generate_web_video'],
+      [11, 'reference_files', { prompt: 'x', reference_files: [notMedia] }, 'generate_web_video'],
     ]) {
-      const reply = await request(id, 'tools/call', { name: 'generate_web_image', arguments: args });
+      const reply = await request(id, 'tools/call', { name, arguments: args });
       const message = reply.error?.message ?? reply.result?.content?.[0]?.text ?? '';
       const schemaError = (reply.error?.code === -32602 || message.startsWith('MCP error -32602')) && message.includes(field);
       const ok = schemaError || (reply.result?.isError && message.startsWith('[INVALID_INPUT]'));
-      check('rejects invalid ' + field + ' before starting a browser', !!ok, ok ? '' : JSON.stringify(reply).slice(0, 450));
+      check(`${name} rejects invalid ${field} before starting a browser`, !!ok, ok ? '' : JSON.stringify(reply).slice(0, 450));
     }
   }
   // 4. optional real auth check

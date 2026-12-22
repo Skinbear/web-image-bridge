@@ -1,13 +1,21 @@
 /** State and actions that all parts of the page share. */
 import { createContext } from 'preact';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import type { Channel, ChannelChoice, GenerateRequest, ImageView, Job, OpName, Ops, StudioState } from '../studio/types.js';
+import type { Channel, ChannelChoice, ChannelView, GenerateRequest, ImageView, Job, Kind, OpName, Ops, StudioState } from '../studio/types.js';
 import { failure, OpError, type Host } from './host.js';
 
-export type Tab = 'library' | 'workbench' | 'favorites' | 'settings';
+const KINDS = ['image', 'video'] as const satisfies readonly Kind[];
+export const NOUN: Record<Kind, string> = { image: '图片', video: '视频' };
+export const UNIT: Record<Kind, string> = { image: '张', video: '段' };
+/** Of a library item, a request or a saved prompt. */
+export const kindOf = (x: { kind?: Kind }): Kind => x.kind ?? 'image';
 
-/** What the generation panel holds. undefined = as in the settings. */
+/** Pictures and videos have a workbench each, with its own form, history and canvas. */
+export type Tab = 'library' | Kind | 'favorites' | 'settings';
+
+/** What the form of a workbench holds. undefined = as in the settings. */
 export interface Draft {
+  /** A picture comes from words or from other pictures. A video needs no such choice. */
   kind: 'text' | 'image';
   prompt: string;
   provider: ChannelChoice;
@@ -15,14 +23,18 @@ export interface Draft {
   aspectRatio?: string;
   mode?: string;
   reasoning?: GenerateRequest['reasoning'];
+  /** Of a video. */
+  durationSec?: number;
   references: ImageView[];
   count: number;
 }
 const EMPTY: Draft = { kind: 'text', prompt: '', provider: 'auto', references: [], count: 1 };
-const DRAFT_KEY = 'web-image-studio:draft';
+const DRAFT_KEY: Record<Kind, string> = { image: 'web-image-studio:draft', video: 'web-image-studio:draft-video' };
 export const MAX_REFERENCES = 10;
+/** Of a video, in seconds. The first and the last are the limits of Muse. */
+export const LENGTHS = [4, 5, 6, 8, 10, 12, 15, 20, 25, 30];
 
-/** On the canvas: a job (progress, results or failure) or one image of the library. */
+/** On a canvas: a job (progress, results or failure) or one picture or video of the library. */
 export type Shown = { job: string; index: number; detail?: boolean } | { image: ImageView } | null;
 
 export interface Toast {
@@ -100,9 +112,9 @@ function pickerValues({ provider, mode, reasoning }: Pick<GenerateRequest, 'prov
   return { mode, reasoning };
 }
 
-function readDraft(): Draft {
+function readDraft(kind: Kind): Draft {
   try {
-    const saved = JSON.parse(localStorage.getItem(DRAFT_KEY) ?? '{}') as Partial<Draft>;
+    const saved = JSON.parse(localStorage.getItem(DRAFT_KEY[kind]) ?? '{}') as Partial<Draft>;
     return { ...EMPTY, ...saved, ...pickerValues(saved), references: Array.isArray(saved.references) ? saved.references : [] };
   } catch {
     return EMPTY;
@@ -131,7 +143,7 @@ function useStudioState(host: Host) {
         if (rev && document.hidden && host.kind !== 'web') await new Promise((resolve) => document.addEventListener('visibilitychange', resolve, { once: true }));
         if (gone) return;
         try {
-          const next = await host.call('state', rev ? { since: rev, waitMs: 25_000 } : {});
+          const next = await host.call('state', { muse: true, ...(rev ? { since: rev, waitMs: 25_000 } : {}) });
           if (gone) return;
           if (next.rev !== rev) setState((old) => keepState(old, next));
           rev = next.rev;
@@ -162,35 +174,42 @@ function useStudioState(host: Host) {
 }
 
 /** DeepSeek Harness takes the page down when another panel is opened: come back to the same tab. */
-let lastTab: Tab = 'workbench';
+let lastTab: Tab = 'image';
 
 export function useStudio(host: Host) {
   const { state, problem, submitted, wake } = useStudioState(host);
   const [tab, setTab] = useState(lastTab);
   lastTab = tab;
-  const [values] = useState(() => ({ draft: changing(readDraft()), toasts: changing<Toast[]>([]), question: changing<Question | null>(null) }));
-  const [shown, show] = useState<Shown>(null);
-  const [picking, setPicking] = useState(false);
+  const [values] = useState(() => ({
+    drafts: { image: changing(readDraft('image')), video: changing(readDraft('video')) },
+    toasts: changing<Toast[]>([]),
+    question: changing<Question | null>(null),
+  }));
+  const [shown, setShown] = useState<Record<Kind, Shown>>({ image: null, video: null });
+  /** The workbench that is choosing references from the library. */
+  const [picking, setPicking] = useState<Kind | null>(null);
   const lastToast = useRef(0);
 
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout>;
-    const stop = values.draft.watch(() => {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        try {
-          localStorage.setItem(DRAFT_KEY, JSON.stringify(values.draft.get()));
-        } catch {
-          /* no storage here: the draft lives as long as the page */
-        }
-      }, 300);
+    const stops = KINDS.map((kind) => {
+      const draft = values.drafts[kind];
+      let timer: ReturnType<typeof setTimeout>;
+      return draft.watch(() => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          try {
+            localStorage.setItem(DRAFT_KEY[kind], JSON.stringify(draft.get()));
+          } catch {
+            /* no storage here: the draft lives as long as the page */
+          }
+        }, 300);
+      });
     });
-    return stop;
+    return () => stops.forEach((stop) => stop());
   }, [values]);
 
   const actions = useMemo(() => {
     const { set: setToasts } = values.toasts;
-    const { set: setWholeDraft } = values.draft;
     const closeToast = (id: number) => setToasts((all) => all.filter((t) => t.id !== id));
     function toast(t: Omit<Toast, 'id'> | string) {
       const added = { ...(typeof t === 'string' ? { text: t } : t), id: ++lastToast.current };
@@ -220,13 +239,21 @@ export function useStudio(host: Host) {
         resolve(a);
       } }));
     });
-    const setDraft = (patch: Partial<Draft>) => setWholeDraft((d) => ({ ...d, ...patch }));
-    function addReferences(images: ImageView[]) {
-      setWholeDraft((d) => {
-        const all = [...d.references, ...images.filter((i) => !d.references.some((r) => r.id === i.id))];
-        if (all.length > MAX_REFERENCES) toast({ text: `最多 ${MAX_REFERENCES} 张参考图，多出的没有加入。`, bad: true });
-        return { ...d, kind: 'image', references: all.slice(0, MAX_REFERENCES) };
-      });
+    const setDraft = (kind: Kind, patch: Partial<Draft>) => values.drafts[kind].set((d) => ({ ...d, ...patch }));
+    const show = (kind: Kind, next: Shown) => setShown((all) => ({ ...all, [kind]: next }));
+    const eachShown = (change: (s: Shown) => Shown) => setShown((all) => ({ image: change(all.image), video: change(all.video) }));
+    function setReferences(kind: Kind, images: ImageView[]) {
+      if (images.length > MAX_REFERENCES) toast({ text: `参考最多 ${MAX_REFERENCES} 个，多出的没有加入。`, bad: true });
+      setDraft(kind, { kind: 'image', references: images.slice(0, MAX_REFERENCES) });
+      setTab(kind);
+    }
+    /** To those a workbench has already. */
+    function addReferences(kind: Kind, images: ImageView[]) {
+      // Only a video can be made from a video.
+      const to = images.some((i) => i.kind === 'video') ? 'video' : kind;
+      if (to !== kind) toast('视频只能用来生成视频，已放到视频工作台。');
+      const { references } = values.drafts[to].get();
+      setReferences(to, [...references, ...images.filter((i) => !references.some((r) => r.id === i.id))]);
     }
     async function upload(files: Iterable<File>): Promise<ImageView[]> {
       const list = [...files];
@@ -240,16 +267,18 @@ export function useStudio(host: Host) {
     return {
       toast, closeToast, fail, run, ask, setDraft, addReferences, upload, show,
       setPicking,
+      dropReference: (kind: Kind, id: string) => values.drafts[kind].set((d) => ({ ...d, references: d.references.filter((r) => r.id !== id) })),
       go: setTab,
-      clearDraft: () => setWholeDraft((d) => ({ ...d, prompt: '', references: [] })),
+      /** A new video from these alone: pictures that begin to move, or a clip to continue or change. */
+      videoFrom: (images: ImageView[]) => setReferences('video', images),
       openImage(image: ImageView) {
-        show({ image });
-        setTab('workbench');
+        show(kindOf(image), { image });
+        setTab(kindOf(image));
       },
       async update(images: ImageView[], change: Omit<Ops['update_images'][0], 'ids'>, done?: string): Promise<boolean> {
         const updated = await run('update_images', { ids: images.map((i) => i.id), ...change }, done);
         const fresh = (old: ImageView) => updated?.find((i) => i.id === old.id) ?? old;
-        show((s) => (s && 'image' in s ? { image: fresh(s.image) } : s));
+        eachShown((s) => (s && 'image' in s ? { image: fresh(s.image) } : s));
         return !!updated;
       },
       /** true when the images are gone. */
@@ -257,7 +286,7 @@ export function useStudio(host: Host) {
         const one = images.length === 1;
         let done: Ops['delete_images'][1] | undefined;
         const a = await ask({
-          title: one ? '删除这张图片？' : `删除这 ${images.length} 张图片？`,
+          title: !one ? `删除这 ${images.length} 个文件？` : kindOf(images[0]) === 'video' ? '删除这个视频？' : '删除这张图片？',
           text: '文件会移到系统回收站，可以从那里还原。',
           ok: '删除', danger: true, option: '只从素材库移除，文件留在原文件夹',
           work: async ({ option }) => {
@@ -266,29 +295,34 @@ export function useStudio(host: Host) {
         });
         if (!a || !done) return false;
         const gone = (i: ImageView) => images.some((o) => o.id === i.id);
-        setWholeDraft((d) => ({ ...d, references: d.references.filter((r) => !gone(r)) }));
-        show((s) => (s && 'image' in s && gone(s.image) ? null : s));
+        for (const kind of KINDS) values.drafts[kind].set((d) => ({ ...d, references: d.references.filter((r) => !gone(r)) }));
+        eachShown((s) => (s && 'image' in s && gone(s.image) ? null : s));
         return true;
       },
-      /** Put the choices of an earlier image back into the panel. */
-      async reuse(from: Pick<GenerateRequest, 'prompt' | 'provider' | 'aspectRatio' | 'references' | 'mode' | 'reasoning' | 'allowFallback'>) {
+      /** Put the choices of an earlier picture or video back into the form of its workbench. */
+      async reuse(from: Pick<GenerateRequest, 'kind' | 'prompt' | 'provider' | 'aspectRatio' | 'durationSec' | 'references' | 'mode' | 'reasoning' | 'allowFallback'>) {
         const ids = from.references ?? [];
         // Library results are newest first. "First picture" in the prompt must keep its meaning.
         const items = ids.length ? (await run('list_images', { ids }))?.items ?? [] : [];
         const references = ids.map((id) => items.find((item) => item.id === id)).filter((item) => item !== undefined);
-        if (references.length < ids.length) toast({ text: '有参考图已不在素材库里。', bad: true });
-        setWholeDraft((d) => ({
-          ...d, prompt: from.prompt, provider: from.provider ?? 'auto', aspectRatio: from.aspectRatio, ...pickerValues(from),
-          allowFallback: from.allowFallback, references, kind: ids.length ? 'image' : 'text',
-        }));
-        setTab('workbench');
+        if (references.length < ids.length) toast({ text: '有参考文件已不在素材库里。', bad: true });
+        const { prompt, aspectRatio } = from;
+        const kind = kindOf(from);
+        // The length of a finished video is measured: 4.04 seconds were four in the request.
+        const seconds = from.durationSec && Math.min(LENGTHS.at(-1)!, Math.max(LENGTHS[0], Math.round(from.durationSec)));
+        setDraft(kind, {
+          prompt, aspectRatio, references,
+          ...(kind === 'video' ? { durationSec: seconds } : {
+            provider: from.provider ?? 'auto', ...pickerValues(from), allowFallback: from.allowFallback, kind: ids.length ? 'image' : 'text',
+          }),
+        });
+        setTab(kind);
       },
       async generate(request: GenerateRequest) {
         const jobs = await run('generate', request);
         if (jobs?.length) {
           submitted(jobs);
-          show({ job: jobs[0].id, index: 0 });
-          setTab('workbench');
+          show(kindOf(request), { job: jobs[0].id, index: 0 });
         }
         return !!jobs;
       },
@@ -312,7 +346,8 @@ export const AppContext = createContext<App>(null as unknown as App);
 export const useApp = () => useContext(AppContext);
 /** Never changes. A picture needs only this, and is not drawn again with every news. */
 export const HostContext = createContext<Host>(null as unknown as Host);
-export const useDraft = () => useApp().values.draft.use();
+/** For one kind as long as the part is shown. */
+export const useDraft = (kind: Kind) => useApp().values.drafts[kind].use();
 /** For parts that are only shown once the state has arrived. */
 export function useReady(): App & { state: StudioState } {
   return useApp() as App & { state: StudioState };
@@ -322,7 +357,9 @@ export function useReady(): App & { state: StudioState } {
 export const hints = (recovery: readonly string[]) => recovery.filter((l) => !/终端运行|PowerShell|CLI|config\/|timeout_ms/.test(l));
 
 export const isActive = (job: Job) => job.status === 'queued' || job.status === 'running';
-export const CHANNEL: Record<Channel, string> = { chatgpt: 'ChatGPT', gemini: 'Gemini' };
+export const CHANNEL: Record<Channel, string> = { chatgpt: 'ChatGPT', gemini: 'Gemini', muse: 'Muse' };
+/** Muse is an addition: until the user has signed in to it, pictures do without it. */
+export const isUsable = (c: ChannelView) => c.enabled && !(c.id === 'muse' && c.needsConnection);
 
 export function ago(time: number): string {
   const date = new Date(time);
@@ -334,6 +371,12 @@ export function ago(time: number): string {
   if (days === 1) return `昨天 ${clock}`;
   const day = `${date.getMonth() + 1}月${date.getDate()}日`;
   return date.getFullYear() === now.getFullYear() ? `${day} ${clock}` : `${date.getFullYear()}年${day}`;
+}
+
+/** 0:04 */
+export function clock(seconds: number): string {
+  const s = Math.round(seconds);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
 export const fileSize = (bytes: number) => (bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);

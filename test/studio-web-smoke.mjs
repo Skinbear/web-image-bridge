@@ -7,6 +7,7 @@ import { test } from 'node:test';
 
 const dist = new URL('../dist/', import.meta.url);
 const picture = '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="300" height="300" fill="teal"/><circle cx="150" cy="150" r="90" fill="orange"/></svg>';
+const film = fs.readFileSync(new URL('clip.mp4', import.meta.url));
 const site = 'http://studio.test/';
 
 async function exercise(page) {
@@ -19,7 +20,7 @@ async function exercise(page) {
   const images = Array.from({ length: 130 }, (_, n) => ({ id: 'image' + n, key: 'k', name: `图片 ${n}`, prompt: '示例 ' + n, path: 'x.png', source: 'generated', createdAt: Date.now() - n * 1000, width: 300, height: 300, bytes: 1000, tags: [] }));
   const state = {
     version: '0.0.0', rev: '1', libraryRev: '1', images: {}, jobs: [], prompts: [], imageCount: images.length, browser: 'Chromium', update: { checkedAt: Date.now() },
-    channels: ['ChatGPT', 'Gemini'].map((label) => ({ id: label.toLowerCase(), label, site: 'https://example.invalid', enabled: true, login: 'logged_in' })),
+    channels: ['ChatGPT', 'Gemini', 'Muse'].map((label) => ({ id: label.toLowerCase(), label, site: 'https://example.invalid', enabled: true, login: 'logged_in' })),
     settings: { preferredProvider: 'auto', allowFallback: true, promptPolish: true, timeoutMs: null, outputDir: 'Pictures', fixedBy: {} },
   };
   const answers = {
@@ -37,6 +38,8 @@ async function exercise(page) {
   await page.route(/^https?:/, async (route) => {
     const url = new URL(route.request().url());
     if (url.origin + '/' !== site) return route.abort();
+    if (url.pathname === '/image/film/full') return route.fulfill({ contentType: 'video/mp4', body: film });
+    if (url.pathname === '/upload') return route.fulfill({ json: [images.find((i) => i.id === 'film')] });
     if (url.pathname.startsWith('/image/')) {
       const n = (asked[url.pathname] = (asked[url.pathname] ?? 0) + 1);
       return n <= 3 ? route.fulfill({ status: 503 }) : route.fulfill({ contentType: 'image/svg+xml', body: picture });
@@ -121,6 +124,62 @@ async function exercise(page) {
   });
   await dialog.waitFor({ state: 'detached' });
   await page.getByText('图片 0', { exact: true }).waitFor({ state: 'detached' });
+
+  // A video: its length on the still, and the player of the browser in the workbench.
+  images.unshift({ ...images[0], id: 'film', kind: 'video', durationSec: 64, name: '纸船', prompt: '纸船漂过湖面', provider: 'muse', width: 320, height: 180, createdAt: Date.now() });
+  state.libraryRev = state.rev = String(+state.rev + 1);
+  const still = page.locator('.cell').filter({ hasText: '纸船' });
+  await still.getByText('1:04', { exact: true }).waitFor();
+  await still.locator('.thumb:not([data-wait])').waitFor();
+  await shot('web-video-library');
+  await still.click();
+  const details = page.getByRole('complementary', { name: '视频详情' });
+  await details.getByText('1:04').first().waitFor();
+  assert.equal(await button('生成视频', details).count(), 0);
+  await button('在工作台打开', details).click();
+  const current = (name) => button(name).getAttribute('aria-current');
+  assert.equal(await current('视频工作台'), 'page');
+  const player = page.locator('.film video');
+  await player.waitFor();
+  const playing = await player.evaluate(async (v) => {
+    if (v.readyState < 2) await new Promise((resolve, reject) => {
+      v.onloadeddata = resolve;
+      setTimeout(reject, 4000, new Error('the clip did not load: ' + v.error?.message));
+    });
+    v.muted = true;
+    await v.play();
+    const frame = v.parentElement.getBoundingClientRect();
+    const box = v.getBoundingClientRect();
+    return { size: [v.videoWidth, v.videoHeight], paused: v.paused, fits: box.left >= frame.left && box.right <= frame.right && box.top >= frame.top && box.bottom <= frame.bottom };
+  });
+  assert.deepEqual(playing, { size: [320, 180], paused: false, fits: true });
+  await shot('web-video');
+  // Pictures can start one. Those of the other workbench stay as they are.
+  const references = () => page.locator('.references li').evaluateAll((items) => items.map((i) => i.title));
+  await button('素材库').click();
+  await page.locator('.cell').nth(1).click();
+  await button('设为参考图', page.locator('.details')).click();
+  assert.equal(await current('图片工作台'), 'page');
+  assert.deepEqual(await references(), ['图片 1']);
+  await button('素材库').click();
+  await button('多选').click();
+  await page.locator('.cell').nth(2).click();
+  await page.locator('.cell').nth(3).click();
+  await button('生成视频', page.locator('.chosen')).click();
+  assert.equal(await current('视频工作台'), 'page');
+  assert.deepEqual(await references(), ['图片 2', '图片 3']);
+  // A clip dropped among the pictures is of use only over there.
+  await button('图片工作台').click();
+  assert.deepEqual(await references(), ['图片 1']);
+  const clip = await page.evaluateHandle(() => {
+    const data = new DataTransfer();
+    data.items.add(new File(['clip'], 'boat.mp4', { type: 'video/mp4' }));
+    return data;
+  });
+  await page.locator('.workbench').dispatchEvent('drop', { dataTransfer: clip });
+  await page.getByText('视频只能用来生成视频，已放到视频工作台。').waitFor();
+  assert.equal(await current('视频工作台'), 'page');
+  assert.deepEqual(await references(), ['图片 2', '图片 3', '纸船']);
 
   await button('设置').click();
   const check = button('检查更新');

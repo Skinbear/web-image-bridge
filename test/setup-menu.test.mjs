@@ -33,7 +33,7 @@ function fixture(t, loginOk = false) {
     const args = process.argv.slice(2);
     fs.appendFileSync('commands.log', JSON.stringify(args) + '\\n', 'utf-8');
     if (args[0] !== 'status') process.exitCode = args[0] === 'stop' || (${loginOk} && ['login', 'config'].includes(args[0])) ? 0 : 1;
-    else out({ login: { chatgpt: 'logged_in', gemini: '${loginOk ? 'logged_in' : 'logged_out'}' }, browser: { label: 'Test Browser' }, outputDir: 'Test Output' });
+    else out({ login: { chatgpt: 'logged_in', gemini: '${loginOk ? 'logged_in' : 'logged_out'}', muse: args.includes('muse') ? 'logged_in' : 'logged_out' }, browser: { label: 'Test Browser' }, outputDir: 'Test Output' });
   `, 'utf-8');
   const run = (...args) => {
     const result = spawnSync(process.execPath, [path.join(root, 'scripts', 'setup.mjs'), ...args], {
@@ -88,13 +88,27 @@ test('setup: one CLI call supplies status, failed commands return nonzero', (t) 
 
 test('setup: after a single-platform login only that platform is probed and displayed', (t) => {
   const { root, run } = fixture(t, true);
-  for (const platform of ['chatgpt', 'gemini', 'all']) {
+  const commands = () => fs.readFileSync(path.join(root, 'commands.log'), 'utf-8').trim().split('\n').map((line) => JSON.parse(line));
+  for (const platform of ['chatgpt', 'gemini', 'muse', 'all']) {
     const result = run('login', '--login', platform);
     assert.equal(result.status, 0, result.stderr + result.stdout);
-    const last = fs.readFileSync(path.join(root, 'commands.log'), 'utf-8').trim().split('\n').at(-1);
-    assert.deepEqual(JSON.parse(last), ['status', '--check', '--json', ...(platform === 'all' ? [] : ['-P', platform])]);
+    assert.deepEqual(commands().at(-1), ['status', '--check', '--json', ...(platform === 'all' ? [] : ['-P', platform])]);
     assert.equal(result.stdout.match(/已登录/g)?.length, platform === 'all' ? 2 : 1);
+    // Muse is an extra: signed out, it is no failure.
+    assert.equal(/未登录（可选/.test(result.stdout), platform === 'all');
   }
+});
+
+test('setup: a login to Muse becomes the first choice for pictures only when it is the first login of all', (t) => {
+  const { root, home, run } = fixture(t, true);
+  const saved = () => fs.readFileSync(path.join(root, 'commands.log'), 'utf-8').trim().split('\n').map((line) => JSON.parse(line)).filter(([name]) => name === 'config').map((c) => c.at(-1));
+  assert.equal(run('login', '--login', 'muse').status, 0);
+  assert.deepEqual(saved(), ['muse']);
+  fs.mkdirSync(path.join(home, '.web-image-bridge', 'profiles', 'edge'), { recursive: true });
+  assert.equal(run('login', '--login', 'muse').status, 0);
+  assert.deepEqual(saved(), ['muse']);
+  assert.equal(run('login', '--login', 'gemini').status, 0);
+  assert.deepEqual(saved(), ['muse', 'gemini']);
 });
 
 test('setup: validate all selected clients before writing and connect each once', (t) => {

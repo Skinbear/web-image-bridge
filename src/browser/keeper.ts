@@ -14,16 +14,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chromium, type Browser } from 'playwright-core';
+import type { Browser } from 'playwright-core';
 import { createLogger } from '../utils/logger.js';
 import {
   cdpAlive, idleTimeoutMs, keeperErrorFile, readRunInfo, removeRunInfo, RUN_DIR,
   unpublishIfIdle, withLaunchLock, writeRunInfo, type KeeperTarget,
 } from './broker.js';
-import { withCdp } from './cdp.js';
-import { pruneDownloads } from './downloads.js';
+import { connect, withCdp } from './cdp.js';
+import { pruneDownloads, setDownloadFolder } from './downloads.js';
 import { heldLocks } from './queue.js';
-import { minimizeWindow, profileDirFor, STEALTH_ARGS } from './session.js';
+import { minimizeWindow, noDownloadsPanelArgs, profileDirFor, sameProcessArgs, STEALTH_ARGS } from './session.js';
 import { normalUserAgent, parseVisibility, visibilityArgs, type Visibility } from './visibility.js';
 
 const log = createLogger('keeper');
@@ -59,7 +59,7 @@ async function closeAndWait(child: ChildProcess, port: number, connected?: Brows
   const gone = new Promise<void>((resolve) => child.once('exit', () => resolve()));
   const timer = setTimeout(() => child.kill(), 10_000);
   try {
-    const browser = connected ?? await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 10_000, noDefaults: true });
+    const browser = connected ?? await connect(`http://127.0.0.1:${port}`, 10_000);
     const s = await browser.newBrowserCDPSession();
     await s.send('Browser.close').catch(() => undefined);
   } catch {
@@ -87,10 +87,7 @@ async function main(): Promise<void> {
   const portFile = path.join(profileDir, 'DevToolsActivePort');
   pruneDownloads();
 
-  const args = [`--user-data-dir=${profileDir}`, '--remote-debugging-port=0', ...STEALTH_ARGS];
-  // Edge relaunches itself on the first run of a profile when started from a detached process;
-  // the relaunched instance never opens the DevTools port. Playwright passes the same switch.
-  if (target.id === 'msedge' || /msedge/i.test(exe)) args.push('--edge-skip-compat-layer-relaunch');
+  const args = [`--user-data-dir=${profileDir}`, '--remote-debugging-port=0', ...STEALTH_ARGS, ...sameProcessArgs(target), ...noDownloadsPanelArgs(target)];
   const proxy = process.env.PROXY_SERVER?.trim();
   if (proxy) args.push(`--proxy-server=${proxy}`);
 
@@ -161,8 +158,10 @@ async function keep(
   child: ChildProcess,
   browserPid: number,
 ): Promise<void> {
-  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 30_000, noDefaults: true });
+  const browser = await connect(`http://127.0.0.1:${port}`);
   const context = browser.contexts()[0];
+  const downloads = await browser.newBrowserCDPSession();
+  await setDownloadFolder(downloads);
   if (visibility === 'offscreen') {
     // The anchor window; --window-position already puts it (and every later one) off-screen.
     await withCdp(browser.newBrowserCDPSession(), (s) =>
@@ -180,6 +179,7 @@ async function keep(
     profileDir,
     visibility,
     startedAt: new Date().toISOString(),
+    keepsDownloads: true,
   });
   log.info(`shared browser ready on 127.0.0.1:${port}`);
 
@@ -201,6 +201,8 @@ async function keep(
     const busy = heldLocks().length > 0;
     if (await cdpAlive(port)) failures = 0;
     else if (++failures >= 3) return finish('DevTools endpoint unreachable');
+    // A client of an older version takes the folder away when it is done.
+    void setDownloadFolder(downloads).catch(() => undefined);
     if (busy) lastBusy = Date.now();
     else if (Date.now() - lastBusy > IDLE_MS) {
       // The CDP probe above can take seconds. Recheck task ownership under

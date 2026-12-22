@@ -8,7 +8,7 @@ import { after, test } from 'node:test';
 import { describeError } from '../src/errors.js';
 import { selectorGroups, selectorsFor } from '../src/providers/config.js';
 import { displayEndpoint } from '../src/browser/session.js';
-import { needsGeminiLogin } from '../src/browser/gemini-login.js';
+import { needsConnection } from '../src/browser/connections.js';
 import { normalizeOptions } from '../src/runner.js';
 import { detectImageExt, imageMarkdown, ImageSaver, imageSize, sanitizeBaseName } from '../src/utils/image.js';
 import { InvalidInputError } from '../src/utils/input.js';
@@ -33,7 +33,7 @@ test('saving never replaces another task’s image and metadata follows successf
   assert.equal(saved, path.join(dir, 'name.png'));
   assert.equal(b.save(png(1)), path.join(dir, 'name-1.png'));
   assert.equal(a.save(png()), null);
-  assert.deepEqual(a.images, [{ path: saved, width: 1024, height: 768, bytes: 4096 }]);
+  assert.deepEqual(a.saved, [{ path: saved, width: 1024, height: 768, bytes: 4096 }]);
   assert.equal(a.save(png(2)), path.join(dir, 'name_2.png'));
   assert.deepEqual(fs.readFileSync(saved), png());
 });
@@ -45,7 +45,7 @@ test('a failed write can be retried without marking the bytes as saved', () => {
   assert.throws(() => saver.save(png()), /ENOENT/);
   fs.mkdirSync(folder);
   assert.equal(saver.save(png()), path.join(folder, 'ok.png'));
-  assert.equal(saver.images.length, 1);
+  assert.equal(saver.saved.length, 1);
 });
 
 test('reserved names, invalid signatures and incomplete headers', () => {
@@ -151,25 +151,27 @@ function mockLogin(home: string, provider: string, code: number) {
   });
 }
 
-test('only a completed native Gemini or all login connects Gemini for this profile', () => {
-  const site = selectorsFor('gemini').url;
+test('only a completed native login of its own, or of all, connects Gemini or Muse for this profile', () => {
+  const missing = (platform: 'gemini' | 'muse', dir: string) => needsConnection(platform, dir, selectorsFor(platform).url);
   const profile = (home: string) => path.join(home, '.web-image-bridge', 'profiles', 'custom');
   const child = mockLogin(dir, 'gemini', 1);
   assert.equal(child.status, 1, child.stderr);
   assert.match(child.stdout, /browser exited early/);
   assert.doesNotMatch(child.stdout, /Session saved/);
-  assert.equal(needsGeminiLogin(profile(dir), site), true);
-  for (const provider of ['chatgpt', 'gemini', 'all']) {
+  assert.equal(missing('gemini', profile(dir)), true);
+  for (const provider of ['chatgpt', 'gemini', 'muse', 'all']) {
     const home = path.join(dir, provider);
     const result = mockLogin(home, provider, 0);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /Session saved/);
     assert.ok(fs.existsSync(profile(home)));
-    assert.equal(needsGeminiLogin(profile(home), site), provider === 'chatgpt');
+    for (const platform of ['gemini', 'muse'] as const) {
+      assert.equal(missing(platform, profile(home)), provider !== platform && provider !== 'all', `${platform} after ${provider}`);
+    }
   }
   const connected = path.join(dir, 'gemini');
   assert.equal(mockLogin(connected, 'chatgpt', 0).status, 0);
-  assert.equal(needsGeminiLogin(profile(connected), site), false, 're-login to ChatGPT preserves an explicit Gemini choice');
+  assert.equal(missing('gemini', profile(connected)), false, 're-login to ChatGPT preserves an explicit Gemini choice');
   assert.equal(describeError(new Error('Timed out waiting for lock: browser-custom.launch.lock')).code, 'BROWSER_BUSY');
 });
 
@@ -189,6 +191,7 @@ test('custom selectors support a single provider and report invalid fields by pa
     process.env.WIB_SELECTORS = file;
     assert.equal(selectorsFor('chatgpt').timeouts.generateMs, 32100);
     assert.throws(() => selectorsFor('gemini'), /gemini/);
+    assert.equal(selectorsFor('muse').url, 'https://muse.ai/thread/new', 'a file from before Muse');
     for (const [key, patch, error] of [
       ['regex', { quotaExceededTexts: ['['] }, /chatgpt\.quotaExceededTexts\.0/],
       ['timing', { timeouts: { ...defaults.timeouts, pollMs: 0 } }, /chatgpt\.timeouts\.pollMs/],

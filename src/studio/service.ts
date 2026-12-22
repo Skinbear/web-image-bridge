@@ -4,8 +4,8 @@
  *   GET  /, /ui/studio.js         the page (no data in it)
  *   POST /session                 one-time key from the address bar -> token for this page
  *   POST /api/<operation>         JSON in, JSON out (studio.ts)
- *   POST /upload?name=…           one image as the request body
- *   GET  /image/<id>/<size>       thumb | view | full
+ *   POST /upload?name=…           one image or video as the request body
+ *   GET  /image/<id>/<size>       thumb | view | full (also parts of a video, which a player asks for)
  *   GET  /health, POST /shutdown  for client.ts
  *
  * Every request needs `Authorization: Bearer <token>`: other programs and web pages on this
@@ -28,11 +28,12 @@ import type { ImageSize } from './types.js';
 const log = createLogger('studio');
 const UI_DIR = path.join(PROJECT_ROOT, 'dist', 'ui');
 const JSON_LIMIT = 8 * 1024 * 1024;
-const UPLOAD_LIMIT = 60 * 1024 * 1024;
+/** What Muse accepts of a video. */
+const UPLOAD_LIMIT = 100 * 1024 * 1024;
 const KEY_LIFETIME_MS = 2 * 60_000;
 /** A page asks again for a small copy that is not ready. */
 const IMAGE_WAIT_MS = 25;
-const PAGE_POLICY = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const PAGE_POLICY = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 class HttpError extends Error {
   constructor(readonly status: number, message: string) {
@@ -55,6 +56,15 @@ async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
     chunks.push(chunk as Buffer);
   }
   return Buffer.concat(chunks);
+}
+
+/** "bytes=100-" etc. null: the whole file. false: beyond its end. */
+function partOf(range: string | undefined, size: number): { start: number; end: number } | null | false {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(range ?? '');
+  if (!m || (!m[1] && !m[2])) return null;
+  const start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
+  const end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+  return start <= end && { start, end };
 }
 
 function sendJson(res: ServerResponse, status: number, value: unknown): void {
@@ -107,14 +117,20 @@ export async function startService({ dir, onShutdown }: { dir?: string; onShutdo
     const image = await studio.image(id, size as ImageSize, url.searchParams.has('key') ? IMAGE_WAIT_MS : undefined);
     if (!image) throw new HttpError(404, '图片不存在，可能已被移动或删除。');
     if (image === 'later') throw new HttpError(503, '缩略图还没有准备好，请稍后再试。');
-    res.writeHead(200, {
+    const { size: bytes } = await fs.promises.stat(image.file);
+    const part = partOf(req.headers.range, bytes);
+    if (part === false) return void res.writeHead(416, { 'content-range': `bytes */${bytes}` }).end();
+    res.writeHead(part ? 206 : 200, {
       'content-type': image.mime,
+      'content-length': part ? part.end - part.start + 1 : bytes,
+      'accept-ranges': 'bytes',
+      ...(part ? { 'content-range': `bytes ${part.start}-${part.end}/${bytes}` } : {}),
       'cache-control': image.instead ? 'no-store' : 'private, max-age=86400',
       'x-content-type-options': 'nosniff',
       'cross-origin-resource-policy': 'same-origin',
       ...(url.searchParams.has('download') ? { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(image.name)}` } : {}),
     });
-    await pipeline(fs.createReadStream(image.file), res);
+    await pipeline(fs.createReadStream(image.file, part || {}), res);
   }
 
   async function answer(req: IncomingMessage, res: ServerResponse): Promise<void> {

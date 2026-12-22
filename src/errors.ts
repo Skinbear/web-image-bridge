@@ -4,8 +4,8 @@
  */
 import path from 'node:path';
 import { PROJECT_ROOT } from './providers/config.js';
-import { ProviderError } from './providers/types.js';
-import { clockZh, PROVIDER_LABEL, RouteError, type FailedAttempt } from './providers/router.js';
+import { ProviderError, PROVIDERS } from './providers/types.js';
+import { clockZh, namesZh, PROVIDER_LABEL, RouteError, type FailedAttempt } from './providers/router.js';
 import { APP_HOME } from './utils/logger.js';
 import { InvalidInputError } from './utils/input.js';
 
@@ -30,13 +30,21 @@ export function cliCommand(args: string): string {
 
 const LOGS_DIR = path.join(APP_HOME, 'logs');
 
+const PROVIDER_FIRST = new RegExp(`^(${PROVIDERS.join('|')})\\b`);
+
 function providerOf(e: unknown, fallback?: string): string {
-  const m = e instanceof Error ? /^(gemini|chatgpt)\b/.exec(e.message) : null;
+  const m = e instanceof Error ? PROVIDER_FIRST.exec(e.message) : null;
   return m?.[1] ?? fallback ?? 'gemini';
 }
 
-const VISIBILITY_TIP = (p: string) =>
-  `若登录后仍反复出现：设置环境变量 ${p.toUpperCase()}_VISIBILITY=offscreen（只让该平台改用屏幕外窗口），再重新生图。`;
+/** What the task makes: a noun, "make it", and how long it may take. */
+const WORDS = {
+  image: { thing: '图片', make: '生图', command: 'gen -P', timeout: 360_000 },
+  video: { thing: '视频', make: '生成视频', command: 'video -P', timeout: 900_000 },
+};
+
+const VISIBILITY_TIP = (p: string, make = '生图') =>
+  `若登录后仍反复出现：设置环境变量 ${p.toUpperCase()}_VISIBILITY=offscreen（只让该平台改用屏幕外窗口），再重新${make}。`;
 
 function platformLine(a: FailedAttempt): string {
   const who = PROVIDER_LABEL[a.provider];
@@ -70,7 +78,7 @@ function describeRouteError(e: RouteError): ErrorReport {
   const platforms = e.attempts.map(platformLine);
   const debugDir = e.attempts.map((a) => (a.error instanceof ProviderError ? a.error.debugDir : undefined)).filter(Boolean).pop();
   const base = { platforms, debugDir, detail: e.message.slice(0, 200) };
-  const names = e.attempts.map((a) => PROVIDER_LABEL[a.provider]).join(' 与 ');
+  const names = namesZh(e.attempts.map((a) => PROVIDER_LABEL[a.provider]));
   const fixes = e.attempts.flatMap(platformFix);
   switch (e.code) {
     case 'ALL_QUOTAS_EXCEEDED': {
@@ -112,36 +120,40 @@ export function describeError(e: unknown, providerHint?: string): ErrorReport {
   const base = { debugDir, detail };
 
   if (e instanceof ProviderError) {
+    const video = e.kind === 'video';
+    const { thing, make, command, timeout } = WORDS[e.kind ?? 'image'];
+    // Muse is a chat: its own words say more than the code.
+    const reply = e.reply ? `它的回复：「${e.reply}」` : '';
     switch (e.code) {
       case 'AUTH_REQUIRED':
         return {
           ...base,
           code: e.code,
-          reason: `${p} 未登录或登录已过期，需要你手动重新登录（不要重试生图）。`,
-          recovery: [`在终端运行：${login}`, '在弹出的浏览器窗口中手动登录，完成后关闭该窗口，再重新生图。'],
+          reason: `${p} 未登录或登录已过期，需要你手动${p === 'muse' ? '' : '重新'}登录（不要重试${make}）。${video ? '视频只能由 Muse 生成。' : ''}`,
+          recovery: [`在终端运行：${login}`, `在弹出的浏览器窗口中手动登录，完成后关闭该窗口，再重新${make}。`],
         };
       case 'CAPTCHA_REQUIRED':
         return {
           ...base,
           code: e.code,
-          reason: `${p} 页面出现了人机验证（captcha / Cloudflare），工具不会自动处理，需要你手动完成（不要重试生图）。`,
-          recovery: [`在终端运行：${login}`, '在弹出的浏览器窗口中完成验证（必要时重新登录），然后关闭该窗口，再重新生图。', VISIBILITY_TIP(p)],
+          reason: `${p} 页面出现了人机验证（captcha / Cloudflare），工具不会自动处理，需要你手动完成（不要重试${make}）。`,
+          recovery: [`在终端运行：${login}`, `在弹出的浏览器窗口中完成验证（必要时重新登录），然后关闭该窗口，再重新${make}。`, VISIBILITY_TIP(p, make)],
         };
       case 'QUOTA_EXCEEDED':
         return {
           ...base,
           code: e.code,
-          reason: `${p} 已达到生图额度 / 次数上限${e.retryHint ? `（页面提示${e.retryHint}恢复）` : '（页面未给出恢复时间）'}，不要连续重试。`,
-          recovery: ['等额度恢复后再试。', '或允许自动切换到另一个平台：CLI 去掉 --no-fallback，MCP 不传 allow_fallback=false。'],
+          reason: `${p} 已达到${make}额度 / 次数上限${e.retryHint ? `（页面提示${e.retryHint}恢复）` : '（页面未给出恢复时间）'}，不要连续重试。`,
+          recovery: ['等额度恢复后再试。', video ? '视频只能由 Muse 生成，没有可以切换的平台。' : '或允许自动切换到其他平台：CLI 去掉 --no-fallback，MCP 不传 allow_fallback=false。'],
         };
       case 'PROMPT_NOT_FOUND':
         return {
           ...base,
           code: e.code,
-          reason: `${p} 页面上找不到输入框：网站可能改版，或有弹窗挡住了页面。`,
+          reason: `${p} 页面上找不到输入框：网站可能改版，或有弹窗挡住了页面。${e.reply ? `页面上写着：「${e.reply.slice(0, 160)}」` : ''}`,
           recovery: [
             '先重试一次。',
-            `仍失败时用可见窗口查看：PowerShell 里运行 $env:SHOW_BROWSER="1"; ${cliCommand(`gen -P ${p} -p "test"`)}`,
+            `仍失败时用可见窗口查看：PowerShell 里运行 $env:SHOW_BROWSER="1"; ${cliCommand(`${command} ${p} -p "test"`)}`,
             `网站改版时运行 ${cliCommand(`inspect -P ${p}`)} 并更新 config/selectors.json。`,
           ],
         };
@@ -167,38 +179,38 @@ export function describeError(e: unknown, providerHint?: string): ErrorReport {
         return {
           ...base,
           code: e.code,
-          reason: `参考图上传到 ${p} 失败，或有确认弹窗挡住了上传。`,
+          reason: `${video ? '参考文件' : '参考图'}上传到 ${p} 失败，或有确认弹窗挡住了上传。`,
           recovery: [
-            `用可见窗口运行一次并手动确认弹窗：PowerShell 里运行 $env:SHOW_BROWSER="1"; ${cliCommand(`gen -P ${p} -p "test" -r <参考图路径>`)}`,
+            `用可见窗口运行一次并手动确认弹窗：PowerShell 里运行 $env:SHOW_BROWSER="1"; ${cliCommand(`${command} ${p} -p "test" -r <${video ? '参考文件' : '参考图'}路径>`)}`,
           ],
         };
       case 'TIMEOUT':
         return {
           ...base,
           code: e.code,
-          reason: `等待 ${p} 出图超时。网站可能仍在生成。`,
-          recovery: ['先检查输出目录和网页上是否已经出图，再决定是否重试。', '重试时可调大 timeout_ms（例如 360000）。'],
+          reason: `等待 ${p} ${video ? '生成视频' : '出图'}超时。网站可能仍在生成。${reply}`,
+          recovery: [`先检查输出目录和网页上是否已经${video ? '生成了视频' : '出图'}，再决定是否重试。`, `重试时可调大 timeout_ms（例如 ${timeout}）。`],
         };
       case 'REFUSED':
         return {
           ...base,
           code: e.code,
-          reason: `${p} 拒绝了这条提示词（内容政策）。`,
+          reason: reply ? `${p} 没有按这条提示词生成${thing}。${reply}` : `${p} 拒绝了这条提示词（内容政策）。`,
           recovery: ['根据平台的提示调整内容，确认符合要求后再试。'],
         };
       case 'NO_IMAGES':
         return {
           ...base,
           code: e.code,
-          reason: `${p} 已结束生成，但页面上没有找到图片。`,
-          recovery: ['先检查网页对话记录和输出目录，确认没有生成图片后再决定是否重试。'],
+          reason: `${p} 已结束生成，但页面上没有找到${thing}。${reply}`,
+          recovery: [`先检查网页对话记录和输出目录，确认没有生成${thing}后再决定是否重试。`],
         };
       case 'DOWNLOAD_FAILED':
         return {
           ...base,
           code: e.code,
-          reason: `检测到了 ${p} 生成的图片，但保存到本地失败。`,
-          recovery: ['先检查输出目录里已经保存的图片。缺失的图片可从网页对话记录中手动下载，避免重复生成。'],
+          reason: `检测到了 ${p} 生成的${thing}，但保存到本地失败。`,
+          recovery: [`先检查输出目录里已经保存的${thing}。缺失的${thing}可从网页对话记录中手动下载，避免重复生成。`],
         };
     }
   }

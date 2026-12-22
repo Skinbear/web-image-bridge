@@ -1,10 +1,11 @@
 /**
  * Smart routing: which platform makes the image, and what happens when it cannot.
  *
- *   auto      -> DEFAULT_PROVIDER_ORDER (chatgpt, gemini); platforms in quota cooldown go last
- *   explicit  -> that platform first, the other one as fallback
+ *   auto      -> DEFAULT_PROVIDER_ORDER (chatgpt, gemini, muse); platforms in quota cooldown go last
+ *   explicit  -> that platform first, the others as fallback
  *   allowFallback=false -> only the first candidate
- *   DISABLED_PROVIDERS  -> never used unless named explicitly
+ *   DISABLED_PROVIDERS  -> never used unless named explicitly (runner.ts adds Muse until the user has signed in to it)
+ *   video     -> Muse, nothing else makes one
  *
  * Only "this account cannot do it right now" failures switch platform (not signed in, no quota,
  * human verification). Everything else (timeout, refusal, download ...) is reported as it is: the
@@ -13,19 +14,26 @@
  * No browser code here: the caller supplies `run`, so the rules are unit-tested with mocks.
  */
 import { createLogger } from '../utils/logger.js';
-import { ProviderError, type GenerateResult, type ProviderErrorCode, type ProviderName } from './types.js';
+import { ProviderError, type GenerateResult, type MediaKind, type ProviderErrorCode, type ProviderName } from './types.js';
 import { cooldownLeft, cooldownMs, type QuotaEntry, type QuotaStore } from './quota-state.js';
 
 const log = createLogger('router');
 
 export type ProviderChoice = 'auto' | ProviderName;
-const DEFAULT_ORDER = ['chatgpt', 'gemini'] as const satisfies readonly ProviderName[];
+const DEFAULT_ORDER = ['chatgpt', 'gemini', 'muse'] as const satisfies readonly ProviderName[];
 export const PROVIDER_CHOICES = ['auto', ...DEFAULT_ORDER] as const;
-export const PROVIDER_LABEL: Record<ProviderName, string> = { chatgpt: 'ChatGPT', gemini: 'Gemini' };
+export const PROVIDER_LABEL: Record<ProviderName, string> = { chatgpt: 'ChatGPT', gemini: 'Gemini', muse: 'Muse' };
+/** The only platform with a video tool. */
+export const VIDEO_PROVIDER = 'muse' satisfies ProviderName;
+
+/** "ChatGPT、Gemini 与 Muse" */
+export const namesZh = (names: readonly string[]): string => [names.slice(0, -1).join('、'), ...names.slice(-1)].filter(Boolean).join(' 与 ');
 
 const SWITCH_ON: ReadonlySet<string> = new Set<ProviderErrorCode>(['AUTH_REQUIRED', 'QUOTA_EXCEEDED', 'CAPTCHA_REQUIRED']);
 
 export interface RouteRequest {
+  /** Default "image". */
+  kind?: MediaKind;
   /** Default "auto". */
   provider?: ProviderChoice;
   /** Default true. */
@@ -95,6 +103,7 @@ export function providerOrder(env: Record<string, string | undefined> = process.
 
 /** Platforms this request may use, first choice first (cooldown not considered). */
 export function candidatesFor(req: RouteRequest, env: Record<string, string | undefined> = process.env): ProviderName[] {
+  if (req.kind === 'video') return [VIDEO_PROVIDER];
   const order = providerOrder(env);
   const choice = req.provider ?? 'auto';
   const list = choice === 'auto' ? order : [choice, ...order.filter((p) => p !== choice)];
@@ -165,7 +174,8 @@ export async function routeGenerate(req: RouteRequest, deps: RouterDeps): Promis
       const attempt: FailedAttempt = { provider, code, error, at: now(), previous };
       if (error instanceof ProviderError && code === 'QUOTA_EXCEEDED') {
         attempt.retryHint = error.retryHint;
-        await deps.quota.mark(provider, { exceededAt: new Date(attempt.at).toISOString(), ...(error.retryHint ? { retryHint: error.retryHint } : {}) });
+        // A limit on videos says nothing about pictures.
+        if (req.kind !== 'video') await deps.quota.mark(provider, { exceededAt: new Date(attempt.at).toISOString(), ...(error.retryHint ? { retryHint: error.retryHint } : {}) });
       }
       failed.push(attempt);
       if (!SWITCH_ON.has(code)) {
@@ -177,7 +187,7 @@ export async function routeGenerate(req: RouteRequest, deps: RouterDeps): Promis
       continue;
     }
 
-    await deps.quota.clear(provider);
+    if (req.kind !== 'video') await deps.quota.clear(provider);
     // A platform skipped for cooldown but used in the end is not a reason to mention.
     const reasons = failed.length ? failed.map(reasonZh) : skipped;
     const fallbackReason = reasons.length ? reasons.join('；') : undefined;

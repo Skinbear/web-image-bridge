@@ -11,9 +11,9 @@ import { profileDirFor, resolveBrowser } from '../browser/session.js';
 import { heldLocks, serialMode } from '../browser/queue.js';
 import { PROJECT_ROOT } from '../providers/config.js';
 import { FileQuotaStore, QUOTA_STATE_FILE } from '../providers/quota-state.js';
-import { candidatesFor, providerOrder, PROVIDER_LABEL, type RouteRequest } from '../providers/router.js';
-import { ProviderError } from '../providers/types.js';
-import { generate, listModels, makePreviews, quotaCooldowns } from '../runner.js';
+import { candidatesFor, providerOrder, PROVIDER_LABEL, VIDEO_PROVIDER, type RouteRequest } from '../providers/router.js';
+import { ProviderError, PROVIDERS, VIDEO_SECONDS } from '../providers/types.js';
+import { generate, listModels, makePreviews, quotaCooldowns, routingEnv } from '../runner.js';
 import { ASPECT_RATIO, InvalidInputError, outputPath } from '../utils/input.js';
 import { readJson } from '../utils/json.js';
 import { defaultOutputDir, polishSetting, readSettings, routeEnv, saveSettings, SETTINGS_FILE, TIMEOUT_MS, type Settings } from '../utils/settings.js';
@@ -21,7 +21,7 @@ import { Channels } from './channels.js';
 import { JobQueue } from './jobs.js';
 import { Library, newId, STUDIO_DIR } from './library.js';
 import { Previews } from './previews.js';
-import { openFolder, openUrl, revealFile } from './shell.js';
+import { openFile, openFolder, openUrl, revealFile } from './shell.js';
 import { fileStamp, JsonStore } from './store.js';
 import { Updates } from './updates.js';
 import { REASONING, type Channel, type ImageSize, type ImageView, type LibraryItem, type OpName, type Ops, type SavedPrompt, type StudioSettings, type StudioState } from './types.js';
@@ -32,18 +32,18 @@ const VERSION = (readJson(path.join(PROJECT_ROOT, 'package.json')) as { version:
 
 const id = z.string().regex(/^[a-z0-9]{8,40}$/, '编号格式不对');
 const ids = z.array(id).min(1).max(500);
-const channel = z.enum(['chatgpt', 'gemini']);
-const choice = z.enum(['auto', 'chatgpt', 'gemini']);
+const channel = z.enum(PROVIDERS);
+const choice = z.enum(['auto', ...PROVIDERS]);
 const ratio = z.string().regex(ASPECT_RATIO, '画面比例应为 16:9 这样的格式');
 const tag = z.string().trim().min(1).max(30);
 const nothing = z.object({});
 
 const PARAMS: { [K in OpName]: z.ZodType<Ops[K][0]> } = {
-  state: z.object({ since: z.string().max(100).optional(), waitMs: z.number().int().min(0).max(30_000).optional() }),
+  state: z.object({ since: z.string().max(100).optional(), waitMs: z.number().int().min(0).max(30_000).optional(), muse: z.boolean().optional() }),
   list_images: z.object({
     ids: ids.optional(),
     query: z.string().max(200).optional(),
-    filter: z.enum(['all', 'generated', 'imported', 'favorite']).optional(),
+    filter: z.enum(['all', 'generated', 'imported', 'favorite', 'picture', 'video']).optional(),
     provider: channel.optional(),
     tag: z.string().max(30).optional(),
     sort: z.enum(['newest', 'oldest']).optional(),
@@ -54,6 +54,8 @@ const PARAMS: { [K in OpName]: z.ZodType<Ops[K][0]> } = {
   list_models: z.object({ provider: channel }),
   check_update: nothing,
   generate: z.object({
+    kind: z.enum(['image', 'video']).optional(),
+    durationSec: z.number().int().min(VIDEO_SECONDS.min).max(VIDEO_SECONDS.max).optional(),
     prompt: z.string().trim().min(1, '提示词不能为空').max(8000, '提示词最多 8000 个字符'),
     provider: choice.optional(),
     allowFallback: z.boolean().optional(),
@@ -61,7 +63,7 @@ const PARAMS: { [K in OpName]: z.ZodType<Ops[K][0]> } = {
     mode: z.string().trim().max(40).optional(),
     reasoning: z.enum(REASONING).optional(),
     polish: z.boolean().optional(),
-    references: z.array(id).max(10, '最多 10 张参考图').optional(),
+    references: z.array(id).max(10, '最多 10 个参考文件').optional(),
     count: z.number().int().min(1).max(4).optional(),
   }),
   cancel_job: z.object({ id }),
@@ -78,6 +80,7 @@ const PARAMS: { [K in OpName]: z.ZodType<Ops[K][0]> } = {
   scan_folder: nothing,
   save_prompt: z.object({
     id: id.optional(),
+    kind: z.enum(['image', 'video']).optional(),
     title: z.string().trim().max(60).optional(),
     text: z.string().trim().min(1, '提示词不能为空').max(8000),
     aspectRatio: ratio.optional(),
@@ -94,11 +97,15 @@ const PARAMS: { [K in OpName]: z.ZodType<Ops[K][0]> } = {
   clear_cooldown: z.object({ provider: channel }),
   login: z.object({ provider: channel }),
   logout: z.object({ provider: channel }),
-  open: z.object({ target: z.enum(['image', 'folder', 'studio']), id: id.optional() }),
+  open: z.object({ target: z.enum(['image', 'player', 'folder', 'studio']), id: id.optional() }),
   update: z.object({ reopen: z.boolean().optional() }),
 };
 
-const MIME: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.avif': 'image/avif' };
+const MIME: Record<string, string> = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.avif': 'image/avif',
+  // Browsers play the MP4 family, but refuse the name "quicktime".
+  '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/mp4', '.webm': 'video/webm',
+};
 
 export class Studio {
   private readonly library: Library;
@@ -134,14 +141,14 @@ export class Studio {
       generate: (route, request, hooks, batchId) => {
         const references = this.library.get(request.references ?? []).map((i) => i.path);
         if (references.length < (request.references?.length ?? 0)) throw new InvalidInputError('有参考图已不在素材库里，请重新选择参考图。');
-        const { prompt, aspectRatio, mode, reasoning } = request;
-        const input = { prompt, referenceImages: references, aspectRatio, mode, reasoning };
+        const { kind, prompt, aspectRatio, durationSec, mode, reasoning } = request;
+        const input = { kind, prompt, referenceImages: references, aspectRatio, durationSec, mode, reasoning };
         return generate(route, input, { ...hooks, requireSelection: true, onAttempt: (channel, error) => this.attempted(channel, error) },
           { shared: true, parallel: batchId });
       },
       idsOf: (files) => this.library.byPath(files).map((i) => i.id),
       describe: describeError,
-      firstPlatform,
+      firstPlace: (route) => firstPlace(route, this.browser.profileDir),
       onHold: () => this.channels.changingSession,
       onChange: this.changed,
       onDone: (job) => {
@@ -194,7 +201,7 @@ export class Studio {
   }
 
   /**
-   * File to send for an image. A picture that cannot be scaled is sent in full (`instead`).
+   * File to send for an image. A picture that cannot be scaled is sent in full (`instead`), a video never in place of one.
    * 'later': the scaled copy was not ready within `waitMs`. Never the original then: a page full of them stops everything.
    */
   async image(imageId: string, size: ImageSize, waitMs?: number): Promise<{ file: string; mime: string; name: string; instead: boolean } | 'later' | null> {
@@ -207,6 +214,7 @@ export class Studio {
       if (size === 'thumb' && this.listed.some((i) => i.id === imageId)) this.previews.prepare(this.listed.splice(0), size);
       const scaled = await asked;
       if (scaled === undefined) return 'later';
+      if (!scaled && item.kind === 'video') return null;
       file = scaled ?? file;
     }
     const mime = MIME[path.extname(file).toLowerCase()];
@@ -261,8 +269,10 @@ export class Studio {
     };
   }
 
-  private snapshot(): StudioState {
+  /** Pages up to 0.6.0 stop working when they are given a channel they have no models for. */
+  private snapshot(muse = false): StudioState {
     const jobs = this.jobs.list();
+    const settings = this.settings();
     const shown = this.library.get(jobs.flatMap((j) => [...j.images, ...(j.request.references ?? [])]));
     return {
       ...this.rev(),
@@ -270,8 +280,8 @@ export class Studio {
       serial: serialMode(),
       jobs,
       images: Object.fromEntries(shown.map((i) => [i.id, this.view(i)])),
-      channels: this.channels.view(),
-      settings: this.settings(),
+      channels: this.channels.view().filter((c) => muse || c.id !== 'muse'),
+      settings: muse || settings.preferredProvider !== 'muse' ? settings : { ...settings, preferredProvider: 'auto' },
       prompts: [...this.prompts.read()].reverse(),
       browser: this.browser.label,
       imageCount: this.library.size,
@@ -290,7 +300,7 @@ export class Studio {
   // ----- operations ------------------------------------------------------------------------
 
   private readonly ops: { [K in OpName]: (p: Ops[K][0]) => Promise<Ops[K][1]> } = {
-    state: async ({ since, waitMs = 0 }) => {
+    state: async ({ since, waitMs = 0, muse }) => {
       const until = Date.now() + waitMs;
       while (since === this.rev().rev && Date.now() < until) {
         await new Promise<void>((resolve) => {
@@ -298,7 +308,7 @@ export class Studio {
           setTimeout(resolve, Math.min(1000, until - Date.now()));
         });
       }
-      return this.snapshot();
+      return this.snapshot(muse);
     },
     list_images: async (query) => {
       const page = this.library.list(query);
@@ -310,6 +320,7 @@ export class Studio {
       return this.channels.view();
     },
     list_models: async ({ provider }) => {
+      if (provider === 'muse') return []; // It chooses by itself.
       if (this.channels.changingSession) throw new InvalidInputError('请等登录或退出完成后再刷新模型。');
       const reading = this.modelReads.get(provider);
       if (reading) return reading;
@@ -323,17 +334,23 @@ export class Studio {
     },
     generate: async (request) => {
       if (this.updates.running) throw new InvalidInputError('正在更新程序，请等更新完成后再生成。');
+      const video = request.kind === 'video';
+      if (video && request.provider !== VIDEO_PROVIDER) request = { ...request, provider: VIDEO_PROVIDER };
       // A previously released sidebar can still submit a stale draft or retry a disabled channel.
+      // Switching Muse off only keeps it away from pictures: nothing else makes videos.
       const provider = request.provider;
-      if (provider && provider !== 'auto' && !providerOrder(routeEnv()).includes(provider)) {
+      if (!video && provider && provider !== 'auto' && !providerOrder(routeEnv()).includes(provider)) {
         throw new InvalidInputError(`${PROVIDER_LABEL[provider]} 已停用，请重新选择渠道或在设置中启用它。`);
       }
+      if (request.durationSec && !video) throw new InvalidInputError('只有视频可以指定时长。');
+      if (provider === 'muse' && (request.mode || request.reasoning)) throw new InvalidInputError('Muse 会自己选用模型，没有模型和推理强度可选。');
       if (request.reasoning && (!request.provider || request.provider === 'auto')) throw new InvalidInputError('请先选择推理强度对应的渠道。');
       if (request.provider === 'gemini' && (request.reasoning === 'instant' || request.reasoning === 'max')) {
         throw new InvalidInputError('Gemini 的推理强度可选低、中、高。');
       }
       const known = this.library.get(request.references ?? []);
       if (known.length < (request.references?.length ?? 0)) throw new InvalidInputError('有参考图已不在素材库里，请重新选择参考图。');
+      if (!video && known.some((i) => i.kind === 'video')) throw new InvalidInputError('图片不能用视频作参考。请移除参考里的视频，或改为生成视频。');
       return this.jobs.submit(request);
     },
     cancel_job: async ({ id: job }) => {
@@ -368,10 +385,11 @@ export class Studio {
       this.changed();
       return { added };
     },
-    save_prompt: async ({ id: known, ...prompt }) => {
+    save_prompt: async ({ id: known, kind, ...rest }) => {
+      const prompt: Omit<SavedPrompt, 'id' | 'createdAt'> = kind === 'video' ? { ...rest, kind } : rest;
       const saved = await this.prompts.update((all) => {
         // Saving the same text again only updates its title.
-        const old = all.find((p) => (known ? p.id === known : p.text === prompt.text));
+        const old = all.find((p) => (known ? p.id === known : p.text === prompt.text && p.kind === prompt.kind));
         if (old) return Object.assign(old, prompt);
         const added = { id: newId(), createdAt: Date.now(), ...prompt };
         all.push(added);
@@ -399,7 +417,10 @@ export class Studio {
       if (enabled) {
         const off = new Set(saved.disabledProviders);
         for (const [c, on] of Object.entries(enabled) as [Channel, boolean][]) on ? off.delete(c) : off.add(c);
-        if (off.size === 2) throw new InvalidInputError('至少要启用一个渠道。');
+        // Muse counts once the user has signed in to it: until then automatic pictures leave it out.
+        if (!PROVIDERS.some((c) => !off.has(c) && (c !== 'muse' || this.channels.connected(c)))) {
+          throw new InvalidInputError('至少要启用一个渠道。' + (off.has('muse') ? '' : 'Muse 登录后才能单独使用。'));
+        }
         patch.disabledProviders = off.size ? [...off] : undefined;
         const first = 'preferredProvider' in patch ? patch.preferredProvider : saved.preferredProvider;
         if (first && off.has(first)) patch.preferredProvider = undefined;
@@ -415,13 +436,13 @@ export class Studio {
     },
     login: async ({ provider }) => {
       if (this.modelReads.size) throw new InvalidInputError('正在刷新模型列表，请稍后再登录。');
-      if (this.jobs.running) throw new InvalidInputError('正在生成图片。请等任务完成，或取消任务后再登录。');
+      if (this.jobs.running) throw new InvalidInputError('还有生成任务在运行。请等任务完成，或取消任务后再登录。');
       this.channels.login(provider);
       return null;
     },
     logout: async ({ provider }) => {
       if (this.modelReads.size) throw new InvalidInputError('正在刷新模型列表，请稍后再退出登录。');
-      if (this.jobs.running) throw new InvalidInputError('正在生成图片。请等任务完成，或取消任务后再退出登录。');
+      if (this.jobs.running) throw new InvalidInputError('还有生成任务在运行。请等任务完成，或取消任务后再退出登录。');
       this.channels.logout(provider);
       return null;
     },
@@ -431,14 +452,14 @@ export class Studio {
       else {
         const [item] = this.library.get(image ? [image] : []);
         if (!item || !fs.existsSync(item.path)) throw new InvalidInputError('文件已被移动或删除。');
-        revealFile(item.path);
+        (target === 'player' ? openFile : revealFile)(item.path);
       }
       return null;
     },
     update: async ({ reopen }) => {
       if (this.updates.running) return null;
       // Also those of chats and the command line: their program files are about to be replaced.
-      if (this.working || heldLocks().length) throw new InvalidInputError('还有任务在运行（生成图片、登录或检查状态）。请等它结束后再更新。');
+      if (this.working || heldLocks().length) throw new InvalidInputError('还有任务在运行（生成、登录或检查状态）。请等它结束后再更新。');
       // Never "update" to an older version, which a ZIP would do.
       const { latest, failed } = this.updates.view();
       if (!latest && !failed) {
@@ -453,8 +474,9 @@ export class Studio {
 }
 
 /** Where a request starts: auto skips a platform that ran out of quota a moment ago (router.ts). */
-function firstPlatform(route: RouteRequest): Channel {
-  const candidates = candidatesFor({ ...route, allowFallback: true }, routeEnv());
+function firstPlace(route: RouteRequest, profileDir: string | null): string {
+  if (route.kind === 'video') return 'video'; // Minutes long, and pictures of Muse need not wait for it.
+  const candidates = candidatesFor({ ...route, allowFallback: true }, routingEnv(undefined, profileDir));
   if ((route.provider ?? 'auto') !== 'auto') return candidates[0];
   const cooling = quotaCooldowns(candidates);
   return candidates.find((p) => !cooling[p]) ?? candidates[0];

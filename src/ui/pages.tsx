@@ -1,7 +1,7 @@
 /** Favourites and settings. */
 import { useEffect, useState } from 'preact/hooks';
 import type { Channel, ChannelView, SavedPrompt, SettingsPatch } from '../studio/types.js';
-import { ago, useReady } from './app.js';
+import { ago, isUsable, kindOf, NOUN, useReady } from './app.js';
 import { Library } from './library.js';
 import { Button, Choice, Empty, Status, Submit, Switch, useWorking } from './parts.js';
 import { UpdateSection } from './update.js';
@@ -10,6 +10,7 @@ function Prompt({ prompt }: { prompt: SavedPrompt }) {
   const app = useReady();
   const [edit, setEdit] = useState<{ title: string; text: string } | null>(null);
   const [saving, track] = useWorking();
+  const kind = kindOf(prompt);
   if (edit) {
     return (
       <li>
@@ -27,12 +28,12 @@ function Prompt({ prompt }: { prompt: SavedPrompt }) {
   return (
     <li>
       {prompt.title && <h3>{prompt.title}</h3>}
-      <small>{[prompt.aspectRatio, ago(prompt.createdAt)].filter(Boolean).join(' · ')}</small>
+      <small>{[NOUN[kind], prompt.aspectRatio, ago(prompt.createdAt)].filter(Boolean).join(' · ')}</small>
       <p>{prompt.text}</p>
       <div class="row">
         <Button look="primary" onClick={() => {
-          app.setDraft({ prompt: prompt.text, ...(prompt.aspectRatio ? { aspectRatio: prompt.aspectRatio } : {}) });
-          app.go('workbench');
+          app.setDraft(kind, { prompt: prompt.text, ...(prompt.aspectRatio ? { aspectRatio: prompt.aspectRatio } : {}) });
+          app.go(kind);
         }}>使用</Button>
         <Button icon="copy" label="复制" onClick={() => void app.copy(prompt.text)} />
         <Button icon="edit" label="编辑" onClick={() => setEdit({ title: prompt.title ?? '', text: prompt.text })} />
@@ -48,10 +49,10 @@ export function Favorites() {
   const { prompts } = app.state;
   return (
     <div class="page" data-fill={kind === 'images' || undefined}>
-      <div class="bar"><Choice name="收藏" value={kind} options={[['images', '图片'], ['prompts', `提示词 ${prompts.length || ''}`]]} onChange={setKind} /></div>
+      <div class="bar"><Choice name="收藏" value={kind} options={[['images', '图片和视频'], ['prompts', `提示词 ${prompts.length || ''}`]]} onChange={setKind} /></div>
       {kind === 'images' ? <Library favorites />
         : prompts.length ? <ul class="prompts">{prompts.map((p) => <Prompt key={p.id} prompt={p} />)}</ul>
-          : <Empty icon="star" title="还没有收藏的提示词"><p>在工作台写好提示词，点「收藏」就能保存在这里。</p><Button onClick={() => app.go('workbench')}>去工作台</Button></Empty>}
+          : <Empty icon="star" title="还没有收藏的提示词"><p>在工作台写好提示词，点「收藏」就能保存在这里。</p><div class="row"><Button icon="image" onClick={() => app.go('image')}>去图片工作台</Button><Button icon="film" onClick={() => app.go('video')}>去视频工作台</Button></div></Empty>}
     </div>
   );
 }
@@ -61,25 +62,27 @@ function ChannelCard({ channel, enabled, onEnabled }: { channel: ChannelView; en
   const { id, busy } = channel;
   const wait = state.channels.some((c) => c.busy);
   async function logout() {
-    const target = id === 'gemini' ? 'Google 账号（包括 Gemini）' : 'ChatGPT 账号';
+    const target = id === 'gemini' ? 'Google 账号（包括 Gemini）' : `${channel.label} 账号`;
     await ask({
       title: `退出 ${channel.label} 登录？`,
-      text: `仅退出工作室专用浏览器里的 ${target}。日常浏览器、另一渠道和已保存的图片不受影响。`,
+      text: `仅退出工作室专用浏览器里的 ${target}。日常浏览器、其他渠道和已保存的文件不受影响。`,
       ok: '退出登录', danger: true,
       work: () => run('logout', { provider: id }),
     });
   }
   const other = state.settings.allowFallback && state.channels.some((c) => c.id !== id && c.enabled && !c.cooldown && !c.needsConnection);
+  const site = channel.site.replace(/^https?:\/\/([^/]+).*$/, '$1');
+  const muse = id === 'muse';
   return (
     <li class="channel">
       <div class="head">
         <strong>{channel.label}</strong><Status channel={channel} time />
-        <label class="check"><input type="checkbox" role="switch" checked={enabled} onChange={(e) => onEnabled(e.currentTarget.checked)} />启用</label>
+        <label class="check"><input type="checkbox" role="switch" checked={enabled} onChange={(e) => onEnabled(e.currentTarget.checked)} />{muse ? '用于图片' : '启用'}</label>
       </div>
       <p class="note">{busy === 'login' ? '请在弹出的浏览器窗口里登录，完成后关掉那个窗口，这里会自动更新。'
-        : channel.needsConnection ? '要使用 Gemini，请点「登录」确认 Google 账号。仅登录 ChatGPT 不会连接 Gemini。'
-        : `使用你在 ${channel.site.replace(/^https?:\/\/([^/]+).*$/, '$1')} 的网页账号，不需要 API Key。`}</p>
-      {channel.cooldown && <p class="note" data-warn>{channel.cooldown}。{other && '这段时间会先用另一个渠道。'}</p>}
+        : channel.needsConnection ? muse ? `可选。登录 ${site} 后就能生成视频，图片也多一个备用渠道。不登录不影响其他渠道。` : '要使用 Gemini，请点「登录」确认 Google 账号。仅登录 ChatGPT 不会连接 Gemini。'
+        : `使用你在 ${site} 的网页账号，不需要 API Key。${muse ? '视频都由它生成；关掉「用于图片」只影响图片。' : ''}`}</p>
+      {channel.cooldown && <p class="note" data-warn>{channel.cooldown}。{other && '这段时间会先用其他渠道。'}</p>}
       {channel.problem && <p class="note" data-bad>{channel.problem}</p>}
       <div class="row">
         <Button icon="login" look={channel.login === 'logged_in' ? undefined : 'primary'} busy={busy === 'login'} disabled={wait} onClick={() => login(id)}>{channel.login === 'logged_in' ? '重新登录' : channel.login === 'captcha_required' ? '完成验证' : '登录'}</Button>
@@ -100,7 +103,7 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
   const change = (p: SettingsPatch) => setPatch((old) => ({ ...old, ...p }));
   const now = { ...settings, ...patch };
   const isOn = (c: ChannelView) => patch.enabled?.[c.id] ?? c.enabled;
-  const on = channels.filter(isOn);
+  const on = channels.filter((c) => isUsable({ ...c, enabled: isOn(c) }));
   const dirty = JSON.stringify({ ...settings, ...patch, enabled: undefined }) !== JSON.stringify(settings) || channels.some((c) => isOn(c) !== c.enabled);
   // The folder field holds text until it is saved.
   const folder = patch.outputDir === undefined ? (settings.customOutputDir ? settings.outputDir : '') : patch.outputDir ?? '';
@@ -120,12 +123,12 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
     <div class="page settings">
       <section>
         <header>
-          <h2>图片渠道</h2>
+          <h2>渠道</h2>
           <p class="note">登录你自己的网页账号，再选择先用哪一个。登录信息只保存在这台电脑上。</p>
         </header>
         <ul class="channels">
           {channels.map((c) => <ChannelCard key={c.id} channel={c} enabled={isOn(c)} onEnabled={(v) => {
-            if (!v && on.length < 2) return app.toast({ text: '至少要启用一个渠道。', bad: true });
+            if (!v && !on.some((o) => o.id !== c.id)) return app.toast({ text: '至少要启用一个能用的渠道。', bad: true });
             change({ enabled: { ...patch.enabled, [c.id]: v } });
           }} />)}
         </ul>
@@ -133,16 +136,16 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
       <section>
         <header><h2>生成设置</h2><p class="note">对工作室、AI 对话和命令行都有效。</p></header>
         <div class="field line">
-          <label for="wib-first">默认渠道{fixed('preferredProvider')}</label>
+          <label for="wib-first">图片默认渠道{fixed('preferredProvider')}</label>
           <select id="wib-first" value={now.preferredProvider} onChange={(e) => change({ preferredProvider: e.currentTarget.value as Channel | 'auto' })}>
             <option value="auto">自动（ChatGPT 优先）</option>
-            {channels.map((c) => <option key={c.id} value={c.id} disabled={!isOn(c)}>{c.label}</option>)}
+            {channels.map((c) => <option key={c.id} value={c.id} disabled={!on.includes(c)}>{c.label}</option>)}
           </select>
         </div>
-        <Switch checked={now.allowFallback!} disabled={on.length < 2} onChange={(allowFallback) => change({ allowFallback })} note={on.length < 2 ? '启用两个渠道后可用' : '额度用完、未登录或要人机验证时，换另一个渠道继续'}>自动换渠道</Switch>
-        <Switch checked={now.promptPolish!} onChange={(promptPolish) => change({ promptPolish })} note={<>只对 AI 对话有效：由对话里的 AI 先补充画面细节再出图。图片工作台总是原样发送你写的提示词。{fixed('promptPolish')}</>}>AI 对话润色提示词</Switch>
+        <Switch checked={now.allowFallback!} disabled={on.length < 2} onChange={(allowFallback) => change({ allowFallback })} note={on.length < 2 ? '启用两个渠道后可用' : '图片：额度用完、未登录或要人机验证时，换其他渠道继续'}>自动换渠道</Switch>
+        <Switch checked={now.promptPolish!} onChange={(promptPolish) => change({ promptPolish })} note={<>只对 AI 对话有效：由对话里的 AI 先补充画面细节再出图。工作台总是原样发送你写的提示词。{fixed('promptPolish')}</>}>AI 对话润色提示词</Switch>
         <div class="field line">
-          <label for="wib-time">最长等待时间<small>每个渠道等多少秒，30 到 900。留空为 240 秒。</small></label>
+          <label for="wib-time">图片最长等待时间<small>每个渠道等多少秒，30 到 900。留空为 240 秒。视频固定为最多 15 分钟。</small></label>
           <input id="wib-time" inputMode="numeric" value={typed} placeholder="240" aria-invalid={badTime || undefined} onInput={(e) => {
             const v = e.currentTarget.value.replace(/\D/g, '').slice(0, 3);
             setTyped(v);
@@ -151,7 +154,7 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
           }} />
         </div>
         <div class="field">
-          <label for="wib-folder">图片保存位置{fixed('outputDir') || <small>留空时保存到：{settings.customOutputDir ? '「图片」里的 web-image-bridge 文件夹' : settings.outputDir}</small>}</label>
+          <label for="wib-folder">保存位置{fixed('outputDir') || <small>留空时保存到：{settings.customOutputDir ? '「图片」里的 web-image-bridge 文件夹' : settings.outputDir}</small>}</label>
           <div class="row">
             <input id="wib-folder" class="wide" value={folder} placeholder="例如 D:\图片\AI 生图" spellcheck={false} onInput={(e) => change({ outputDir: e.currentTarget.value.trim() ? e.currentTarget.value : null })} />
             <Button icon="folder" onClick={() => app.run('open', { target: 'folder' })}>打开当前文件夹</Button>
@@ -169,7 +172,7 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
       {app.host.pageVersion && app.host.pageVersion !== app.state.version && (
         <p class="note" data-warn>这个页面是 {app.host.pageVersion} 版，电脑上的程序已是 {app.state.version} 版。在 Claude 的 Code 页新建会话，说「更新侧栏里的生图工作室」就能换成新版。</p>
       )}
-      <p class="note">web-image-bridge {app.state.version} · 使用 {app.state.browser} · 素材库共 {app.state.imageCount} 张图片</p>
+      <p class="note">web-image-bridge {app.state.version} · 使用 {app.state.browser} · 素材库共 {app.state.imageCount} 个文件</p>
     </div>
   );
 }

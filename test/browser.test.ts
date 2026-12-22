@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chromium, type Page } from 'playwright-core';
+import { chromium, type Browser, type Page } from 'playwright-core';
 
 // Import APP_HOME consumers only after isolating the test. No browser is launched.
 delete process.env.WIB_SERIAL;
@@ -14,15 +14,19 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-browser-'));
 const originalHome = os.homedir;
 os.homedir = () => home;
 const { withFileLock } = await import('../src/utils/file-lock.js');
-const { heldLocks, runExclusive, runGeneration } = await import('../src/browser/queue.js');
-const { armDownload, DOWNLOAD_DIR, pruneDownloads } = await import('../src/browser/downloads.js');
-const { acquireSharedSession, releaseSharedSession, closeSharedSession, profileDirFor, resolveBrowser } = await import('../src/browser/session.js');
+const { heldLocks, loginLocks, runExclusive, runExclusiveAll, runGeneration } = await import('../src/browser/queue.js');
+const { armDownload, DOWNLOAD_DIR, folderIsKept, pruneDownloads } = await import('../src/browser/downloads.js');
+const { acquireSharedSession, releaseSharedSession, closeSharedSession, noDownloadsPanelArgs, profileDirFor, resolveBrowser, sameProcessArgs } = await import('../src/browser/session.js');
 const {
   ensureSharedBrowser, readRunInfo, writeRunInfo, liveRunInfo, stopSharedBrowser, unpublishIfIdle, withLaunchLock, withLoginWindow, RUN_DIR,
 } = await import('../src/browser/broker.js');
 os.homedir = originalHome;
 assert.equal(RUN_DIR, path.join(home, '.web-image-bridge', 'run'));
 after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+async function until(done: () => boolean): Promise<void> {
+  for (const end = Date.now() + 5000; !done(); await delay(10)) assert.ok(Date.now() < end, 'timed out');
+}
 
 test('an unsupported channel cannot silently resolve to a stable browser', (t) => {
   const env = process.env;
@@ -31,6 +35,16 @@ test('an unsupported channel cannot silently resolve to a stable browser', (t) =
   assert.throws(() => resolveBrowser(), /BROWSER_CHANNEL=chrome-beta.*BROWSER_PATH/);
   process.env.BROWSER_PATH = home;
   assert.throws(() => resolveBrowser(), /BROWSER_PATH must point/);
+});
+
+test('Edge stays in the process that was started, for a login as well as for the shared browser', () => {
+  const skip = ['--edge-skip-compat-layer-relaunch'];
+  assert.deepEqual(sameProcessArgs({ id: 'msedge', label: 'Edge' }), skip);
+  assert.deepEqual(sameProcessArgs({ id: 'custom', label: 'Edge', executablePath: path.join('x', 'MSEdge.exe') }), skip);
+  assert.deepEqual(sameProcessArgs({ id: 'chrome', label: 'Chrome', executablePath: path.join('x', 'chrome.exe') }), []);
+  // Its downloads panel is a page that never answers in the windows of other tasks. Nobody else has one.
+  assert.deepEqual(noDownloadsPanelArgs({ id: 'msedge', label: 'Edge' }), ['--disable-features=msDownloadsHub']);
+  assert.deepEqual(noDownloadsPanelArgs({ id: 'chrome', label: 'Chrome' }), []);
 });
 
 test('one provider queues in order even after failure, other providers can run concurrently', async () => {
@@ -47,6 +61,24 @@ test('one provider queues in order even after failure, other providers can run c
   const third = runExclusive('gemini', async () => trace.push('third'));
   await Promise.all([assert.rejects(first, /expected/), second, third]);
   assert.deepEqual(trace, ['first', 'parallel', 'second', 'third']);
+  assert.deepEqual(heldLocks(), []);
+});
+
+test('whatever changes a login waits for the videos, too, and for one lock only when everything shares it', async (t) => {
+  t.after(() => { delete process.env.WIB_SERIAL; });
+  let finish!: () => void;
+  const video = runGeneration('muse-video', undefined, () => new Promise<void>((r) => (finish = r)));
+  let held: string[] | undefined;
+  const logout = runExclusiveAll(loginLocks('muse'), async () => { held = heldLocks().map((l) => l.key).sort(); });
+  // A picture of the same platform is not kept waiting by the video, nor by the logout that waits for it.
+  assert.equal(await runGeneration('muse', undefined, async () => 'picture'), 'picture');
+  assert.equal(held, undefined);
+  finish();
+  await Promise.all([video, logout]);
+  assert.deepEqual(held, ['muse', 'muse-video']);
+  process.env.WIB_SERIAL = '1';
+  assert.deepEqual(loginLocks('muse'), ['all-providers']);
+  assert.equal(await runExclusiveAll(loginLocks('muse'), async () => 'no deadlock'), 'no deadlock');
   assert.deepEqual(heldLocks(), []);
 });
 
@@ -189,61 +221,103 @@ test('shutdown rechecks task ownership and rejects a stale port reused by anothe
   });
 });
 
-function fakeDownload(fail = false) {
-  const cdp = Object.assign(new EventEmitter(), {
-    detached: false,
-    async detach() { this.detached = true; },
-    async send() { if (fail) throw new Error('CDP setup failed'); },
-  });
-  const pageSession = {
-    detached: false,
-    async detach() { this.detached = true; },
-    async send() { return { frameTree: { frame: { id: 'ours' } } }; },
+/** A browser with pages of its own. `folder` lists what happened to its download folder. */
+function fakeBrowser(fail?: 'folder' | 'page') {
+  const folder: string[] = [];
+  const sessions: { detached: boolean }[] = [];
+  const session = (send: (command: string) => void) => {
+    const s = Object.assign(new EventEmitter(), {
+      detached: false,
+      async detach() { s.detached = true; folder.push('reset'); },
+      async send(command: string) { send(command); },
+    });
+    sessions.push(s);
+    return s;
   };
-  const page = {
-    context: () => ({
-      browser: () => ({ newBrowserCDPSession: async () => cdp }),
-      newCDPSession: async () => pageSession,
+  const browser = {
+    newBrowserCDPSession: async () => session((command) => {
+      assert.equal(command, 'Browser.setDownloadBehavior');
+      if (fail === 'folder') throw new Error('CDP setup failed');
+      folder.push('set');
     }),
-  } as unknown as Page;
-  return { cdp, page, pageSession };
+  } as unknown as Browser;
+  const newPage = () => {
+    const cdp = session(() => { if (fail === 'page') throw new Error('CDP setup failed'); });
+    cdp.detach = async () => { cdp.detached = true; };
+    const context = { browser: () => browser, newCDPSession: async () => cdp };
+    const save = (guid: string, text: string | null) => {
+      cdp.emit('Page.downloadWillBegin', { guid, frameId: 'any', suggestedFilename: 'x' });
+      if (text !== null) fs.writeFileSync(path.join(DOWNLOAD_DIR, guid), text, 'utf-8');
+      cdp.emit('Page.downloadProgress', { guid, state: text === null ? 'canceled' : 'completed' });
+    };
+    return { page: { context: () => context } as unknown as Page, save };
+  };
+  return { browser, newPage, folder, sessions };
 }
 
-test('a browser-wide download from another page cannot win the file race', async () => {
-  const { cdp, page, pageSession } = fakeDownload();
-  const armed = await armDownload(page, 1000);
-  try {
-    for (const guid of ['other', 'ours']) {
-      fs.writeFileSync(path.join(DOWNLOAD_DIR, guid), guid, 'utf-8');
-      cdp.emit('Browser.downloadWillBegin', { guid, frameId: guid });
-      cdp.emit('Browser.downloadProgress', { guid, state: 'completed' });
-    }
-    assert.equal((await armed.result)?.toString(), 'ours');
-    pruneDownloads();
-    assert.equal(fs.readFileSync(path.join(DOWNLOAD_DIR, 'other'), 'utf-8'), 'other');
-  } finally {
-    await armed.dispose();
-  }
-  assert.ok(cdp.detached && pageSession.detached);
+test('a task that is done does not take the download folder away from one that still waits', async () => {
+  const { newPage, folder, sessions } = fakeBrowser();
+  const picture = newPage();
+  const clip = newPage();
+  const [first, second] = await Promise.all([armDownload(picture.page), armDownload(clip.page)]);
+  assert.deepEqual(folder, ['set'], 'one setting for both');
+  picture.save('picture', 'a picture');
+  assert.equal((await first.result)?.toString(), 'a picture');
+  await first.dispose();
+  assert.deepEqual(folder, ['set'], 'the clip is still on its way');
+  clip.save('clip', 'a clip');
+  assert.equal((await second.result)?.toString(), 'a clip');
+  await second.dispose();
+  // In the user's own browser, later downloads go where they always went.
+  assert.deepEqual(folder, ['set', 'reset']);
+  assert.ok(sessions.every((s) => s.detached));
+  const again = await armDownload(picture.page);
+  await again.dispose();
+  assert.equal(await again.result, null, 'disposal settles a pending result');
+  assert.deepEqual(folder, ['set', 'reset', 'set', 'reset']);
+  await until(() => fs.readdirSync(DOWNLOAD_DIR).length === 0);
 });
 
-test('download sessions detach on setup failure and disposal settles a pending result', async () => {
-  const failed = fakeDownload(true);
-  await assert.rejects(armDownload(failed.page), /CDP setup failed/);
-  assert.ok(failed.cdp.detached && failed.pageSession.detached);
-  const pending = fakeDownload();
-  const armed = await armDownload(pending.page);
+test('the shared browser keeps its folder: no task sets or drops it', async () => {
+  const { browser, newPage, folder } = fakeBrowser();
+  folderIsKept(browser);
+  const { page, save } = newPage();
+  const armed = await armDownload(page);
+  save('kept', 'original');
+  save('second', 'the user clicked twice');
+  assert.equal((await armed.result)?.toString(), 'original');
   await armed.dispose();
-  assert.equal(await armed.result, null);
-  assert.ok(pending.cdp.detached);
+  const canceled = await armDownload(page);
+  save('canceled', null);
+  assert.equal(await canceled.result, null);
+  await canceled.dispose();
+  assert.deepEqual(folder, []);
+  // What nobody took is removed later, when no other browser can still be writing it.
+  pruneDownloads();
+  assert.equal(fs.readFileSync(path.join(DOWNLOAD_DIR, 'second'), 'utf-8'), 'the user clicked twice');
+  const old = new Date(Date.now() - 2 * 3600_000);
+  fs.utimesSync(path.join(DOWNLOAD_DIR, 'second'), old, old);
+  pruneDownloads();
+  await until(() => fs.readdirSync(DOWNLOAD_DIR).length === 0);
+});
+
+test('a download that cannot be prepared leaves no connection open', async () => {
+  for (const fail of ['folder', 'page'] as const) {
+    const { newPage, sessions } = fakeBrowser(fail);
+    const { page } = newPage();
+    await assert.rejects(armDownload(page), /CDP setup failed/);
+    await assert.rejects(armDownload(page), /CDP setup failed/, 'and the next task tries again');
+    assert.ok(sessions.filter((s, i) => i > 0 || fail === 'page').every((s) => s.detached));
+  }
 });
 
 test('releasing a disconnected MCP session cannot close a replacement still in use', async (t) => {
   const env = process.env;
   t.after(() => { process.env = env; });
   process.env = { ...env, BROWSER_CDP_URL: 'http://cdp.invalid', BROWSER_IDLE_MS: '5' };
-  t.mock.method(chromium, 'connectOverCDP', async (_url: string, opts: { noDefaults: boolean }) => {
+  t.mock.method(chromium, 'connectOverCDP', async (_url: string, opts: { noDefaults: boolean; maxPageAttachTime: number }) => {
     assert.equal(opts.noDefaults, true);
+    assert.ok(opts.maxPageAttachTime > 0, 'one page that does not answer must not keep a new task out');
     let connected = true;
     const browser = new EventEmitter();
     return Object.assign(browser, {

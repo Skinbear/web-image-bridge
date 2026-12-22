@@ -1,7 +1,7 @@
 {
   "name": "web-image-bridge",
-  "version": "0.6.0",
-  "description": "Drive Gemini / ChatGPT web image generation through your logged-in local Chromium browser, exposed as CLI + MCP server (stdio) + Agent Skill.",
+  "version": "0.7.0",
+  "description": "Make images with ChatGPT / Gemini / Muse and videos with Muse through your logged-in local Chromium browser, exposed as CLI + MCP server (stdio) + Agent Skill.",
   "type": "module",
   "main": "dist/mcp-server.js",
   "bin": {
@@ -20,9 +20,9 @@
     "dev:cli": "tsx src/cli.ts",
     "dev:mcp": "tsx src/mcp-server.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p src/ui/tsconfig.json",
-    "test": "tsx --test test/browser.test.ts test/clients.test.mjs test/io.test.ts test/logout.test.ts test/provider.test.ts test/quota.test.ts test/router.test.ts test/setup-menu.test.mjs test/studio.test.ts",
+    "test": "tsx --test test/browser.test.ts test/clients.test.mjs test/io.test.ts test/logout.test.ts test/muse.test.ts test/provider.test.ts test/quota.test.ts test/router.test.ts test/setup-menu.test.mjs test/studio.test.ts test/video.test.ts",
     "smoke:mcp": "node scripts/mcp-smoke.mjs",
-    "smoke:browser": "node --test test/browser-smoke.mjs test/studio-ui-smoke.mjs test/studio-web-smoke.mjs",
+    "smoke:browser": "node --test test/browser-smoke.mjs test/muse-smoke.mjs test/studio-ui-smoke.mjs test/studio-web-smoke.mjs",
     "start:mcp": "node dist/mcp-server.js"
   },
   "engines": {
@@ -33,7 +33,9 @@
     "playwright",
     "gemini",
     "chatgpt",
-    "image-generation"
+    "muse",
+    "image-generation",
+    "video-generation"
   ],
   "license": "MIT",
   "dependencies": {

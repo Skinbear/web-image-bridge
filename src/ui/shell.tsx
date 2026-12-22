@@ -1,6 +1,6 @@
 /** Frame of the page: tabs, connection problems, dialogs. */
 import { render } from 'preact';
-import { AppContext, HostContext, useApp, useStudio, type App, type Tab } from './app.js';
+import { AppContext, HostContext, isUsable, useApp, useStudio, type App, type Tab } from './app.js';
 import type { Host } from './host.js';
 import { Picker, Library } from './library.js';
 import { Favorites, Offline, Settings } from './pages.js';
@@ -11,9 +11,9 @@ import { UpdateNotice } from './update.js';
 import { Workbench } from './workbench.js';
 
 const TABS: readonly (readonly [Tab, string, IconName])[] = [
-  ['library', '素材库', 'library'], ['workbench', '图片工作台', 'image'], ['favorites', '收藏', 'star'], ['settings', '设置', 'settings'],
+  ['library', '素材库', 'library'], ['image', '图片工作台', 'image'], ['video', '视频工作台', 'film'], ['favorites', '收藏', 'star'], ['settings', '设置', 'settings'],
 ];
-const PAGES = { library: Library, workbench: Workbench, favorites: Favorites, settings: Settings };
+const PAGES = { library: Library, image: () => <Workbench kind="image" />, video: () => <Workbench kind="video" />, favorites: Favorites, settings: Settings };
 
 const Loading = ({ text }: { text: string }) => <div class="page"><div class="empty"><span class="spinner" /><strong>{text}</strong></div></div>;
 
@@ -46,7 +46,7 @@ function Studio({ host }: { host: Host }) {
           </nav>
           {state && (
             <button type="button" class="channels-now" title="渠道状态" onClick={() => go('settings')}>
-              {state.channels.filter((c) => c.enabled).map((c) => {
+              {state.channels.filter(isUsable).map((c) => {
                 const s = channelStatus(c);
                 return <span key={c.id} class="status" data-tone={s.tone} data-busy={!!c.busy || undefined}>{c.label}<small>{s.text}</small></span>;
               })}
@@ -76,7 +76,7 @@ function SettingsOnly({ host, onOpen }: { host: Host; onOpen?: () => void }) {
 
 function Overlays() {
   const { picking, state } = useApp();
-  return <>{picking && state && <Picker />}<QuestionDialog /><Toasts /></>;
+  return <>{picking && state && <Picker kind={picking} />}<QuestionDialog /><Toasts /></>;
 }
 
 /** Inside a shadow root: neither the page around it nor this one can change the other's look. */

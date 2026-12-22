@@ -36,6 +36,8 @@ export interface RunInfo {
   profileDir: string;
   visibility: string;
   startedAt: string;
+  /** The keeper holds the download folder (since 0.7.0). */
+  keepsDownloads?: boolean;
 }
 
 export interface KeeperTarget {
@@ -202,8 +204,8 @@ export function withLoginWindow<T>(id: string, fn: (stopped: boolean) => Promise
  * child process handle; never terminate a PID taken from an old JSON file. */
 async function closeBrowser(info: RunInfo): Promise<void> {
   try {
-    const { chromium } = await import('playwright-core');
-    const browser = await chromium.connectOverCDP(cdpUrlFor(info), { timeout: 10_000, noDefaults: true });
+    const { connect } = await import('./cdp.js');
+    const browser = await connect(cdpUrlFor(info), 10_000);
     try {
       const s = await browser.newBrowserCDPSession();
       await s.send('Browser.close');

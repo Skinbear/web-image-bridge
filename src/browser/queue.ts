@@ -40,6 +40,14 @@ export function lockKeyFor(provider: string): string {
   return serialMode() ? 'all-providers' : provider;
 }
 
+/** The videos of a provider have a lock of their own: a video takes minutes, and must not hold up its pictures. */
+export const videosOf = (provider: string): string => `${provider}-video`;
+
+/** The locks of everything that uses a provider's login, in the order in which to take them (the longest wait first). */
+export function loginLocks(provider: string): string[] {
+  return [...new Set([videosOf(provider), provider].map(lockKeyFor))];
+}
+
 export function serialMode(): boolean {
   return /^(1|true|yes|on)$/i.test(process.env.WIB_SERIAL ?? '');
 }
@@ -77,6 +85,12 @@ export async function runExclusive<T>(key: string, task: () => Promise<T>, onWai
     if (queued) void prev.then(leave);
     else leave();
   }
+}
+
+/** Hold several locks. Always in the same order, or two tasks could wait for each other. */
+export async function runExclusiveAll<T>(keys: readonly string[], task: () => Promise<T>): Promise<T> {
+  const [key, ...rest] = keys;
+  return key === undefined ? task() : runExclusive(key, () => runExclusiveAll(rest, task));
 }
 
 // A batch holds the same lock as the CLI, login checks and other batches. Individual

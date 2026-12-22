@@ -20,6 +20,8 @@ export interface Host {
   image(image: ImageView, size: ImageSize): string | Promise<string | null>;
   /** Address of the original file, where the page may start a download. */
   download?(image: ImageView): string;
+  /** Address for a <video>, where the page may play one. */
+  video?(video: ImageView): string;
   /** Pause between two questions for news. */
   pollGapMs: number;
 }
@@ -45,6 +47,7 @@ export function httpHost(kind: 'web' | 'dsh', base: string, headers: Record<stri
     upload: (files) => files.map((f) => send(`/upload?name=${encodeURIComponent(f.name || '图片')}`, f)),
     image,
     download: (i) => image(i, 'full') + '&download',
+    video: (i) => image(i, 'full'),
     pollGapMs: 100,
   };
 }

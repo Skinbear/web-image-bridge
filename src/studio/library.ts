@@ -1,6 +1,6 @@
 /**
- * The image library: ~/.web-image-bridge/studio/library.json lists generated and imported
- * images. It is only an index, the files stay in the user's folders. CLI and MCP server add what
+ * The library: ~/.web-image-bridge/studio/library.json lists generated and imported images and
+ * videos. It is only an index, the files stay in the user's folders. CLI and MCP server add what
  * they generate (recordGenerated), the studio service does everything else.
  */
 import { randomBytes } from 'node:crypto';
@@ -11,6 +11,7 @@ import type { GenerateOptions } from '../providers/types.js';
 import { detectImageExt, imageSize, sanitizeBaseName, writeUnique } from '../utils/image.js';
 import { InvalidInputError } from '../utils/input.js';
 import { APP_HOME } from '../utils/logger.js';
+import { detectVideoExt, videoInfo, VIDEO_FILE } from '../utils/video.js';
 import { moveToTrash } from './shell.js';
 import { JsonStore } from './store.js';
 import type { Channel, LibraryItem, LibraryQuery } from './types.js';
@@ -19,8 +20,8 @@ export const STUDIO_DIR = path.join(APP_HOME, 'studio');
 /** Imported files are copied into this subfolder of the output folder. */
 const IMPORT_FOLDER = 'imported';
 const IMAGE_FILE = /\.(png|jpe?g|webp|gif|avif)$/i;
-/** File names chosen by ImageSaver. */
-const AUTO_NAME = /^(chatgpt|gemini)-\d{8}-\d{6}-/;
+/** File names chosen by Saver. */
+const AUTO_NAME = /^(chatgpt|gemini|muse)-\d{8}-\d{6}-/;
 const SCAN_LIMIT = 5000;
 
 interface Index {
@@ -30,7 +31,7 @@ interface Index {
 }
 
 type NewItem = Pick<LibraryItem, 'path' | 'source' | 'width' | 'height' | 'bytes'> &
-  Partial<Pick<LibraryItem, 'name' | 'createdAt' | 'prompt' | 'provider' | 'aspectRatio'>> & {
+  Partial<Pick<LibraryItem, 'kind' | 'durationSec' | 'name' | 'createdAt' | 'prompt' | 'provider' | 'aspectRatio'>> & {
     /** Paths; the ones in the library are remembered. */
     references?: readonly string[];
   };
@@ -52,6 +53,27 @@ function readHead(file: string): { head: Buffer; stat: fs.Stats } {
     return { head: head.subarray(0, fs.readSync(fd, head)), stat };
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+/** What the index says about a file. null: not a picture or video that it can hold. */
+function facts(head: Buffer, source: Buffer | string): Pick<LibraryItem, 'width' | 'height' | 'kind' | 'durationSec'> | null {
+  if (detectVideoExt(head)) {
+    const { width, height, durationSec } = videoInfo(source);
+    return { kind: 'video', width, height, ...(durationSec ? { durationSec } : {}) };
+  }
+  if (!detectImageExt(head)) return null;
+  const size = imageSize(head);
+  return { width: size?.width ?? null, height: size?.height ?? null };
+}
+
+function passes(i: LibraryItem, filter: LibraryQuery['filter'] = 'all'): boolean {
+  switch (filter) {
+    case 'all': return true;
+    case 'favorite': return !!i.favorite;
+    case 'video': return i.kind === 'video';
+    case 'picture': return i.kind !== 'video';
+    default: return i.source === filter;
   }
 }
 
@@ -85,7 +107,7 @@ export class Library {
     const words = (q.query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
     const wanted = (i: LibraryItem) => {
       if (q.ids && !q.ids.includes(i.id)) return false;
-      if (q.filter === 'favorite' ? !i.favorite : q.filter && q.filter !== 'all' && i.source !== q.filter) return false;
+      if (!passes(i, q.filter)) return false;
       if ((q.provider && i.provider !== q.provider) || (q.tag && !i.tags?.includes(q.tag))) return false;
       const text = [i.name, i.prompt, ...(i.tags ?? [])].join('\n').toLowerCase();
       return words.every((w) => text.includes(w));
@@ -120,10 +142,12 @@ export class Library {
     });
   }
 
-  /** Copy an image into the library folder. The same picture is not stored twice. */
+  /** Copy a file into the library folder. The same one is not stored twice. */
   async import(name: string, bytes: Buffer, outputDir: string): Promise<LibraryItem> {
-    const ext = detectImageExt(bytes);
-    if (!ext || !IMAGE_FILE.test('.' + ext)) throw new InvalidInputError(`「${name}」不是可用的图片。支持 PNG、JPG、WebP、GIF、AVIF。`);
+    const ext = detectVideoExt(bytes) ?? detectImageExt(bytes);
+    if (!ext || !(IMAGE_FILE.test('.' + ext) || VIDEO_FILE.test('.' + ext))) {
+      throw new InvalidInputError(`「${name}」不是可用的图片或视频。支持 PNG、JPG、WebP、GIF、AVIF 和 MP4、MOV、WebM。`);
+    }
     const twin = this.store.read().items.find((i) => {
       try {
         return i.bytes === bytes.length && fs.readFileSync(i.path).equals(bytes);
@@ -135,8 +159,7 @@ export class Library {
     const dir = path.join(outputDir, IMPORT_FOLDER);
     fs.mkdirSync(dir, { recursive: true });
     const file = writeUnique(dir, sanitizeBaseName(name), ext, bytes);
-    const size = imageSize(bytes);
-    const [item] = await this.add([{ path: file, source: 'imported', width: size?.width ?? null, height: size?.height ?? null, bytes: bytes.length }]);
+    const [item] = await this.add([{ path: file, source: 'imported', bytes: bytes.length, ...facts(bytes, bytes)! }]);
     return item;
   }
 
@@ -160,7 +183,7 @@ export class Library {
     return gone.size;
   }
 
-  /** Add images that are in the folder but not in the library. */
+  /** Add images and videos that are in the folder but not in the library. */
   async scan(dir: string): Promise<number> {
     const known = new Set(this.store.read().items.map((i) => pathKey(i.path)));
     const found: NewItem[] = [];
@@ -169,17 +192,16 @@ export class Library {
         const file = path.join(folder, entry.name);
         if (entry.isDirectory() && depth < 3 && !entry.name.startsWith('.')) walk(file, depth + 1);
         if (found.length >= SCAN_LIMIT) return;
-        if (!entry.isFile() || !IMAGE_FILE.test(entry.name) || known.has(pathKey(file))) continue;
+        if (!entry.isFile() || !(IMAGE_FILE.test(entry.name) || VIDEO_FILE.test(entry.name)) || known.has(pathKey(file))) continue;
         const { head, stat } = readHead(file);
-        if (!detectImageExt(head)) continue;
-        const size = imageSize(head);
+        const about = facts(head, file);
+        if (!about) continue;
         found.push({
           path: file,
           source: path.basename(folder) === IMPORT_FOLDER ? 'imported' : 'generated',
           createdAt: Math.round(stat.mtimeMs),
-          width: size?.width ?? null,
-          height: size?.height ?? null,
           bytes: stat.size,
+          ...about,
           ...(AUTO_NAME.test(entry.name) ? { provider: AUTO_NAME.exec(entry.name)![1] as Channel } : {}),
         });
       }
@@ -201,8 +223,9 @@ export class Library {
 
 /** Called after every generation, whatever started it. */
 export async function recordGenerated(result: RoutedResult, opts: GenerateOptions, library = new Library()): Promise<void> {
-  await library.add(result.images.map((image) => ({
-    ...image,
+  const videos = (result.videos ?? []).map(({ durationSec, ...video }) => ({ ...video, kind: 'video' as const, ...(durationSec ? { durationSec } : {}) }));
+  await library.add([...result.images, ...videos].map((file) => ({
+    ...file,
     source: 'generated',
     prompt: opts.prompt,
     provider: result.actualProvider,

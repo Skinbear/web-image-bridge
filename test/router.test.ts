@@ -27,13 +27,16 @@ class MemoryStore implements QuotaStore {
 const NOW = Date.parse('2026-12-20T12:00:00Z');
 const minutesAgo = (n: number): QuotaEntry => ({ exceededAt: new Date(NOW - n * 60_000).toISOString() });
 
+/** What the router is given for a user who has not signed in to Muse (routingEnv). */
+const NO_MUSE = { DISABLED_PROVIDERS: 'muse' };
+
 /** Mock platforms: every call is recorded, nothing touches a browser. */
-function setup(outcomes: Record<ProviderName, Outcome>, state: Partial<Record<ProviderName, QuotaEntry>> = {}, env: Record<string, string> = {}) {
+function setup(outcomes: Partial<Record<ProviderName, Outcome>>, state: Partial<Record<ProviderName, QuotaEntry>> = {}, env: Record<string, string> = {}) {
   const calls: ProviderName[] = [];
   const quota = new MemoryStore(state);
   const run = async (p: ProviderName): Promise<GenerateResult> => {
     calls.push(p);
-    const o = outcomes[p];
+    const o = outcomes[p] ?? new Error(p + ' must not be used');
     if (o === 'ok') {
       const file = path.join(os.tmpdir(), p + '.png');
       return { provider: p, savedFiles: [file], images: [{ path: file, width: 512, height: 512, bytes: 4096 }], durationMs: 1 };
@@ -42,7 +45,7 @@ function setup(outcomes: Record<ProviderName, Outcome>, state: Partial<Record<Pr
     const { code, retryHint } = typeof o === 'string' ? { code: o, retryHint: undefined } : o;
     throw new ProviderError(code, `${p}: ${code}`, undefined, retryHint);
   };
-  const go = (req: RouteRequest = {}) => routeGenerate(req, { run, quota, now: () => NOW, env });
+  const go = (req: RouteRequest = {}) => routeGenerate(req, { run, quota, now: () => NOW, env: { ...NO_MUSE, ...env } });
   const goFail = async (req: RouteRequest = {}): Promise<unknown> => {
     try {
       await go(req);
@@ -166,9 +169,56 @@ describe('routing rules', () => {
     const t = setup({ chatgpt: 'ok', gemini: 'ok' }, {}, { DEFAULT_PROVIDER_ORDER: 'gemini, chatgpt' });
     await t.go();
     assert.deepEqual(t.calls, ['gemini']);
-    assert.deepEqual(providerOrder({}), ['chatgpt', 'gemini']);
-    assert.deepEqual(providerOrder({ DEFAULT_PROVIDER_ORDER: 'gemini' }), ['gemini', 'chatgpt']);
-    assert.deepEqual(providerOrder({ DEFAULT_PROVIDER_ORDER: 'nope' }), ['chatgpt', 'gemini']);
+    assert.deepEqual(providerOrder(NO_MUSE), ['chatgpt', 'gemini']);
+    assert.deepEqual(providerOrder({ ...NO_MUSE, DEFAULT_PROVIDER_ORDER: 'gemini' }), ['gemini', 'chatgpt']);
+    assert.deepEqual(providerOrder({ ...NO_MUSE, DEFAULT_PROVIDER_ORDER: 'nope' }), ['chatgpt', 'gemini']);
+  });
+});
+
+describe('Muse', () => {
+  const SIGNED_IN = { DISABLED_PROVIDERS: '' };
+
+  it('comes last for pictures, after ChatGPT and Gemini', async () => {
+    assert.deepEqual(providerOrder({}), ['chatgpt', 'gemini', 'muse']);
+    const first = setup({ chatgpt: 'ok' }, {}, SIGNED_IN);
+    await first.go();
+    assert.deepEqual(first.calls, ['chatgpt']);
+    const last = setup({ chatgpt: 'QUOTA_EXCEEDED', gemini: 'AUTH_REQUIRED', muse: 'ok' }, {}, SIGNED_IN);
+    const r = await last.go();
+    assert.deepEqual(last.calls, ['chatgpt', 'gemini', 'muse']);
+    assert.match(r.notes ?? '', /已自动切换为 Muse 完成生图/);
+  });
+
+  it('can be chosen, and the others then stand in for it', async () => {
+    const t = setup({ chatgpt: 'ok', muse: 'QUOTA_EXCEEDED' }, {}, SIGNED_IN);
+    const r = await t.go({ provider: 'muse' });
+    assert.deepEqual(t.calls, ['muse', 'chatgpt']);
+    assert.match(r.fallbackReason ?? '', /Muse 当前额度已耗尽/);
+  });
+
+  it('three platforms without quota are named together', async () => {
+    const e = await setup({ chatgpt: 'QUOTA_EXCEEDED', gemini: 'QUOTA_EXCEEDED', muse: 'QUOTA_EXCEEDED' }, {}, SIGNED_IN).goFail();
+    assert.match(describeError(e).reason, /^ChatGPT、Gemini 与 Muse 当前均已达到生图额度上限/);
+  });
+
+  it('makes every video, whatever is chosen or switched off for pictures', async () => {
+    for (const [req, env] of [[{}, NO_MUSE], [{ provider: 'auto' }, SIGNED_IN], [{ provider: 'muse', allowFallback: true }, { DEFAULT_PROVIDER_ORDER: 'gemini' }]] as const) {
+      const t = setup({ muse: 'ok' }, { muse: minutesAgo(5) }, env);
+      const r = await t.go({ kind: 'video', ...req });
+      assert.deepEqual(t.calls, ['muse']);
+      assert.deepEqual([r.fallbackReason, r.notes], [undefined, undefined]);
+      assert.ok(t.quota.state.muse, 'a video says nothing about the quota for pictures');
+    }
+  });
+
+  it('a video that cannot be made is never tried elsewhere, and its limit is not held against pictures', async () => {
+    for (const code of ['QUOTA_EXCEEDED', 'AUTH_REQUIRED', 'CAPTCHA_REQUIRED'] as const) {
+      const t = setup({ chatgpt: 'ok', gemini: 'ok', muse: code }, {}, SIGNED_IN);
+      const e = await t.goFail({ kind: 'video' });
+      assert.ok(e instanceof ProviderError && e.code === code);
+      assert.deepEqual(t.calls, ['muse']);
+      assert.deepEqual(t.quota.state, {});
+    }
   });
 });
 

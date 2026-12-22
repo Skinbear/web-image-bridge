@@ -1,11 +1,11 @@
 {
   "name": "dsh-web-image-bridge",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
-  "description": "生图工作室：在左侧栏里用你的 ChatGPT / Gemini 网页账号生成图片，带素材库、图片工作台和渠道设置。",
+  "description": "生图工作室：在左侧栏里用你的 ChatGPT / Gemini / Muse 网页账号生成图片和视频，带图片工作台、视频工作台、素材库和渠道设置。",
   "license": "MIT",
-  "icon": "./icon.svg",
+  "icon": "./icon.png",
   "engines": {
     "dsh": ">=0.2.1-rc.2"
   },
@@ -19,7 +19,7 @@
   "exports": {
     ".": "./host.js",
     "./client": "./client.js",
-    "./icon": "./icon.svg",
+    "./icon": "./icon.png",
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
