@@ -61,19 +61,17 @@ export function Favorites() {
 function ChannelCard({ channel, kind, enabled, onEnabled }: { channel: ChannelView; kind: Kind; enabled: boolean; onEnabled: (v: boolean) => void }) {
   const { run, login, state, ask } = useReady();
   const { id, busy } = channel;
-  const wait = state.channels.some((c) => c.busy);
   async function logout() {
-    const target = id === 'gemini' ? 'Google 账号（包括 Gemini）' : `${channel.label} 账号`;
     await ask({
       title: `退出 ${channel.label} 登录？`,
-      text: `仅退出工作室专用浏览器里的 ${target}。日常浏览器、其他渠道和已保存的文件不受影响。`,
+      text: `仅退出 ${channel.label} 专用浏览器里的账号。日常浏览器、其他渠道和已保存的文件不受影响。`,
       ok: '退出登录', danger: true,
       work: () => run('logout', { provider: id }),
     });
   }
   // The quota is remembered for pictures only.
   const cooldown = kind === 'image' && channel.cooldown;
-  const other = state.settings.allowFallback && state.channels.some((c) => c.id !== id && c.on.image && !c.cooldown && !c.needsConnection);
+  const other = state.settings.allowFallback && state.channels.some((c) => c.id !== id && c.on.image && !c.cooldown && c.login !== 'logged_out');
   const site = siteName(channel);
   const video = kind === 'video';
   const elsewhere = KINDS.find((k) => k !== kind && k in channel.on);
@@ -86,14 +84,13 @@ function ChannelCard({ channel, kind, enabled, onEnabled }: { channel: ChannelVi
       </div>
       <p class="note">{busy === 'login' ? '请在弹出的浏览器窗口里登录，完成后关掉那个窗口，这里会自动更新。'
         : !channel.needsConnection ? `使用你在 ${site} 的网页账号，不需要 API Key。${shared}`
-          : id === 'gemini' ? '要使用 Gemini，请点「登录」确认 Google 账号。仅登录 ChatGPT 不会连接 Gemini。'
-            : video ? `登录 ${site} 后就能生成视频。${shared}` : `可选。登录 ${site} 后，图片多一个备用渠道。不登录不影响其他渠道。${shared}`}</p>
+          : video ? `登录 ${site} 后就能生成视频。${shared}` : `可选。登录 ${site} 后，图片多一个备用渠道。不登录不影响其他渠道。${shared}`}</p>
       {cooldown && <p class="note" data-warn>{cooldown}。{other && '这段时间会先用其他渠道。'}</p>}
       {channel.problem && <p class="note" data-bad>{channel.problem}</p>}
       <div class="row">
-        <Button icon="login" look={channel.login === 'logged_in' ? undefined : 'primary'} busy={busy === 'login'} disabled={wait} onClick={() => login(id)}>{channel.login === 'logged_in' ? '重新登录' : channel.login === 'captcha_required' ? '完成验证' : '登录'}</Button>
-        {!channel.needsConnection && <Button icon="again" busy={busy === 'checking'} disabled={wait} onClick={() => run('check_login', { provider: id })}>{busy === 'checking' ? '正在检查…' : '检查状态'}</Button>}
-        {channel.login !== 'logged_out' && <Button icon="logout" label="退出登录" look="plain" busy={busy === 'logout'} disabled={wait} onClick={() => void logout()} />}
+        <Button icon="login" look={channel.login === 'logged_in' ? undefined : 'primary'} busy={busy === 'login'} disabled={!!busy} onClick={() => login(id)}>{channel.login === 'logged_in' ? '重新登录' : channel.login === 'captcha_required' ? '完成验证' : '登录'}</Button>
+        <Button icon="again" busy={busy === 'checking'} disabled={!!busy} onClick={() => run('check_login', { provider: id })}>{busy === 'checking' ? '正在检查…' : '检查状态'}</Button>
+        {channel.login !== 'logged_out' && <Button icon="logout" label="退出登录" look="plain" busy={busy === 'logout'} disabled={!!busy} onClick={() => void logout()} />}
         {cooldown && <Button onClick={() => run('clear_cooldown', { provider: id }, '已解除，下次会先试这个渠道')}>额度已恢复</Button>}
       </div>
     </li>
@@ -139,7 +136,7 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
       <fieldset disabled={saving} aria-label="渠道">
         <header>
           <h2>渠道</h2>
-          <p class="note">登录你自己的网页账号，再启用要用的渠道。没有启用的渠道，工作台、AI 对话和命令行都不会用。登录信息只保存在这台电脑上。</p>
+          <p class="note">登录你自己的网页账号，再启用要用的渠道。没有启用的渠道，工作台、AI 对话和命令行都不会用。每个渠道使用自己的专用浏览器，登录互不影响，登录信息只保存在这台电脑上。</p>
         </header>
         {KINDS.map((kind) => <div class="channel-group" key={kind}>
           <h3 id={`wib-channels-${kind}`}>{CHANNELS[kind]}</h3>

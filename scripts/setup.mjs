@@ -530,15 +530,19 @@ async function doLogin(preset) {
   // The platform the user picked goes first; with all of them, the default order (ChatGPT first) applies.
   // Who adds Muse for its videos keeps the platform for pictures.
   if ((which !== EXTRA || !hasProfile()) && !cli(['config', '--provider', which === 'all' ? 'auto' : which]).ok) return bad('优先平台保存失败');
-  say(`\n正在打开一个浏览器窗口：
-  1. 在网页里正常登录 ${which === 'all' ? 'ChatGPT、Gemini 和 Muse（三个标签页）' : NAME[which]}
-  2. ${bold('登录完成后，把这个浏览器窗口关掉')}，这里会自动继续`);
+  const all = which === 'all';
+  say(`\n${all ? '每个平台使用自己的浏览器窗口，会按 ChatGPT、Gemini、Muse 的顺序依次打开' : '正在打开一个浏览器窗口'}：
+  1. 在网页里正常登录${all ? '，不需要的平台可以跳过' : ` ${NAME[which]}`}
+  2. ${bold('登录完成后，把这个浏览器窗口关掉')}，${all ? '下一个会自动打开。要跳过一个平台，也是直接关掉它的窗口' : '这里会自动继续'}`);
   if (!cli(['login', '-P', which]).ok) return bad('登录窗口没有正常打开，可以稍后在菜单里重试');
   const status = showStatus(which);
   if (!status) return false;
-  const missing = (which === 'all' ? Object.keys(NAME).filter((p) => p !== EXTRA) : [which]).filter((p) => status.login[p] !== 'logged_in');
-  if (missing.length) return bad(`${missing.map((p) => NAME[p]).join('、')} 还没有登录成功，可以在菜单里选「登录账号」重试`);
+  const asked = all ? Object.keys(NAME).filter((p) => p !== EXTRA) : [which];
+  const missing = asked.filter((p) => status.login[p] !== 'logged_in');
+  const names = missing.map((p) => NAME[p]).join('、');
+  if (missing.length === asked.length) return bad(`${names} 还没有登录成功，可以在菜单里选「登录账号」重试`);
   ok('登录成功');
+  if (missing.length) say(dim(`  ${names} 还没有登录，需要时在菜单里选「登录账号」`));
   return true;
 }
 

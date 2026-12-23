@@ -32,7 +32,7 @@ if (!withAuth) {
   env.LOG_LEVEL = 'error';
 }
 const child = spawn(process.execPath, [server], { stdio: ['pipe', 'pipe', 'pipe'], env });
-let checkedBrowser;
+let checked = [];
 let stdoutRaw = '';
 let stderrRaw = '';
 const messages = [];
@@ -174,8 +174,8 @@ try {
     }
     check('check_web_image_auth returns a report', !!report && !res.result?.isError, report ? report.summary : text.split('\n')[0]);
     if (report) {
-      if (report.profileDir) checkedBrowser = report.browser?.id;
-      process.stdout.write(`      status: ${JSON.stringify(report.status)}  browser: ${report.browser?.name}  profile: ${report.profileDir}\n`);
+      checked = Object.values(report.profiles ?? {}).map((profile) => path.basename(profile));
+      process.stdout.write(`      status: ${JSON.stringify(report.status)}  browser: ${report.browser?.name}  profiles: ${JSON.stringify(report.profiles)}\n`);
     }
   }
 } catch (e) {
@@ -193,10 +193,10 @@ if (exit === null) child.kill();
 const invalid = messages.filter((m) => m?.jsonrpc !== '2.0');
 check('stdout carries only JSON-RPC 2.0 lines', invalid.length === 0 && buf === '', invalid.length ? `noise: ${JSON.stringify(invalid[0]).slice(0, 120)}` : `${messages.length} messages, ${Buffer.byteLength(stdoutRaw)} bytes`);
 
-if (checkedBrowser) {
-  const runFile = path.join(os.homedir(), '.web-image-bridge', 'run', 'browser-' + checkedBrowser + '.json');
+if (checked.length) {
   await new Promise((r) => setTimeout(r, 1500));
-  process.stdout.write(`      shared browser after shutdown: ${fs.existsSync(runFile) ? 'still running (another task holds a lock, or keeper will close it when idle)' : 'closed'}\n`);
+  const left = checked.filter((id) => fs.existsSync(path.join(os.homedir(), '.web-image-bridge', 'run', `browser-${id}.json`)));
+  process.stdout.write(`      shared browsers after shutdown: ${left.length ? left.join(', ') + ' still running (another task holds a lock, or its keeper will close it when idle)' : 'closed'}\n`);
 }
 process.stdout.write(`      (server stderr: ${stderrRaw.split('\n').filter(Boolean).length} log lines — never on stdout)\n`);
 

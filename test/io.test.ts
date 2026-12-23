@@ -8,7 +8,7 @@ import { after, test } from 'node:test';
 import { describeError } from '../src/errors.js';
 import { selectorGroups, selectorsFor } from '../src/providers/config.js';
 import { displayEndpoint } from '../src/browser/session.js';
-import { needsConnection } from '../src/browser/connections.js';
+import { neverSignedIn } from '../src/browser/profiles.js';
 import { normalizeOptions } from '../src/runner.js';
 import { detectImageExt, imageMarkdown, ImageSaver, imageSize, sanitizeBaseName } from '../src/utils/image.js';
 import { InvalidInputError } from '../src/utils/input.js';
@@ -127,52 +127,57 @@ test('reports hide proxy credentials, endpoint paths and debugger tokens', () =>
   assert.equal(displayEndpoint('secret'), '(configured)');
 });
 
-function mockLogin(home: string, provider: string, code: number) {
+/** `codes`: how the window of each platform ends, in the order in which they open. */
+function mockLogin(home: string, provider: string, ...codes: number[]) {
   const script = [
     "import os from 'node:os'; import cp from 'node:child_process';",
     "import { syncBuiltinESMExports } from 'node:module'; import { EventEmitter } from 'node:events';",
     'const home = process.argv[1]; os.homedir = () => home;',
-    "const [provider, code] = process.argv.slice(2);",
+    "const [provider, codes] = process.argv.slice(2); const ends = codes.split(',').map(Number);",
     "process.argv = [process.execPath, 'cli', 'login', '-P', provider];",
     'const spawn = cp.spawn;',
     'cp.spawn = (cmd, args, options) => {',
     '  if (cmd !== process.env.BROWSER_PATH) return spawn(cmd, args, options);',
     '  const child = new EventEmitter();',
     "  const now = Date.now; Date.now = () => now() + 5000;",
-    "  setImmediate(() => child.emit('exit', Number(code)));",
+    "  setImmediate(() => child.emit('exit', ends.shift()));",
     '  return child;',
     '};',
     'syncBuiltinESMExports();',
     "await import('./src/cli.ts');",
   ].join('\n');
-  return spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, home, provider, String(code)], {
+  return spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, home, provider, codes.join()], {
     encoding: 'utf-8', timeout: 10_000, windowsHide: true,
     env: { ...process.env, BROWSER_CDP_URL: '', BROWSER_PATH: path.resolve('package.json') },
   });
 }
 
-test('only a completed native login of its own, or of all, connects Gemini or Muse for this profile', () => {
-  const missing = (platform: 'gemini' | 'muse', dir: string) => needsConnection(platform, dir, selectorsFor(platform).url);
-  const profile = (home: string) => path.join(home, '.web-image-bridge', 'profiles', 'custom');
-  const child = mockLogin(dir, 'gemini', 1);
+test('each platform is signed in to in a browser of its own, one window after the other', () => {
+  const profiles = (home: string) => fs.readdirSync(path.join(home, '.web-image-bridge', 'profiles')).sort();
+  const muse = (home: string) => !neverSignedIn('muse', path.join(home, '.web-image-bridge', 'profiles', 'custom-muse'), selectorsFor('muse').url);
+  const failed = path.join(dir, 'failed');
+  const child = mockLogin(failed, 'muse', 1);
   assert.equal(child.status, 1, child.stderr);
   assert.match(child.stdout, /browser exited early/);
   assert.doesNotMatch(child.stdout, /Session saved/);
-  assert.equal(missing('gemini', profile(dir)), true);
-  for (const provider of ['chatgpt', 'gemini', 'muse', 'all']) {
+  assert.equal(muse(failed), false);
+  // Nobody else's profile is touched. ChatGPT has the one that all shared up to 0.9.
+  for (const [provider, profile] of [['chatgpt', 'custom'], ['gemini', 'custom-gemini'], ['muse', 'custom-muse']]) {
     const home = path.join(dir, provider);
     const result = mockLogin(home, provider, 0);
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /Session saved/);
-    assert.ok(fs.existsSync(profile(home)));
-    for (const platform of ['gemini', 'muse'] as const) {
-      assert.equal(missing(platform, profile(home)), provider !== platform && provider !== 'all', `${platform} after ${provider}`);
-    }
+    assert.match(result.stdout, /Session saved.*-P /);
+    assert.deepEqual(profiles(home), [profile]);
+    assert.equal(muse(home), provider === 'muse');
   }
-  const connected = path.join(dir, 'gemini');
-  assert.equal(mockLogin(connected, 'chatgpt', 0).status, 0);
-  assert.equal(missing('gemini', profile(connected)), false, 're-login to ChatGPT preserves an explicit Gemini choice');
-  assert.equal(describeError(new Error('Timed out waiting for lock: browser-custom.launch.lock')).code, 'BROWSER_BUSY');
+  const home = path.join(dir, 'muse');
+  const all = mockLogin(home, 'all', 0, 1, 0);
+  assert.equal(all.status, 0, all.stderr);
+  assert.deepEqual([...all.stdout.matchAll(/^Profile: .*[\\/](.+)$/gm)].map((m) => m[1]), ['custom', 'custom-gemini', 'custom-muse']);
+  assert.match(all.stdout, /Skipped Gemini[\s\S]*Session saved/);
+  assert.equal(mockLogin(home, 'all', 1, 1, 1).status, 1, 'nothing was signed in to');
+  assert.equal(muse(home), true, 'and nothing is forgotten either');
+  assert.equal(describeError(new Error('Timed out waiting for lock: browser-custom-gemini.launch.lock')).code, 'BROWSER_BUSY');
 });
 
 test('inspect covers nested controls and excludes regexes and strategy names', () => {

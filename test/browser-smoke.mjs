@@ -112,7 +112,7 @@ function fixture(chatgpt, loading) {
     </script>`;
 }
 
-test('isolated CLI, MCP and studio share a headless browser, follow new conversations and download originals', { timeout: 150_000 }, async () => {
+test('isolated CLI, MCP and studio share a headless browser for each platform, follow new conversations and download originals', { timeout: 150_000 }, async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-browser-'));
   const prelude = path.join(home, 'home.cjs');
   const file = path.join(home, 'selectors.json');
@@ -133,6 +133,8 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
   const guestPages = [];
   /** What the next Gemini pages lack, one entry per page. */
   const loading = [];
+  /** What the browsers have sent to the two sites. Both are on one host: in one profile, each would get both cookies. */
+  const cookies = { '/images': new Set(), '/image': new Set() };
   const server = http.createServer((req, res) => {
     if (req.url.startsWith('/guest/')) {
       guestPages.push(req.url);
@@ -161,6 +163,10 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
       res.end();
       return;
     }
+    if (cookies[req.url]) {
+      cookies[req.url].add(req.headers.cookie);
+      res.setHeader('Set-Cookie', `account=${req.url.slice(1)}; Max-Age=3600`);
+    }
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.end(fixture(req.url === '/images', req.url === '/image' ? loading.shift() : undefined));
   });
@@ -185,14 +191,16 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
     const info = await status();
     assert.match(JSON.parse(await cli('config', '--json')).promptRule, /已关闭.*原话一字不改/);
     assert.equal(info.appHome, path.join(home, '.web-image-bridge'));
-    assert.equal(info.sharedBrowser, 'not running');
+    assert.deepEqual(info.sharedBrowser, { chatgpt: 'never used', gemini: 'never used', muse: 'never used' });
     isolated = true;
     // What the browser would do with a file that nobody takes. Never the real folder of whoever runs this test.
     const stray = path.join(home, 'stray');
-    const preferences = path.join(info.appHome, 'profiles', info.browser.id, 'Default', 'Preferences');
     fs.mkdirSync(stray);
-    fs.mkdirSync(path.dirname(preferences), { recursive: true });
-    fs.writeFileSync(preferences, JSON.stringify({ download: { default_directory: stray }, savefile: { default_directory: stray } }), 'utf-8');
+    for (const profile of [info.profiles.chatgpt, info.profiles.gemini]) {
+      const preferences = path.join(profile, 'Default', 'Preferences');
+      fs.mkdirSync(path.dirname(preferences), { recursive: true });
+      fs.writeFileSync(preferences, JSON.stringify({ download: { default_directory: stray }, savefile: { default_directory: stray } }), 'utf-8');
+    }
     // Both guest pages show the composer before the sign-in link. Use the real
     // bundled login selectors, with all requests confined to loopback.
     const normalConfig = fs.readFileSync(file, 'utf-8');
@@ -218,12 +226,14 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
     }));
     assert.notEqual(results[0], results[1]);
     const running = await status();
-    assert.equal(running.sharedBrowser.visibility, 'headless');
+    const { chatgpt, gemini, muse } = running.sharedBrowser;
+    assert.deepEqual([chatgpt.visibility, gemini.visibility, muse], ['headless', 'headless', 'never used']);
+    assert.equal(new Set([chatgpt.browserPid, gemini.browserPid, chatgpt.profileDir, gemini.profileDir]).size, 4, 'two browsers at the same time');
     assert.deepEqual(running.runningTasks, []);
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [dist('mcp-server')], env }));
     const auth = await client.callTool({ name: 'check_web_image_auth', arguments: {} });
     assert.equal(JSON.parse(auth.content[0].text).allLoggedIn, true);
-    assert.equal((await status()).sharedBrowser.keeperPid, running.sharedBrowser.keeperPid);
+    assert.deepEqual((await status()).sharedBrowser, running.sharedBrowser, 'the same browsers');
     const image = await client.callTool({ name: 'generate_web_image', arguments: { provider: 'chatgpt', prompt: 'quota fixture', return_preview: true } });
     assert.deepEqual(image.structuredContent?.attemptedProviders, ['chatgpt', 'gemini'], image.content[0].text);
     assert.match(image.structuredContent.fallbackReason, /ChatGPT.*1 分钟/);
@@ -262,6 +272,8 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
       const jobs = await studio('update', 'generate', { prompt: 'parallel fixture', provider, count, allowFallback: false, mode: models[1], reasoning: 'high' });
       const batchId = jobs[0].batchId;
       assert.ok(batchId);
+      const refused = await client.callTool({ name: 'update_web_image_studio', arguments: { op: 'logout', params: { provider } } });
+      assert.match(refused.content[0].text, /还有生成任务在运行/);
       let batch;
       do {
         state = await studio('query', 'state', { since: state.rev, waitMs: 5000 });
@@ -309,6 +321,21 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
 
     assert.deepEqual(fs.readdirSync(stray), [], 'every download of the parallel pages was taken');
 
+    // Each site knows its own login only, and signing out of one leaves the other signed in.
+    const sent = () => Object.values(cookies).map((all) => [...all].splice(0));
+    const visit = async () => {
+      Object.values(cookies).forEach((all) => all.clear());
+      await client.callTool({ name: 'check_web_image_auth', arguments: {} });
+      return sent();
+    };
+    assert.deepEqual(sent(), [[undefined, 'account=images'], [undefined, 'account=image']]);
+    await studio('update', 'logout', { provider: 'chatgpt' });
+    do {
+      state = await studio('query', 'state', { since: state.rev, waitMs: 5000 });
+    } while (state.channels[0].busy);
+    assert.deepEqual([state.channels[0].problem, ...state.channels.slice(0, 2).map((c) => c.login)], [undefined, 'logged_out', 'logged_in']);
+    assert.deepEqual(await visit(), [[undefined], ['account=image']]);
+
     // A change in the studio reaches a chat model that is already connected.
     const rule = async () => (await client.listTools()).tools.find((t) => t.name === 'generate_web_image').description.match(/提示词润色：(已..)/)[1];
     assert.equal(await rule(), '已关闭');
@@ -324,7 +351,7 @@ test('isolated CLI, MCP and studio share a headless browser, follow new conversa
     assert.match(JSON.parse(off.content[0].text).summary, /已登录.*已停用生图/);
 
     await client.close();
-    assert.equal((await status()).sharedBrowser, 'not running');
+    assert.deepEqual((await status()).sharedBrowser, { chatgpt: 'not running', gemini: 'not running', muse: 'never used' });
     const service = path.join(home, '.web-image-bridge', 'run', 'studio.json');
     assert.ok(fs.existsSync(service));
     await cli('stop');

@@ -17,7 +17,7 @@ import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/proto
 import type { ServerNotification, ServerRequest } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { stopSharedBrowser } from './browser/broker.js';
-import { closeSharedSession, resolveBrowser, sharedBrowserUsedHere } from './browser/session.js';
+import { browsersUsedHere, closeSharedSessions } from './browser/session.js';
 import { describeError, formatErrorReport } from './errors.js';
 import { PROJECT_ROOT } from './providers/config.js';
 import { ASPECT_RATIO, MAX_REFERENCES, PROVIDERS, VIDEO_RATIOS, VIDEO_SECONDS, type ProviderName } from './providers/types.js';
@@ -70,9 +70,9 @@ server.registerTool(
     title: '检查 ChatGPT / Gemini / Muse 网页登录状态 (check web login)',
     description:
       '检查本机浏览器 Profile 中 ChatGPT、Gemini 与 Muse 网页版的登录状态，返回自动检测到的浏览器（Edge / Chrome / Brave）、Profile 路径、' +
-      '各平台状态（logged_in / logged_out / captcha_required / unknown），以及未登录时可直接在终端执行的修复命令。专用浏览器尚未连接 Gemini 时返回 logged_out，不会沿用 ChatGPT 的 Google 登录。' +
+      '各平台状态（logged_in / logged_out / captcha_required / unknown），以及未登录时可直接在终端执行的修复命令。每个平台使用自己的浏览器 Profile，登录互不影响：登录过 ChatGPT 的 Google 账号不会用于 Gemini。' +
       'Muse 是可选的：没有登录只表示不能生成视频，命令在 videoLogin 里，用户要视频时才需要（用户停用了它的视频渠道时没有这一项）。约 5–15 秒。\n' +
-      'Check login state of the ChatGPT, Gemini and Muse web apps in the local browser profile. Returns the detected browser, profile path, ' +
+      'Check login state of the ChatGPT, Gemini and Muse web apps in their local browser profiles. Returns the detected browser, profile paths, ' +
       'per-provider status and, when needed, a ready-to-run terminal command to fix it.',
     inputSchema: {
       provider: z.enum([...PROVIDERS, 'all'] as const).optional().describe('要检查的平台，默认 "all" / provider to check, default "all"'),
@@ -373,7 +373,7 @@ server.registerTool(
     description:
       '在用户本机的「生图工作室」里执行操作，主要供工作室页面使用。对话中请用 generate_web_image 和 generate_web_video。' +
       '工作台的 generate 接受 count (1–4)、mode (网页模型名称)、reasoning (low/medium/high，ChatGPT 另有 instant/max)；kind="video" 时生成视频，provider 可选 "auto"|"muse"，可加 durationSec (4–30)。' +
-      '仅在用户明确要求退出指定渠道时，使用 op="logout" 和 params {provider: "chatgpt"|"gemini"|"muse"} 退出专用浏览器中的对应账号。退出 Gemini 会退出该专用浏览器里的 Google 账号。' +
+      '仅在用户明确要求退出指定渠道时，使用 op="logout" 和 params {provider: "chatgpt"|"gemini"|"muse"} 退出该渠道专用浏览器中的账号，其他渠道不受影响。' +
       '常用：op="update_images" params {ids, favorite?, addTags?, tags?, name?}；op="delete_images" params {ids, keepFiles?}（文件移到回收站，先征得用户同意）；' +
       'op="save_prompt" params {text, title?, kind?: "video"}；op="save_settings" params {preferredProvider?, allowFallback?, promptPolish?, outputDir?}；op="open" params {target: "studio"|"folder"|"image"|"player", id?}；op="update" 把本程序更新到新版本（只在用户要求更新时使用，完成后提醒用户重启客户端）。\n' +
       "Change the user's local image studio. Use generate_web_image to draw in chat. Only sign out of a channel on explicit request.",
@@ -395,21 +395,18 @@ async function main(): Promise<void> {
 
 let shuttingDown = false;
 /**
- * Close our tabs and disconnect. If this server used the shared browser and no other process
- * is running a task, close the browser too, so a restarted client finds no leftover Edge.
+ * Close our tabs and disconnect. If this server used a shared browser and no other process
+ * is running a task in it, close it too, so a restarted client finds no leftover Edge.
  * (Otherwise the keeper closes it after BROWSER_IDLE_MS.) Bounded so the client never waits long.
  */
 async function shutdown(reason: string, code = 0): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   log.info(`shutting down: ${reason}`);
-  const work = (async () => {
-    await closeSharedSession().catch(() => undefined);
-    if (!sharedBrowserUsedHere()) return;
-    const target = resolveBrowser();
+  const work = closeSharedSessions().then(() => Promise.all(browsersUsedHere().map(async (id) => {
     // The broker rechecks other processes under its launch lock.
-    if (!target.cdpUrl && await stopSharedBrowser(target.id)) log.info('shared browser closed');
-  })().catch((e) => log.warn('leaving browser shutdown to the keeper', e));
+    if (await stopSharedBrowser(id).catch((e) => log.warn(`leaving the shutdown of ${id} to its keeper`, e))) log.info(`shared browser ${id} closed`);
+  })));
   await Promise.race([work, new Promise((r) => setTimeout(r, 8000))]);
   process.exit(code);
 }

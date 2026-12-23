@@ -70,7 +70,7 @@ flowchart LR
 <td valign="top">
 
 **安静，也不碰你的浏览器**<br>
-生成时不弹窗口。密码只在官网页面里输入，用的是一份独立的浏览器资料，只存在本机。
+生成时不弹窗口。密码只在官网页面里输入。每个平台用一份独立的浏览器资料，登录互不影响，只存在本机。
 
 </td>
 </tr>
@@ -91,7 +91,7 @@ cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Gi
 | **1** | 检查环境。没有 Git 或 Node.js 时自动安装，Windows 弹窗询问时选「是」 |
 | **2** | 安装依赖并编译 |
 | **3** | 接入检测到的 Claude 桌面版、Claude Code 和 DeepSeek Harness，给 DeepSeek Harness 装好侧栏插件，在桌面放一个「管理菜单」快捷方式 |
-| **4** | 弹出浏览器，登录 ChatGPT、Gemini、Muse 中的一个或全部。**登录完把浏览器窗口关掉**，安装会自动继续 |
+| **4** | 弹出浏览器，登录 ChatGPT、Gemini、Muse 中的一个或全部，选全部时窗口依次打开。**登录完把浏览器窗口关掉**，安装会自动继续 |
 
 正在运行的客户端要重启才会生效，安装程序会问你要不要现在重启。
 

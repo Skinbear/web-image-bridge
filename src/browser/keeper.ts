@@ -6,8 +6,8 @@
  *   (no Playwright launch flags such as --enable-automation / --no-sandbox), headless by default
  * - keeps an "anchor" about:blank tab so task tabs can be closed freely
  * - publishes run/browser-<id>.json once CDP answers
- * - closes the browser gracefully after BROWSER_IDLE_MS without work (work = a held task lock;
- *   every task runs under one, so tabs left behind by a crashed process never keep it alive)
+ * - closes the browser gracefully after BROWSER_IDLE_MS without work (work = a held lock of a task in this
+ *   browser; every task runs under one, so tabs left behind by a crashed process never keep it alive)
  * - the browser is a NON-detached child, so Windows (libuv job object) kills it together with the
  *   keeper; the keeper itself is detached from CLI/MCP processes and survives their crashes
  */
@@ -22,8 +22,9 @@ import {
 } from './broker.js';
 import { connect, withCdp } from './cdp.js';
 import { pruneDownloads, setDownloadFolder } from './downloads.js';
-import { heldLocks } from './queue.js';
-import { minimizeWindow, noDownloadsPanelArgs, profileDirFor, sameProcessArgs, STEALTH_ARGS } from './session.js';
+import { profileDirFor, programOf } from './profiles.js';
+import { locksOn } from './queue.js';
+import { minimizeWindow, noDownloadsPanelArgs, sameProcessArgs, STEALTH_ARGS } from './session.js';
 import { normalUserAgent, parseVisibility, visibilityArgs, type Visibility } from './visibility.js';
 
 const log = createLogger('keeper');
@@ -34,9 +35,9 @@ const IDLE_MS = idleTimeoutMs();
 // Headless reports "HeadlessChrome/…". The normal UA can only be set by a launch switch if it is
 // to cover every tab and worker, but the version is only certain once the browser runs (the
 // install folder may already hold the next version) — so it is remembered between launches and
-// checked after each one.
+// checked after each one. All platforms use the same program, so it is the same for their browsers.
 
-const uaFile = (id: string) => path.join(RUN_DIR, `user-agent-${id}.txt`);
+const uaFile = (browserId: string) => path.join(RUN_DIR, `user-agent-${programOf(browserId)}.txt`);
 
 function rememberedUserAgent(id: string): string | undefined {
   try {
@@ -80,7 +81,7 @@ async function main(): Promise<void> {
     process.exit(1);
   };
 
-  const profileDir = profileDirFor(target);
+  const profileDir = profileDirFor(target.id);
   const exe = target.executablePath;
   if (!exe) return fail(`Cannot find the executable for ${target.label}; set BROWSER_PATH.`);
   fs.mkdirSync(profileDir, { recursive: true });
@@ -198,7 +199,7 @@ async function keep(
   let failures = 0;
   while (!finished) {
     await sleep(5000);
-    const busy = heldLocks().length > 0;
+    const busy = locksOn(target.id).length > 0;
     if (await cdpAlive(port)) failures = 0;
     else if (++failures >= 3) return finish('DevTools endpoint unreachable');
     // A client of an older version takes the folder away when it is done.

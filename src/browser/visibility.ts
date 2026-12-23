@@ -6,12 +6,10 @@
  *   minimized  a minimized window (taskbar button visible)
  *   visible    a normal window (login, inspect, SHOW_BROWSER=1)
  *
- * One profile can only be open in ONE browser process, so a task that may touch two platforms
- * runs in the most "windowed" mode any of them asks for. This module has no side effects.
+ * Each platform has a browser of its own, and so a mode of its own. This module has no side effects.
  */
-export type Visibility = 'headless' | 'offscreen' | 'minimized' | 'visible';
-
-const RANK: Record<Visibility, number> = { headless: 0, offscreen: 1, minimized: 2, visible: 3 };
+const MODES = ['headless', 'offscreen', 'minimized', 'visible'] as const;
+export type Visibility = typeof MODES[number];
 
 /** Fixed desktop viewport of the background modes. */
 export const VIEWPORT = { width: 1440, height: 900 } as const;
@@ -20,27 +18,22 @@ type Env = Record<string, string | undefined>;
 
 export function parseVisibility(v: string | undefined): Visibility | undefined {
   const s = (v ?? '').trim().toLowerCase();
-  if (Object.hasOwn(RANK, s)) return s as Visibility;
+  const mode = MODES.find((m) => m === s);
+  if (mode) return mode;
   if (['1', 'true', 'yes', 'on', 'show'].includes(s)) return 'visible';
   return undefined;
 }
 
 /** SHOW_BROWSER=1 (debugging) > <PROVIDER>_VISIBILITY > BROWSER_VISIBILITY > SHOW_BROWSER=<mode> > headless. */
-export function visibilityForProvider(provider: string | undefined, env: Env = process.env): Visibility {
+export function visibilityForProvider(provider: string, env: Env = process.env): Visibility {
   const show = parseVisibility(env.SHOW_BROWSER);
   if (show === 'visible') return 'visible';
   return (
-    (provider ? parseVisibility(env[`${provider.toUpperCase()}_VISIBILITY`]) : undefined) ??
+    parseVisibility(env[`${provider.toUpperCase()}_VISIBILITY`]) ??
     parseVisibility(env.BROWSER_VISIBILITY) ??
     show ??
     'headless'
   );
-}
-
-/** Mode for a task that may use any of these platforms: the most windowed one wins. */
-export function visibilityForTask(providers: readonly string[], env: Env = process.env): Visibility {
-  if (!providers.length) return visibilityForProvider(undefined, env);
-  return providers.map((p) => visibilityForProvider(p, env)).reduce((a, b) => (RANK[b] > RANK[a] ? b : a));
 }
 
 /** Can a task that wants `wanted` run in a browser already running as `running`? undefined = any mode is fine. */

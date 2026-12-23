@@ -4,7 +4,7 @@
  * It ends by itself when no page, client or job has used it for a while.
  */
 import fs from 'node:fs';
-import { closeSharedSession } from '../browser/session.js';
+import { closeSharedSessions } from '../browser/session.js';
 import { readJson, writeJsonAtomic } from '../utils/json.js';
 import { createLogger } from '../utils/logger.js';
 import { ERROR_FILE, RUN_FILE, thisBuild, type StudioInfo } from './client.js';
@@ -30,8 +30,8 @@ async function main(): Promise<void> {
     } catch {
       /* already gone */
     }
-    // The keeper closes the shared browser when nobody needs it.
-    const work = service.close().then(closeSharedSession).catch((e) => log.warn('shutdown', e));
+    // The keepers close the shared browsers when nobody needs them.
+    const work = service.close().then(closeSharedSessions).catch((e) => log.warn('shutdown', e));
     await Promise.race([work, new Promise((r) => setTimeout(r, 5000))]);
     process.exit(0);
   }

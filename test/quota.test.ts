@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import type { Page } from 'playwright-core';
 import { describe, it } from 'node:test';
-import { normalUserAgent, satisfies, visibilityArgs, visibilityForProvider, visibilityForTask } from '../src/browser/visibility.js';
+import { normalUserAgent, satisfies, visibilityArgs, visibilityForProvider } from '../src/browser/visibility.js';
 import { selectorsFor } from '../src/providers/config.js';
 import { extractRetryHint, filterQuotaHits, QuotaWatcher, retryHintFromHttp, type QuotaTextHit } from '../src/providers/quota.js';
 import { createLogger } from '../src/utils/logger.js';
@@ -137,9 +137,8 @@ describe('browser visibility', () => {
     assert.equal(visibilityForProvider('chatgpt', { SHOW_BROWSER: '0' }), 'headless');
     assert.equal(visibilityForProvider('gemini', { BROWSER_VISIBILITY: 'offscreen' }), 'offscreen');
     const env = { CHATGPT_VISIBILITY: 'offscreen' };
-    assert.equal(visibilityForProvider('gemini', env), 'headless');
-    assert.equal(visibilityForTask(['gemini'], env), 'headless');
-    assert.equal(visibilityForTask(['chatgpt', 'gemini'], env), 'offscreen', 'one browser serves both');
+    assert.equal(visibilityForProvider('chatgpt', env), 'offscreen');
+    assert.equal(visibilityForProvider('gemini', env), 'headless', 'it has a browser of its own');
     assert.equal(visibilityForProvider('chatgpt', { ...env, SHOW_BROWSER: '1' }), 'visible');
   });
 

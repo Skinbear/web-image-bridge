@@ -11,6 +11,7 @@ const picture = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://w
 async function exercise(page) {
   const errors = [];
   const writes = [];
+  const checks = [];
   /** 0: large pictures arrive. Otherwise they fail, and this counts the calls from 1. */
   let brokenViews = 0;
   const state = {
@@ -28,6 +29,10 @@ async function exercise(page) {
       if (op === 'list_images' && params.ids) return { items: params.ids.map((id) => state.images[id]).reverse() };
       if (op === 'list_images') return { items: [], total: 0, tags: [] };
       if (op === 'check_update') return state.update;
+      if (op === 'check_login') {
+        checks.push(params.provider);
+        return state.channels;
+      }
       if (op === 'list_models') return params.provider === 'gemini' ? ['Neon', 'Fixture'] : ['instant', 'thinking'];
       if (op === 'images') {
         if (params.size === 'view' && brokenViews) {
@@ -70,7 +75,7 @@ async function exercise(page) {
         return null;
       }
       if (op === 'logout') {
-        Object.assign(state.channels.find((c) => c.id === params.provider), { login: 'logged_out', needsConnection: true });
+        Object.assign(state.channels.find((c) => c.id === params.provider), { login: 'logged_out', needsConnection: params.provider === 'muse' || undefined });
         return null;
       }
     }
@@ -216,15 +221,34 @@ async function exercise(page) {
   await logout.waitFor({ state: 'detached' });
   assert.deepEqual(writes.at(-1), { op: 'logout', params: { provider: 'gemini' } });
   const geminiCard = page.locator('.channel').filter({ hasText: 'Gemini' });
-  await geminiCard.getByText('未连接').waitFor();
+  await geminiCard.getByText('未登录').waitFor();
   await geminiCard.getByRole('button', { name: '登录', exact: true }).waitFor();
-  assert.equal(await geminiCard.getByRole('button', { name: '检查状态' }).count(), 0);
+  // Every card has the same words and buttons, whether somebody is signed in or not.
+  assert.equal(await page.getByText('未连接').count(), 0);
+  const checkOf = (name) => page.locator('.channel').filter({ hasText: name }).first().getByRole('button', { name: '检查状态' });
+  assert.equal(await page.locator('.channel').getByRole('button', { name: '检查状态' }).count(), await page.locator('.channel').count());
+  for (const name of ['ChatGPT', 'Gemini', 'Muse']) await checkOf(name).click();
+  assert.deepEqual(checks, ['chatgpt', 'gemini', 'muse']);
+  // Each channel has a browser of its own: the others can be used while the window of one is open.
+  const gemini = state.channels.find((c) => c.id === 'gemini');
+  const signingIn = (busy) => {
+    gemini.busy = busy;
+    state.rev = String(+state.rev + 1);
+  };
+  signingIn('login');
+  await geminiCard.getByText('请在弹出的浏览器窗口里登录').waitFor();
+  assert.equal(await checkOf('Gemini').isDisabled(), true);
+  const chatgptCard = page.locator('.channel').filter({ hasText: 'ChatGPT' }).first();
+  assert.deepEqual(await chatgptCard.getByRole('button').evaluateAll((all) => all.map((b) => b.disabled)), [false, false, false]);
+  await shot('signing-in');
+  signingIn(undefined);
+  await geminiCard.getByText('未登录').waitFor();
   for (const width of [400, 700]) {
     await page.setViewportSize({ width, height: 840 });
     for (const colorScheme of ['light', 'dark']) {
       await page.emulateMedia({ colorScheme });
       assert.ok(await geminiCard.evaluate((el) => el.scrollWidth <= el.clientWidth));
-      await shot(`disconnected-${width}-${colorScheme}`);
+      await shot(`signed-out-${width}-${colorScheme}`);
     }
   }
   await page.setViewportSize({ width: 1280, height: 840 });
@@ -323,7 +347,7 @@ async function exercise(page) {
   await button('视频工作台').click();
   await form.getByText('Muse 还没有登录，请先登录 example.invalid 的账号。').waitFor();
   const choices = () => provider.locator('option').allInnerTexts();
-  assert.deepEqual(await choices(), ['自动选择（仅用 Muse）', 'Muse（未连接）'], 'only channels that make videos');
+  assert.deepEqual(await choices(), ['自动选择（仅用 Muse）', 'Muse（未登录）'], 'only channels that make videos');
   assert.equal(await button('请先登录 Muse').isDisabled(), true);
   assert.deepEqual([await page.locator('#wib-prompt').inputValue(), await references.count(), await history.count()], ['', 0, 0], 'nothing of the pictures is here');
   assert.equal(await page.locator('.model-picker, .ground, .thirds').count(), 0, 'nor their choices and tools');
@@ -497,7 +521,7 @@ test('Claude studio workbench, batch progress, detail and logout with fixture ch
     const target = resolveBrowser();
     try {
       await runExclusive('studio-ui', async () => {
-        const session = await openSession({ visibility: 'headless', heldKeys: ['studio-ui'] });
+        const session = await openSession({ provider: 'chatgpt', visibility: 'headless', heldKeys: ['studio-ui'] });
         try {
           await exercise(await session.newPage());
         } finally {

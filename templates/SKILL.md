@@ -102,7 +102,7 @@ description: 用用户自己登录的 ChatGPT / Gemini / Muse 网页版生成或
 - 完成后把结果里的 `markdown` **原样**放进回复，图片就会直接显示；再写上保存的绝对路径（以及尺寸）。不要自己拼图片地址：盘符前加 `/`（`/D:/…`）或用反斜杠都会显示「图片无法预览」。
 - 只有客户端显示不了本地图片时才用 `return_preview: true`。
 - 调用前不必每次 `check_web_image_auth`；只在第一次使用、或上次报登录相关错误后检查。
-- 用户用 Google 登录 ChatGPT 时，专用浏览器不会据此连接 Gemini。0.5.6 起首次使用 Gemini（包括从旧版升级后）需要用户在工作室点 Gemini 的「登录」或执行 `login -P gemini`。未连接时返回 `logged_out`。Muse 是可选的，没有登录不影响生图，不要主动要求用户登录它。
+- 每个平台使用自己的专用浏览器，登录互不影响：用 Google 登录 ChatGPT 不等于登录了 Gemini。从 0.9 或更早的版本升级后，之前登录过的 Gemini 和 Muse 需要用户重新登录一次，在工作室点「登录」或执行 `login -P gemini`。Muse 是可选的，没有登录不影响生图，不要主动要求用户登录它。
 
 ## 5. 生成视频
 
@@ -163,7 +163,7 @@ description: 用用户自己登录的 ChatGPT / Gemini / Muse 网页版生成或
 | 「有没有新版本」「更新生图工具」 | 先用 `query_web_image_studio`：`op: "check_update"`。有新版本且用户要更新时，用 `update_web_image_studio`：`op: "update"`，再用 `op: "state"` 看 `update` 里的进度（`step` 进行中、`done` 完成、`failed` 失败原因）。完成后提醒用户重启客户端 |
 | 「以后默认用 Gemini」「关掉润色」 | `update_web_image_studio`：`op: "save_settings"`，`params: {"preferredProvider": "gemini"}` 或 `{"promptPolish": false}` |
 | 「查看 Gemini 可用模型」 | 调用 `query_web_image_studio`，传 `op: "list_models"` 和 `params: {"provider": "gemini"}`。Muse 没有可选的模型 |
-| 「退出工作室的 ChatGPT 登录」 | 仅在明确要求退出指定渠道时调用 `update_web_image_studio`，传 `op: "logout"` 和 `params: {"provider": "chatgpt"}`。退出 Gemini 会同时退出工作室专用浏览器里的 Google 账号 |
+| 「退出工作室的 ChatGPT 登录」 | 仅在明确要求退出指定渠道时调用 `update_web_image_studio`，传 `op: "logout"` 和 `params: {"provider": "chatgpt"}`。只退出这个渠道，其他渠道保持登录 |
 | 「把生图工作室放到侧栏」「更新侧栏里的生图工作室」 | Claude 桌面版：按下面的步骤做。DeepSeek Harness：请用户在安装菜单里选「接入 AI 客户端」 |
 
 删除图片或视频（`delete_images`）会把文件移到回收站，必须先征得用户同意。

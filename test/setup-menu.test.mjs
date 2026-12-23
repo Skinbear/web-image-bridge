@@ -99,6 +99,18 @@ test('setup: after a single-platform login only that platform is probed and disp
   }
 });
 
+test('setup: with all platforms, one that the user skips is no failure', (t) => {
+  const { root, run } = fixture(t, true);
+  const cli = path.join(root, 'dist', 'cli.js');
+  fs.writeFileSync(cli, fs.readFileSync(cli, 'utf-8').replace("gemini: 'logged_in'", "gemini: 'logged_out'"), 'utf-8');
+  const all = run('login', '--login', 'all');
+  assert.equal(all.status, 0, all.stderr + all.stdout);
+  assert.match(all.stdout, /依次打开[\s\S]*登录成功[\s\S]*Gemini 还没有登录，需要时/);
+  const one = run('login', '--login', 'gemini');
+  assert.equal(one.status, 1);
+  assert.match(one.stdout + one.stderr, /Gemini 还没有登录成功/);
+});
+
 test('setup: a login to Muse becomes the first choice for pictures only when it is the first login of all', (t) => {
   const { root, home, run } = fixture(t, true);
   const saved = () => fs.readFileSync(path.join(root, 'commands.log'), 'utf-8').trim().split('\n').map((line) => JSON.parse(line)).filter(([name]) => name === 'config').map((c) => c.at(-1));

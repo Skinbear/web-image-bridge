@@ -10,20 +10,20 @@
  *   config  [--provider auto|chatgpt|gemini|muse] [--polish on|off]   show / change saved settings
  *   studio                       open the studio page (library, workbenches, settings) in the browser
  *   inspect --provider chatgpt|gemini|muse [--url URL]
- *   stop                         close the shared browser and the studio service
+ *   stop                         close the shared browsers and the studio service
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { displayEndpoint, launchNativeForLogin, openSession, profileDirFor, readDefaultBrowserProgId, resolveBrowser } from './browser/session.js';
+import { browserFor, displayEndpoint, launchNativeForLogin, openSession, readDefaultBrowserProgId, resolveBrowser, type BrowserTarget } from './browser/session.js';
 import { visibilityForProvider } from './browser/visibility.js';
-import { liveRunInfo, stopSharedBrowser, withLoginWindow } from './browser/broker.js';
-import { setConnection } from './browser/connections.js';
-import { heldLocks, lockKeyFor, runExclusive } from './browser/queue.js';
+import { runningBrowsers, stopSharedBrowser, withLoginWindow } from './browser/broker.js';
+import { browserIdFor, profileDirFor, setConnection } from './browser/profiles.js';
+import { heldLocks, lockKeyFor, previewsOf, runExclusive } from './browser/queue.js';
 import { anyVisible, simplifiedDom } from './providers/base.js';
 import { selectorGroups, selectorsFor, type ProviderConfig } from './providers/config.js';
-import { isProviderName, PROVIDERS, VIDEO_SECONDS, type MediaKind, type ProviderName } from './providers/types.js';
-import { PROVIDER_CHOICES, providerOrder, type ProviderChoice } from './providers/router.js';
+import { isProviderName, PROVIDER_LABEL, PROVIDERS, VIDEO_SECONDS, type MediaKind, type ProviderName } from './providers/types.js';
+import { DEFAULT_ORDER, PROVIDER_CHOICES, providerOrder, type ProviderChoice } from './providers/router.js';
 import { checkLogin, generate, quotaCooldowns, routingEnv } from './runner.js';
 import { cliCommand, describeError, formatErrorReport } from './errors.js';
 import { callStudio, stopStudio } from './studio/client.js';
@@ -35,7 +35,7 @@ const ONE = PROVIDER_CHOICES.slice(1).join('|');
 const HELP = `web-image-bridge — make images with ChatGPT / Gemini / Muse and videos with Muse, in your logged-in browser
 
 Usage:
-  web-image-bridge login   [-P ${ONE}|all]   Open a visible browser to sign in; close the window when done
+  web-image-bridge login   [-P ${ONE}|all]   Open a visible browser to sign in; close the window when done (all: one after another)
   web-image-bridge status  [--check] [-P ${ONE}|all]   Show browser/profile info; --check probes the selected platforms
   web-image-bridge gen     -p "prompt" [options]                Make an image
       -P, --provider NAME    ${PROVIDER_CHOICES.join('|')} (auto uses saved order, ChatGPT first by default; switches to another
@@ -61,12 +61,12 @@ Usage:
   web-image-bridge studio                                       Open the studio in the browser: library, image and video workbench, settings
   web-image-bridge config  [-P ${PROVIDER_CHOICES.join('|')}] [--polish on|off]   Show or change the saved defaults
   web-image-bridge inspect -P ${ONE} [--url URL]       Dump screenshot + simplified DOM + selector hits
-  web-image-bridge stop                                         Close the shared browser and the studio service now (interrupts running tasks)
+  web-image-bridge stop                                         Close the shared browsers and the studio service now (interrupts running tasks)
 
-All commands share ONE browser (started on demand, closed after BROWSER_IDLE_MS idle), so several
+Each platform has a browser of its own (started on demand, closed after BROWSER_IDLE_MS idle) with its own
+sign-in: a Google account used for ChatGPT does not sign in to Gemini. All commands share these browsers, so several
 "gen" commands can run at once: different providers run in parallel, the same provider queues.
-Use "login -P gemini" or "login -P all" once to connect Gemini, including after upgrading from 0.5.5.
-Signing in to ChatGPT with Google alone does not connect Gemini.
+Up to 0.9.0 all platforms shared the browser that is ChatGPT's now: sign in to Gemini and Muse once after the upgrade.
 
 The browser runs headless (no window). BROWSER_VISIBILITY / CHATGPT_VISIBILITY / GEMINI_VISIBILITY / MUSE_VISIBILITY =
 headless|offscreen|minimized|visible change that; SHOW_BROWSER=1 shows it for debugging.
@@ -90,32 +90,51 @@ function fail(msg: string): never {
   process.exit(2);
 }
 
-async function cmdLogin(argv: string[]): Promise<void> {
-  const { values } = parseArgs({ args: argv, options: { provider: { type: 'string', short: 'P' } }, allowPositionals: false });
-  const providers = parseProviders(values.provider ?? 'all', true);
-  const urls = providers.map((p) => selectorsFor(p).url);
-  const target = resolveBrowser();
-  if (target.cdpUrl) throw new Error('BROWSER_CDP_URL is set: sign in directly in that browser instead of using "login".');
-  await withLoginWindow(target.id, async (stopped) => {
+/** The sign-in window of one platform. false: it was closed at once, or did not open. */
+async function signIn(provider: ProviderName, program: BrowserTarget): Promise<boolean> {
+  const target = browserFor(provider, program);
+  const { url } = selectorsFor(provider);
+  // Pictures may be scaled in this browser: that takes seconds. No other task in it is ever interrupted.
+  const key = previewsOf(provider);
+  return runExclusive(key, () => withLoginWindow(target.id, async (stopped) => {
     if (stopped) out('Closed the idle shared browser.');
     const started = Date.now();
-    const { profileDir, exited } = await launchNativeForLogin(urls, target);
-    out(`Browser: ${target.label}`);
+    const { profileDir, exited } = await launchNativeForLogin(url, target);
     out(`Profile: ${profileDir}`);
-    out('\nSign in to each opened tab. When you are done, CLOSE THE BROWSER WINDOW (all windows) to save the session.');
-    if (providers.length > 1) out('Muse makes videos, and images as a third platform. Leave its tab as it is if you do not need it.');
+    out(`\nSign in to ${PROVIDER_LABEL[provider]}. When you are done, CLOSE THE BROWSER WINDOW (all windows) to save the session.`);
     const code = await exited;
-    if (code !== 0 || Date.now() - started < 4000) {
-      out(
-        '\nWarning: the browser exited early or with an error. The profile may already be open in another web-image-bridge browser\n' +
-          '(previous login window, or the shared browser). Run "web-image-bridge stop", close leftover windows, and retry.',
-      );
-      process.exitCode = 1;
-      return;
+    if (code !== 0 || Date.now() - started < 4000) return false;
+    setConnection(provider, profileDir, url, true);
+    return true;
+  }, [key]));
+}
+
+async function cmdLogin(argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, options: { provider: { type: 'string', short: 'P' } }, allowPositionals: false });
+  const asked = parseProviders(values.provider ?? 'all', true);
+  const program = resolveBrowser();
+  if (program.cdpUrl) throw new Error('BROWSER_CDP_URL is set: sign in directly in that browser instead of using "login".');
+  out(`Browser: ${program.label}`);
+  const several = asked.length > 1;
+  if (several) out('Each platform has a window of its own: close one to go on to the next, at once if you do not need it.\nMuse makes videos, and images as a third platform.');
+  let saved = 0;
+  for (const provider of DEFAULT_ORDER.filter((p) => asked.includes(p))) {
+    if (several) out(`\n--- ${PROVIDER_LABEL[provider]} ---`);
+    try {
+      if (await signIn(provider, program)) saved++;
+      else if (several) out(`Skipped ${PROVIDER_LABEL[provider]}: its window was closed at once.`);
+    } catch (e) {
+      if (!several) throw e;
+      // For example a task that still works in this browser. The other platforms can be signed in to.
+      process.stderr.write(`\n${formatErrorReport(describeError(e, provider))}\n`);
     }
-    providers.forEach((p, i) => setConnection(p, profileDir, urls[i], true));
-    out(`Session saved. Verify with: ${cliCommand('status --check' + (providers.length === 1 ? ' -P ' + providers[0] : ''))}`);
-  });
+  }
+  if (saved) return out(`\nSession saved. Verify with: ${cliCommand('status --check' + (several ? '' : ' -P ' + asked[0]))}`);
+  out(
+    '\nWarning: the browser exited early or with an error. The profile may already be open in another web-image-bridge browser\n' +
+      '(previous login window, or the shared browser). Run "web-image-bridge stop", close leftover windows, and retry.',
+  );
+  process.exitCode = 1;
 }
 
 async function cmdStatus(argv: string[]): Promise<void> {
@@ -123,18 +142,24 @@ async function cmdStatus(argv: string[]): Promise<void> {
     check: { type: 'boolean' }, json: { type: 'boolean' }, provider: { type: 'string', short: 'P' },
   } });
   const providers = parseProviders(values.provider, true);
-  const target = resolveBrowser();
+  const program = resolveBrowser();
+  const idOf = (p: ProviderName) => browserIdFor(program.id, p);
+  const each = <T>(value: (p: ProviderName) => T) => Object.fromEntries(DEFAULT_ORDER.map((p) => [p, value(p)]));
+  const running = async () => {
+    if (program.cdpUrl) return '(BROWSER_CDP_URL)';
+    const live = new Map((await runningBrowsers()).map((info) => [info.browserId, info]));
+    return each((p) => live.get(idOf(p)) ?? (fs.existsSync(profileDirFor(idOf(p))) ? 'not running' : 'never used'));
+  };
   const saved = readSettings();
   const videos = providerOrder(routingEnv(saved), 'video');
   const info: Record<string, unknown> = {
     node: process.version,
     defaultBrowserProgId: readDefaultBrowserProgId() ?? null,
-    browser: target.cdpUrl ? { ...target, cdpUrl: displayEndpoint(target.cdpUrl) } : target,
-    profileDir: target.cdpUrl ? null : profileDirFor(target),
-    profileExists: target.cdpUrl ? null : fs.existsSync(profileDirFor(target)),
+    browser: program.cdpUrl ? { ...program, cdpUrl: displayEndpoint(program.cdpUrl) } : program,
+    profiles: program.cdpUrl ? null : each((p) => profileDirFor(idOf(p))),
     proxy: process.env.PROXY_SERVER ? displayEndpoint(process.env.PROXY_SERVER) : '(system)',
-    sharedBrowser: target.cdpUrl ? '(BROWSER_CDP_URL)' : ((await liveRunInfo(target.id)) ?? 'not running'),
-    visibility: Object.fromEntries(PROVIDERS.map((p) => [p, visibilityForProvider(p)])),
+    sharedBrowser: await running(),
+    visibility: each((p) => visibilityForProvider(p)),
     providerOrder: providerOrder(routingEnv(saved)),
     videoProviders: videos,
     promptPolish: polishSetting(process.env, saved) ?? false,
@@ -153,7 +178,7 @@ async function cmdStatus(argv: string[]): Promise<void> {
     const fix = broken.filter((p) => !optional.includes(p));
     if (fix.length) info.fix = fix.map((p) => cliCommand(`login -P ${p}`)).join('  |  ');
     if (optional.some((p) => videos.includes(p as ProviderName))) info.forVideos = cliCommand('login -P muse');
-    if (!target.cdpUrl) info.sharedBrowser = (await liveRunInfo(target.id)) ?? 'not running';
+    info.sharedBrowser = await running();
   }
   if (values.json) return out(JSON.stringify(info, null, 2));
   for (const [k, v] of Object.entries(info)) out(`${k.padEnd(22)} ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`);
@@ -239,7 +264,7 @@ async function cmdInspect(argv: string[]): Promise<void> {
 }
 
 async function inspectLocked(name: ProviderName, cfg: ProviderConfig, key: string, url?: string): Promise<void> {
-  const session = await openSession({ visibility: 'visible', heldKeys: [key] });
+  const session = await openSession({ provider: name, visibility: 'visible', heldKeys: [key] });
   try {
     const page = await session.newPage();
     await page.goto(url || cfg.url, { waitUntil: 'domcontentloaded' });
@@ -299,13 +324,13 @@ async function main(): Promise<void> {
     case 'stop': {
       if (rest.length) fail('stop accepts no arguments');
       if (await stopStudio(true)) out('Studio service stopped.');
-      const t = resolveBrowser();
-      if (t.cdpUrl) return out('BROWSER_CDP_URL is set: that browser is yours, not stopped.');
-      const running = await liveRunInfo(t.id);
-      if (!running) return out('Shared browser is not running.');
+      if (process.env.BROWSER_CDP_URL) out('BROWSER_CDP_URL is set: that browser is yours, not stopped.');
+      const browsers = await runningBrowsers();
+      if (!browsers.length) return out('No shared browser is running.');
       const busy = heldLocks();
       if (busy.length) out(`Note: interrupting running tasks: ${busy.map((b) => `${b.key} (pid ${b.pid})`).join(', ')}`);
-      return out((await stopSharedBrowser(t.id, { force: true })) ? 'Shared browser stopped.' : 'Shared browser is not running.');
+      await Promise.all(browsers.map((b) => stopSharedBrowser(b.browserId, { force: true })));
+      return out(`Shared browser stopped: ${browsers.map((b) => b.browserId).join(', ')}.`);
     }
     case undefined:
     case '-h':

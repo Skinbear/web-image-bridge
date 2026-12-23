@@ -246,7 +246,6 @@ function Generation({ kind, jobs, thirds }: { kind: Kind; jobs: Job[]; thirds: b
 function Failure({ kind, job }: { kind: Kind; job: Job }) {
   const app = useReady();
   const { error } = job;
-  const busy = app.state.channels.some((c) => c.busy);
   const { provider = 'auto' } = job.request;
   const enabled = app.state.channels.some((c) => c.on[kind] && (provider === 'auto' || c.id === provider));
   // Only pictures may go on with another channel, and those do without Muse until the user has signed in to it.
@@ -260,7 +259,7 @@ function Failure({ kind, job }: { kind: Kind; job: Job }) {
       {error && hints(error.recovery).map((r) => <p class="note" key={r}>{r}</p>)}
       <p class="quote">{job.request.prompt}</p>
       <div class="row">
-        {signIn.map((c) => <Button key={c.id} icon="login" look="primary" disabled={busy} busy={c.busy === 'login'} onClick={() => app.login(c.id)}>{c.login === 'captcha_required' ? `去 ${c.label} 完成验证` : `登录 ${c.label}`}</Button>)}
+        {signIn.map((c) => <Button key={c.id} icon="login" look="primary" disabled={!!c.busy} busy={c.busy === 'login'} onClick={() => app.login(c.id)}>{c.login === 'captcha_required' ? `去 ${c.label} 完成验证` : `登录 ${c.label}`}</Button>)}
         {enabled && <Button icon="again" onClick={() => app.generate(job.request)}>再试一次</Button>}
         <Button icon="edit" onClick={() => app.reuse(job.request)}>修改后再试</Button>
       </div>
@@ -354,7 +353,6 @@ function Welcome({ kind }: { kind: Kind }) {
   const channels = state.channels.filter((c) => c.on[kind]);
   const only = channels.length === 1 ? channels[0] : undefined;
   const ready = channels.some((c) => c.login === 'logged_in');
-  const busy = state.channels.some((c) => c.busy);
   const checking = channels.some((c) => c.busy === 'checking');
   if (!channels.length) {
     return (
@@ -382,9 +380,9 @@ function Welcome({ kind }: { kind: Kind }) {
     <Empty icon={icon} title={`先登录${only ? ` ${only.label}` : '一个渠道'}`}>
       <p>{NOUN[kind]}由你自己的{only ? ` ${siteName(only)} ` : ''}网页账号生成。登录一次就会记住。</p>
       <div class="row">
-        {channels.map((c) => <Button key={c.id} icon="login" busy={c.busy === 'login'} disabled={busy} onClick={() => login(c.id)}>登录 {c.label}</Button>)}
+        {channels.map((c) => <Button key={c.id} icon="login" busy={c.busy === 'login'} disabled={!!c.busy} onClick={() => login(c.id)}>登录 {c.label}</Button>)}
       </div>
-      {channels.some((c) => !c.needsConnection) && <Button look="plain" busy={checking} disabled={busy} onClick={() => run('check_login', only ? { provider: only.id } : {})}>{checking ? '正在检查登录状态…' : '以前登录过？检查登录状态'}</Button>}
+      {channels.some((c) => !c.needsConnection) && <Button look="plain" busy={checking} disabled={channels.every((c) => c.busy)} onClick={() => run('check_login', only ? { provider: only.id } : {})}>{checking ? '正在检查登录状态…' : '以前登录过？检查登录状态'}</Button>}
     </Empty>
   );
 }

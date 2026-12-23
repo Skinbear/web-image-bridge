@@ -14,11 +14,12 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-browser-'));
 const originalHome = os.homedir;
 os.homedir = () => home;
 const { withFileLock } = await import('../src/utils/file-lock.js');
-const { heldLocks, loginLocks, runExclusive, runExclusiveAll, runGeneration } = await import('../src/browser/queue.js');
+const { heldLocks, locksOn, loginLocks, runExclusive, runExclusiveAll, runGeneration } = await import('../src/browser/queue.js');
 const { armDownload, DOWNLOAD_DIR, folderIsKept, pruneDownloads } = await import('../src/browser/downloads.js');
-const { acquireSharedSession, releaseSharedSession, closeSharedSession, noDownloadsPanelArgs, profileDirFor, resolveBrowser, sameProcessArgs } = await import('../src/browser/session.js');
+const { browserIdFor, platformOf, profileDirFor, programOf } = await import('../src/browser/profiles.js');
+const { acquireSharedSession, releaseSharedSession, closeSharedSessions, browserFor, noDownloadsPanelArgs, resolveBrowser, sameProcessArgs } = await import('../src/browser/session.js');
 const {
-  ensureSharedBrowser, readRunInfo, writeRunInfo, liveRunInfo, stopSharedBrowser, unpublishIfIdle, withLaunchLock, withLoginWindow, RUN_DIR,
+  ensureSharedBrowser, readRunInfo, runningBrowsers, writeRunInfo, liveRunInfo, stopSharedBrowser, unpublishIfIdle, withLaunchLock, withLoginWindow, RUN_DIR,
 } = await import('../src/browser/broker.js');
 os.homedir = originalHome;
 assert.equal(RUN_DIR, path.join(home, '.web-image-bridge', 'run'));
@@ -40,11 +41,38 @@ test('an unsupported channel cannot silently resolve to a stable browser', (t) =
 test('Edge stays in the process that was started, for a login as well as for the shared browser', () => {
   const skip = ['--edge-skip-compat-layer-relaunch'];
   assert.deepEqual(sameProcessArgs({ id: 'msedge', label: 'Edge' }), skip);
+  assert.deepEqual(sameProcessArgs({ id: 'msedge-gemini', label: 'Edge' }), skip);
   assert.deepEqual(sameProcessArgs({ id: 'custom', label: 'Edge', executablePath: path.join('x', 'MSEdge.exe') }), skip);
   assert.deepEqual(sameProcessArgs({ id: 'chrome', label: 'Chrome', executablePath: path.join('x', 'chrome.exe') }), []);
   // Its downloads panel is a page that never answers in the windows of other tasks. Nobody else has one.
   assert.deepEqual(noDownloadsPanelArgs({ id: 'msedge', label: 'Edge' }), ['--disable-features=msDownloadsHub']);
   assert.deepEqual(noDownloadsPanelArgs({ id: 'chrome', label: 'Chrome' }), []);
+});
+
+test('each platform has a browser of its own: the same program on another profile', (t) => {
+  const ids = (['chatgpt', 'gemini', 'muse'] as const).map((p) => browserIdFor('msedge', p));
+  // ChatGPT keeps the profile that all shared up to 0.9, with its login.
+  assert.deepEqual(ids, ['msedge', 'msedge-gemini', 'msedge-muse']);
+  assert.deepEqual(ids.map(platformOf), ['chatgpt', 'gemini', 'muse']);
+  assert.deepEqual(ids.map(programOf), ['msedge', 'msedge', 'msedge']);
+  assert.equal(new Set(ids.map(profileDirFor)).size, 3);
+  const env = process.env;
+  t.after(() => { process.env = env; });
+  process.env = { ...env, BROWSER_CDP_URL: '', BROWSER_PATH: process.execPath };
+  assert.deepEqual(browserFor('gemini'), { ...resolveBrowser(), id: 'custom-gemini' });
+  process.env.BROWSER_CDP_URL = 'http://cdp.invalid';
+  assert.deepEqual(browserFor('gemini'), resolveBrowser(), 'the browser of the user is one for all');
+});
+
+test('a task keeps only the browser of its platform busy', async () => {
+  const busy = () => ['msedge', 'msedge-gemini', 'msedge-muse'].map((id) => locksOn(id).map((l) => l.key));
+  await runExclusiveAll(['gemini', 'muse-video', 'chatgpt-preview'], async () => {
+    assert.deepEqual(busy(), [['chatgpt-preview'], ['gemini'], ['muse-video']]);
+  });
+  // WIB_SERIAL, and the tasks of a version up to 0.9 that still runs: they do not tell where they work.
+  for (const key of ['all-providers', 'task-12-3', 'preview']) {
+    await runExclusive(key, async () => assert.deepEqual(busy(), [[key], [key], [key]]));
+  }
 });
 
 test('one provider queues in order even after failure, other providers can run concurrently', async () => {
@@ -156,35 +184,38 @@ test('a native login reserves even an unused profile and releases it on failure'
   assert.equal(await withLoginWindow('login', async (stopped) => stopped), false);
 });
 
-test('login holds the launch lock across idle browser shutdown and the whole window lifetime', async (t) => {
-  const target = { id: 'idle', label: 'Test' };
-  const info = {
-    browserId: target.id, keeperPid: 123, browserPid: 456, port: 1234,
-    profileDir: profileDirFor(target), visibility: 'headless', startedAt: new Date().toISOString(),
+test('login holds the launch lock across idle browser shutdown and the whole window lifetime, while another platform works', async (t) => {
+  const running = (browserId: string, port: number) => {
+    const info = { browserId, keeperPid: 123, browserPid: port, port, profileDir: profileDirFor(browserId), visibility: 'headless', startedAt: new Date().toISOString() };
+    fs.mkdirSync(info.profileDir, { recursive: true });
+    fs.writeFileSync(path.join(info.profileDir, 'DevToolsActivePort'), `${port}\n/devtools/browser/ours`, 'utf-8');
+    writeRunInfo(info);
+    return info;
   };
-  fs.mkdirSync(info.profileDir, { recursive: true });
-  fs.writeFileSync(path.join(info.profileDir, 'DevToolsActivePort'), '1234\n/devtools/browser/ours', 'utf-8');
-  writeRunInfo(info);
+  const neighbor = running('idle', 1233);
+  const info = running('idle-gemini', 1234);
+  const target = { id: info.browserId };
   const commands: string[] = [];
-  const file = path.join(RUN_DIR, 'browser-idle.launch.lock');
+  const file = path.join(RUN_DIR, 'browser-idle-gemini.launch.lock');
   t.mock.method(process, 'kill', (pid: number, signal: number) => {
     assert.equal(signal, 0);
     if (pid === info.browserPid && commands.length) throw new Error('browser exited');
     return true;
   });
-  t.mock.method(globalThis, 'fetch', async () =>
-    Response.json({ webSocketDebuggerUrl: 'ws://127.0.0.1:1234/devtools/browser/ours' }));
-  t.mock.method(chromium, 'connectOverCDP', async () => ({
-    newBrowserCDPSession: async () => ({ send: async (command: string) => commands.push(command) }),
-    async close() {},
-  }));
-  const result = await withLoginWindow(target.id, async (stopped) => {
+  t.mock.method(globalThis, 'fetch', async (url: string) =>
+    Response.json({ webSocketDebuggerUrl: `ws://${new URL(url).host}/devtools/browser/ours` }));
+  t.mock.method(chromium, 'connectOverCDP', async (url: string) => {
+    assert.equal(url, 'http://127.0.0.1:1234', 'the other browser is left alone');
+    return { newBrowserCDPSession: async () => ({ send: async (command: string) => commands.push(command) }), async close() {} };
+  });
+  const result = await runExclusive('chatgpt', () => withLoginWindow(target.id, async (stopped) => {
     assert.equal(stopped, true);
     assert.deepEqual(commands, ['Browser.close']);
     assert.equal(readRunInfo(target.id), null);
+    assert.deepEqual(await runningBrowsers(), [neighbor]);
     await assert.rejects(withFileLock(file, async () => assert.fail('keeper restarted during login'), 20), /Timed out/);
     return 'closed';
-  });
+  }));
   assert.equal(result, 'closed');
   assert.equal(fs.existsSync(file), false);
 });
@@ -193,7 +224,7 @@ test('shutdown rechecks task ownership and rejects a stale port reused by anothe
   const target = { id: 'test', label: 'Test' };
   const info = {
     browserId: target.id, keeperPid: 123, browserPid: 456, port: 1234,
-    profileDir: profileDirFor(target), visibility: 'visible', startedAt: new Date().toISOString(),
+    profileDir: profileDirFor(target.id), visibility: 'visible', startedAt: new Date().toISOString(),
   };
   fs.mkdirSync(info.profileDir, { recursive: true });
   fs.writeFileSync(path.join(info.profileDir, 'DevToolsActivePort'), '1234\n/devtools/browser/ours', 'utf-8');
@@ -327,10 +358,10 @@ test('releasing a disconnected MCP session cannot close a replacement still in u
     });
   });
   try {
-    const old = await acquireSharedSession();
+    const old = await acquireSharedSession({ provider: 'chatgpt' });
     await old.browser.close();
-    const next = await acquireSharedSession();
-    const same = await acquireSharedSession();
+    const next = await acquireSharedSession({ provider: 'chatgpt' });
+    const same = await acquireSharedSession({ provider: 'gemini' }); // The browser of the user is one for all.
     assert.equal(next, same);
     releaseSharedSession(old);
     releaseSharedSession(same);
@@ -340,6 +371,6 @@ test('releasing a disconnected MCP session cannot close a replacement still in u
     await delay(30);
     assert.equal(next.browser.isConnected(), false);
   } finally {
-    await closeSharedSession();
+    await closeSharedSessions();
   }
 });

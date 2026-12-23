@@ -138,7 +138,7 @@ export interface ChannelView {
   enabled: boolean;
   /** Last known state; "unknown" before the first check. */
   login: LoginStatus;
-  /** Needs a login of its own first: a Google session alone does not connect Gemini, and Muse is an addition. */
+  /** Muse only: it takes no part in the automatic choice before the first login. Pages up to 0.9.0 show it as "未连接". */
   needsConnection?: boolean;
   checkedAt?: number;
   /** Quota ran out a moment ago: a readable sentence. */
@@ -247,7 +247,7 @@ export interface WriteOps {
   clear_cooldown: [{ provider: Channel }, null];
   /** Opens a visible browser window in which the user signs in. */
   login: [{ provider: Channel }, null];
-  /** Sign out locally, only in the dedicated profile. */
+  /** Signs out on this computer only, in the browser profile of this channel. */
   logout: [{ provider: Channel }, null];
   /** Shows the file in its folder, plays it in the user's own program, shows the output folder, or the studio in the browser. */
   open: [{ target: 'image' | 'player' | 'folder' | 'studio'; id?: string }, null];

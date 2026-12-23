@@ -7,14 +7,14 @@ import { selectorsFor } from './providers/config.js';
 import { createProvider } from './providers/index.js';
 import { cooldownLeft, cooldownMs, FileQuotaStore } from './providers/quota-state.js';
 import {
-  candidatesFor, clockZh, MAKES, providerOrder, routeGenerate, type RoutedResult, type RouteRequest,
+  clockZh, DEFAULT_ORDER, MAKES, providerOrder, routeGenerate, type RoutedResult, type RouteRequest,
 } from './providers/router.js';
-import { lockKeyFor, runExclusive, runGeneration, videosOf } from './browser/queue.js';
-import { acquireSharedSession, displayEndpoint, openSession, profileDirFor, releaseSharedSession, resolveBrowser, type OpenSessionOptions, type Session } from './browser/session.js';
+import { lockKeyFor, previewsOf, runExclusive, runGeneration, videosOf } from './browser/queue.js';
+import { acquireSharedSession, browserFor, displayEndpoint, openSession, releaseSharedSession, resolveBrowser, type OpenSessionOptions, type Session } from './browser/session.js';
 import { liveRunInfo } from './browser/broker.js';
-import { needsConnection, setConnection } from './browser/connections.js';
-import { visibilityForTask } from './browser/visibility.js';
-import { cliCommand } from './errors.js';
+import { browserIdFor, neverSignedIn, profileDirFor, setConnection } from './browser/profiles.js';
+import { visibilityForProvider } from './browser/visibility.js';
+import { cliCommand, describeError } from './errors.js';
 import { recordGenerated } from './studio/library.js';
 import { cancellable } from './utils/cancel.js';
 import { imageMarkdown, videoMarkdown } from './utils/image.js';
@@ -30,6 +30,8 @@ export interface RunOptions {
   shared?: boolean;
   /** Jobs of the same studio batch can share a provider lock. */
   parallel?: string;
+  /** Previews: leave the browsers of these platforms alone, the user is signing in there. */
+  avoid?: readonly ProviderName[];
 }
 
 type GenerationInput = Partial<GenerateOptions> & { prompt: string };
@@ -62,7 +64,7 @@ export function normalizeOptions(o: GenerationInput, saved: Settings = {}): Gene
   };
 }
 
-// All processes share one browser per profile (broker/keeper); each task works in its own
+// All processes share the browser of a platform (broker/keeper); each task works in its own
 // tab. Batches and single requests are serialized per provider across processes.
 async function withSession<T>(shared: boolean, opts: OpenSessionOptions, fn: (s: Session) => Promise<T>): Promise<T> {
   const s = await (shared ? acquireSharedSession(opts) : openSession(opts));
@@ -83,32 +85,37 @@ async function withPage<T>(session: Session, fn: (page: Page) => Promise<T>): Pr
   }
 }
 
-/** Check under the provider lock, including after waiting for a concurrent logout.
- * Never open a Gemini page on the strength of ChatGPT's Google sign-in. */
-async function withProviderPage<T>(session: Session, name: ProviderName, fn: (page: Page) => Promise<T>): Promise<T> {
-  if (needsConnection(name, session.profileDir, selectorsFor(name).url)) {
-    throw new ProviderError('AUTH_REQUIRED', `${name}: connect ${PROVIDER_LABEL[name]} explicitly with login -P ${name} first.`);
+/** The profile of a platform. null: a browser of the user's own (BROWSER_CDP_URL). */
+function profileOf(provider: ProviderName): string | null {
+  const target = browserFor(provider);
+  return target.cdpUrl ? null : profileDirFor(target.id);
+}
+
+/**
+ * A page in the browser of a platform. Call it under the lock `key`: every use of that browser runs under one, or
+ * the keeper takes it for idle.
+ */
+async function withProviderPage<T>(name: ProviderName, key: string, run: RunOptions, fn: (page: Page, session: Session) => Promise<T>): Promise<T> {
+  if (neverSignedIn(name, profileOf(name), selectorsFor(name).url)) {
+    throw new ProviderError('AUTH_REQUIRED', `${name}: sign in to ${PROVIDER_LABEL[name]} with login -P ${name} first.`);
   }
-  return withPage(session, fn);
+  const options = { provider: name, visibility: visibilityForProvider(name), heldKeys: [key] };
+  return withSession(!!run.shared, options, (session) => withPage(session, (page) => fn(page, session)));
 }
 
 /** Muse has signed the user out: from now on it is left out again until the next login. */
-function forgetMuse(session: Session, name: ProviderName): void {
-  if (name === 'muse' && session.profileDir) setConnection(name, session.profileDir, selectorsFor(name).url, false);
+function forgetMuse(name: ProviderName): void {
+  const profileDir = name === 'muse' && profileOf(name);
+  if (profileDir) setConnection(name, profileDir, selectorsFor(name).url, false);
 }
 
 function museConnected(profileDir: string): boolean {
   try {
-    return !needsConnection('muse', profileDir, selectorsFor('muse').url);
+    return !neverSignedIn('muse', profileDir, selectorsFor('muse').url);
   } catch {
     return false; // a broken entry in a selector file of the user's own
   }
 }
-
-const profileInUse = (): string | null => {
-  const target = resolveBrowser();
-  return target.cdpUrl ? null : profileDirFor(target);
-};
 
 /**
  * Settings for the router. Muse takes part in the automatic choice only once the user has signed in to it:
@@ -116,9 +123,9 @@ const profileInUse = (): string | null => {
  * (order or preferred platform). If it is the only platform that is enabled, it stays, and the user hears
  * that it is signed out.
  */
-export function routingEnv(saved = readSettings(), profileDir = profileInUse()): Record<string, string | undefined> {
+export function routingEnv(saved = readSettings(), museProfile = profileOf('muse')): Record<string, string | undefined> {
   const env = routeEnv(process.env, saved);
-  if (profileDir ? museConnected(profileDir) : /\bmuse\b/i.test(env.DEFAULT_PROVIDER_ORDER ?? '')) return env;
+  if (museProfile ? museConnected(museProfile) : /\bmuse\b/i.test(env.DEFAULT_PROVIDER_ORDER ?? '')) return env;
   const without = { ...env, DISABLED_PROVIDERS: [env.DISABLED_PROVIDERS, 'muse'].filter(Boolean).join(',') };
   return providerOrder(without).length ? without : env;
 }
@@ -139,23 +146,12 @@ export function checkSwitchedOn({ kind = 'image', provider = 'auto' }: RouteRequ
   ]);
 }
 
-let taskSeq = 0;
-/**
- * Hold a lock of our own (unique key, never waits) for a whole task, on top of the per-provider
- * locks taken inside it: the browser must not count as idle between two platforms, nor be
- * restarted or closed by another process while this task is still connected.
- */
-function withTaskLock<T>(fn: (key: string) => Promise<T>): Promise<T> {
-  const key = `task-${process.pid}-${++taskSeq}`;
-  return runExclusive(key, () => fn(key));
-}
-
 export interface GeneratedResult extends RoutedResult {
   /** Shows the images in a chat when pasted as it is. A video becomes a link. */
   markdown: string;
 }
 
-/** Route the request over the platforms (router.ts) inside ONE browser session, and add the results to the library. */
+/** Route the request over the platforms (router.ts), each in its own browser, and add the results to the library. */
 export async function generate(
   request: RouteRequest,
   input: GenerationInput,
@@ -166,73 +162,68 @@ export async function generate(
   const opts = normalizeOptions(input, saved);
   const video = opts.kind === 'video';
   checkSwitchedOn({ ...request, kind: opts.kind }, routeEnv(process.env, saved));
-  const env = routingEnv(saved);
   const route: RouteRequest = { ...request, kind: opts.kind, allowFallback: request.allowFallback ?? saved.allowFallback };
-  // The browser cannot change its mode for minutes while it makes a video: start it in one that suits the pictures, too.
-  const visibility = visibilityForTask([...candidatesFor(route, env), ...(video ? providerOrder(env) : [])]);
   const { signal } = hooks;
-  const result = await withTaskLock((key) =>
-    withSession(!!run.shared, { visibility, heldKeys: [key] }, (session) =>
-      routeGenerate(route, {
-        quota: new FileQuotaStore(),
-        env,
-        onProgress: hooks.onProgress,
-        run: (provider) =>
-          runGeneration(
-            video ? videosOf(provider) : provider,
-            run.parallel,
-            () => {
-              // A login, another job or an entire batch may have held this lock while settings changed.
-              checkSwitchedOn({ provider, kind: opts.kind });
-              hooks.onProvider?.(provider);
-              // The requested model and reasoning controls belong to the selected site.
-              const options = route.provider && route.provider !== 'auto' && route.provider !== provider
-                ? { ...opts, mode: undefined, reasoning: undefined } : opts;
-              // Leaving withPage closes the page, which ends whatever a cancelled provider still waits for.
-              const made = withProviderPage(session, provider, (page) => cancellable(() => createProvider(provider).generate(session.context, page, options, hooks), signal));
-              made.then(() => hooks.onAttempt?.(provider), (e) => {
-                if (e instanceof ProviderError) {
-                  e.kind = opts.kind;
-                  if (e.code === 'AUTH_REQUIRED') forgetMuse(session, provider);
-                }
-                hooks.onAttempt?.(provider, e);
-              });
-              return made;
-            },
-            hooks.onProgress,
-            signal,
-          ),
-      }),
-    ),
-  );
+  const result = await routeGenerate(route, {
+    quota: new FileQuotaStore(),
+    env: routingEnv(saved),
+    onProgress: hooks.onProgress,
+    run: (provider) => {
+      const place = video ? videosOf(provider) : provider;
+      return runGeneration(
+        place,
+        run.parallel,
+        () => {
+          // A login, another job or an entire batch may have held this lock while settings changed.
+          checkSwitchedOn({ provider, kind: opts.kind });
+          hooks.onProvider?.(provider);
+          // The requested model and reasoning controls belong to the selected site.
+          const options = route.provider && route.provider !== 'auto' && route.provider !== provider
+            ? { ...opts, mode: undefined, reasoning: undefined } : opts;
+          // Leaving withProviderPage closes the page, which ends whatever a cancelled provider still waits for.
+          const made = withProviderPage(provider, lockKeyFor(place), run, (page, session) =>
+            cancellable(() => createProvider(provider).generate(session.context, page, options, hooks), signal));
+          made.then(() => hooks.onAttempt?.(provider), (e) => {
+            if (e instanceof ProviderError) {
+              e.kind = opts.kind;
+              if (e.code === 'AUTH_REQUIRED') forgetMuse(provider);
+            }
+            hooks.onAttempt?.(provider, e);
+          });
+          return made;
+        },
+        hooks.onProgress,
+        signal,
+      );
+    },
+  });
   // The files are safe on disk: a problem with the index must not turn success into an error.
   await recordGenerated(result, opts).catch((e) => log.warn('could not add the results to the library', e));
   return { ...result, markdown: result.savedFiles.map((f) => (video ? videoMarkdown : imageMarkdown)(f, opts.prompt)).join('\n') };
 }
 
 /** Read the site's model picker in a fresh page, without interrupting a generation. */
-export async function listModels(provider: ProviderName): Promise<string[]> {
-  return withTaskLock((key) =>
-    withSession(true, { visibility: visibilityForTask([provider]), heldKeys: [key] }, (session) =>
-      runExclusive(lockKeyFor(provider), () => withProviderPage(session, provider, (page) => createProvider(provider).listModels(page))),
-    ),
-  );
+export function listModels(provider: ProviderName): Promise<string[]> {
+  const key = lockKeyFor(provider);
+  return runExclusive(key, () => withProviderPage(provider, key, { shared: true }, (page) => createProvider(provider).listModels(page)));
 }
 
+/** At the same time: each platform has its own browser. */
 export async function checkLogin(providers: ProviderName[], run: RunOptions = {}): Promise<Record<string, string>> {
-  return withTaskLock((key) =>
-    withSession(!!run.shared, { visibility: visibilityForTask(providers), heldKeys: [key] }, async (session) => {
-      const out: Record<string, string> = {};
-      for (const name of providers) {
-        out[name] = await runExclusive(lockKeyFor(name), () => withProviderPage(session, name, (page) => createProvider(name).checkLogin(page))).catch((e) => {
-          if (e instanceof ProviderError && e.code === 'AUTH_REQUIRED') return 'logged_out';
-          return `error: ${e instanceof Error ? e.message : String(e)}`;
-        });
-        if (out[name] === 'logged_out') forgetMuse(session, name);
-      }
-      return out;
-    }),
-  );
+  resolveBrowser(); // Without any browser there is nothing to report for each platform.
+  const states = await Promise.all(providers.map(async (name) => {
+    const key = lockKeyFor(name);
+    try {
+      const state = await runExclusive(key, () => withProviderPage(name, key, run, (page) => createProvider(name).checkLogin(page)));
+      if (state === 'logged_out') forgetMuse(name);
+      return state;
+    } catch (e) {
+      if (e instanceof ProviderError && e.code === 'AUTH_REQUIRED') return 'logged_out';
+      const { code, reason } = describeError(e, name);
+      return `error: ${code !== 'INTERNAL_ERROR' ? reason : e instanceof Error ? e.message : String(e)}`;
+    }
+  }));
+  return Object.fromEntries(providers.map((name, i) => [name, states[i]]));
 }
 
 /** Platforms still in quota cooldown, as readable text (empty when none). */
@@ -264,8 +255,23 @@ export interface Preview {
 const PREVIEWS_AT_ONCE = 3;
 
 /**
+ * Any browser can scale pictures: one that runs already, else one that has been used before, else ChatGPT's. No
+ * profile is made just for this for a platform that the user does not use.
+ */
+async function browserForPreviews(avoid: readonly ProviderName[] = []): Promise<ProviderName> {
+  const program = resolveBrowser();
+  if (program.cdpUrl) return 'chatgpt';
+  const free = DEFAULT_ORDER.filter((p) => !avoid.includes(p));
+  const known = free.filter((p) => fs.existsSync(profileDirFor(browserIdFor(program.id, p))));
+  for (const p of known) if (await liveRunInfo(browserIdFor(program.id, p))) return p;
+  const next = known[0] ?? free.find((p) => p === 'chatgpt');
+  if (!next) throw new Error('the browser is unavailable during sign-in');
+  return next;
+}
+
+/**
  * Small JPEG previews (longest side <= maxSide) of saved images and videos (a frame near the start). Scaled
- * on a canvas inside a page of the shared browser (no image library, and no screenshot: background tabs may not
+ * on a canvas inside a page of a shared browser (no image library, and no screenshot: background tabs may not
  * paint). null for a file that cannot be read or decoded. `each` gets every one as soon as it is ready.
  */
 export async function makePreviews(
@@ -275,10 +281,12 @@ export async function makePreviews(
   const isPicture = (file: string) => Object.hasOwn(MIME, path.extname(file).slice(1).toLowerCase().replace('jpeg', 'jpg'));
   const usable = [...files.keys()].filter((i) => (isPicture(files[i]) || VIDEO_FILE.test(files[i])) && fs.existsSync(files[i]));
   if (!usable.length) return out;
-  // Every use of the shared browser runs under a lock: the keeper treats "no lock held" as idle.
-  return runExclusive('preview', () =>
+  const provider = await browserForPreviews(run.avoid);
+  // Every use of a shared browser runs under a lock: the keeper treats "no lock held" as idle.
+  const key = previewsOf(provider);
+  return runExclusive(key, () =>
     // Any mode the browser happens to run in will do.
-    withSession(!!run.shared, { heldKeys: ['preview'] }, (session) =>
+    withSession(!!run.shared, { provider, heldKeys: [key] }, (session) =>
       withPage(session, async (page) => {
         await offerFiles(page, usable.map((i) => files[i]));
         const left = [...usable.entries()];
@@ -361,8 +369,8 @@ async function scaleImage(page: Page, source: { index?: number; data?: string; m
 
 export interface AuthReport {
   browser: { name: string; id: string; executablePath: string | null; detectedBy: string; cdpUrl?: string };
-  profileDir: string | null;
-  sharedBrowserRunning: boolean;
+  /** Each platform has a browser profile of its own. null: a browser of the user's own serves all of them. */
+  profiles: Partial<Record<ProviderName, string>> | null;
   status: Record<string, string>;
   allLoggedIn: boolean;
   /** Platforms that ran out of quota recently (generation skips them for a while). */
@@ -414,8 +422,7 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
       detectedBy: target.source,
       ...(target.cdpUrl ? { cdpUrl: displayEndpoint(target.cdpUrl) } : {}),
     },
-    profileDir: target.cdpUrl ? null : profileDirFor(target),
-    sharedBrowserRunning: target.cdpUrl ? true : !!(await liveRunInfo(target.id)),
+    profiles: target.cdpUrl ? null : Object.fromEntries(providers.map((p) => [p, profileDirFor(browserIdFor(target.id, p))])),
     status,
     allLoggedIn: Object.keys(fix).length === 0,
     ...(Object.keys(quotaCooldown).length ? { quotaCooldown } : {}),

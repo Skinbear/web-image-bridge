@@ -306,7 +306,7 @@ test('studio page over HTTP: working buttons, small pictures that come later, re
     const target = resolveBrowser();
     try {
       await runExclusive('studio-web', async () => {
-        const session = await openSession({ visibility: 'headless', heldKeys: ['studio-web'] });
+        const session = await openSession({ provider: 'chatgpt', visibility: 'headless', heldKeys: ['studio-web'] });
         try {
           await exercise(await session.newPage());
         } finally {

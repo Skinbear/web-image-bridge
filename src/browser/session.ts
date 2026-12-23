@@ -8,10 +8,10 @@
  *   2. Windows default browser (HKCU ... UrlAssociations\http\UserChoice ProgId)
  *   3. Fallback probe: msedge -> chrome -> brave standard install paths
  *
- * Each browser gets its own profile dir: ~/.web-image-bridge/profiles/<browserId>
- * so it never collides with your daily Edge/Chrome profile lock or cookie encryption.
+ * Each platform gets its own browser on its own profile dir: ~/.web-image-bridge/profiles/<browserId>
+ * (see profiles.ts). It never collides with your daily Edge/Chrome profile lock or cookie encryption.
  *
- * The browser on that profile is SHARED by all processes (see broker.ts / keeper.ts):
+ * The browser on such a profile is SHARED by all processes (see broker.ts / keeper.ts):
  * every session connects over CDP and works in its own tab, so CLI runs can go in parallel.
  * It runs without a window by default; see visibility.ts for the modes.
  */
@@ -20,10 +20,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import type { Browser, BrowserContext, Page } from 'playwright-core';
-import { APP_HOME, createLogger } from '../utils/logger.js';
+import type { ProviderName } from '../providers/types.js';
+import { createLogger } from '../utils/logger.js';
 import { cdpUrlFor, ensureSharedBrowser, idleTimeoutMs, readRunInfo, type KeeperTarget } from './broker.js';
 import { connect, withCdp } from './cdp.js';
 import { folderIsKept } from './downloads.js';
+import { browserIdFor, profileDirFor, programOf } from './profiles.js';
 import { satisfies, VIEWPORT, type Visibility } from './visibility.js';
 
 const log = createLogger('session');
@@ -34,9 +36,11 @@ export interface BrowserTarget extends KeeperTarget {
 }
 
 export interface OpenSessionOptions {
+  /** Whose browser. */
+  provider: ProviderName;
   /** How the browser must be shown; omit to accept whatever is running (headless when starting it). */
   visibility?: Visibility;
-  /** Task-lock keys the caller holds (see queue.ts): with any other lock held, the browser is never restarted. */
+  /** Task-lock keys the caller holds (see queue.ts): while another task works in it, the browser is never restarted. */
   heldKeys?: string[];
 }
 
@@ -139,6 +143,7 @@ export function displayEndpoint(value: string): string {
   return '(configured)';
 }
 
+/** The program that all platforms use, with the browser of ChatGPT. See `browserFor`. */
 export function resolveBrowser(): BrowserTarget {
   const env = process.env;
   if (env.BROWSER_CDP_URL) {
@@ -185,8 +190,9 @@ export function resolveBrowser(): BrowserTarget {
   );
 }
 
-export function profileDirFor(target: KeeperTarget): string {
-  return path.join(APP_HOME, 'profiles', target.id);
+/** The browser of one platform. */
+export function browserFor(provider: ProviderName, program = resolveBrowser()): BrowserTarget {
+  return { ...program, id: browserIdFor(program.id, provider) };
 }
 
 // ---------------------------------------------------------------------------
@@ -211,7 +217,7 @@ try {
 } catch (e) {}
 `;
 
-const isEdge = (target: KeeperTarget) => target.id === 'msedge' || /msedge/i.test(target.executablePath ?? '');
+const isEdge = (target: KeeperTarget) => programOf(target.id) === 'msedge' || /msedge/i.test(target.executablePath ?? '');
 
 /**
  * Edge starts itself again on the first run of a profile when a process without a window started it, and
@@ -282,21 +288,19 @@ async function openTaskPage(browser: Browser, context: BrowserContext, visibilit
   });
 }
 
-let usedShared = false;
-/** Whether this process has worked in the shared browser (MCP shutdown only stops what it used). */
-export function sharedBrowserUsedHere(): boolean {
-  return usedShared;
-}
+const used = new Set<string>();
+/** Ids of the shared browsers this process has worked in (MCP shutdown only stops what it used). */
+export const browsersUsedHere = (): string[] => [...used];
 
-export async function openSession(opts: OpenSessionOptions = {}): Promise<Session> {
-  const target = resolveBrowser();
+export async function openSession(opts: OpenSessionOptions): Promise<Session> {
+  const target = browserFor(opts.provider);
 
-  // Either a browser the user runs themselves (BROWSER_CDP_URL) or the shared bridge browser.
+  // Either a browser the user runs themselves (BROWSER_CDP_URL) or the shared bridge browser of this platform.
   const shared = !target.cdpUrl;
   const run = target.cdpUrl ? null : await ensureSharedBrowser(target, opts.visibility, opts.heldKeys);
   const visibility = run ? (run.visibility as Visibility) : null;
   const cdpUrl = target.cdpUrl ?? cdpUrlFor(run!);
-  log.info(`Browser: ${target.label} [source=${target.source}] visibility=${visibility ?? 'yours (BROWSER_CDP_URL)'}`);
+  log.info(`Browser of ${opts.provider}: ${target.label} [source=${target.source}] visibility=${visibility ?? 'yours (BROWSER_CDP_URL)'}`);
   const browser = await connect(cdpUrl);
   if (run?.keepsDownloads) folderIsKept(browser);
   const context = browser.contexts()[0];
@@ -304,7 +308,7 @@ export async function openSession(opts: OpenSessionOptions = {}): Promise<Sessio
     await browser.close().catch(() => undefined);
     throw new Error('No default browser context available over CDP');
   }
-  if (shared) usedShared = true;
+  if (shared) used.add(target.id);
   if (shared) await context.addInitScript(STEALTH_INIT).catch(() => undefined);
 
   const mine = new Set<Page>();
@@ -312,7 +316,7 @@ export async function openSession(opts: OpenSessionOptions = {}): Promise<Sessio
     target,
     browser,
     context,
-    profileDir: shared ? profileDirFor(target) : null,
+    profileDir: shared ? profileDirFor(target.id) : null,
     keeperPid: run?.keeperPid,
     visibility,
     newPage: async () => {
@@ -344,19 +348,19 @@ export async function openSession(opts: OpenSessionOptions = {}): Promise<Sessio
  * happen in an uncontrolled instance on the same profile dir. Resolves when the
  * user closes the browser and the process exits (cookies are flushed on exit).
  */
-export async function launchNativeForLogin(urls: string[], target = resolveBrowser()): Promise<{ target: BrowserTarget; profileDir: string; exited: Promise<number | null>; pid?: number }> {
+export async function launchNativeForLogin(url: string, target: BrowserTarget): Promise<{ profileDir: string; exited: Promise<number | null> }> {
   if (target.cdpUrl) {
     throw new Error('BROWSER_CDP_URL is set: sign in directly in that browser instead of using "login".');
   }
   const exe = target.executablePath;
   if (!exe) throw new Error(`Cannot find the executable for ${target.label}; set BROWSER_PATH.`);
-  const profileDir = profileDirFor(target);
+  const profileDir = profileDirFor(target.id);
   fs.mkdirSync(profileDir, { recursive: true });
 
   const args = [`--user-data-dir=${profileDir}`, '--no-first-run', '--no-default-browser-check', '--new-window', ...sameProcessArgs(target)];
   const proxyServer = process.env.PROXY_SERVER?.trim();
   if (proxyServer) args.push(`--proxy-server=${proxyServer}`);
-  args.push(...urls);
+  args.push(url);
 
   const { spawn } = await import('node:child_process');
   const child = spawn(exe, args, { stdio: 'ignore', windowsHide: false, detached: false });
@@ -365,46 +369,56 @@ export async function launchNativeForLogin(urls: string[], target = resolveBrows
     child.once('exit', (code) => resolve(code));
   });
   log.info(`Native login browser started: ${exe} pid=${child.pid}`);
-  return { target, profileDir, exited, pid: child.pid };
+  return { profileDir, exited };
 }
 
 // ---------------------------------------------------------------------------
-// Shared long-lived session (MCP server keeps one browser warm between calls)
+// Shared long-lived sessions (MCP server and studio keep each browser warm between calls)
 // ---------------------------------------------------------------------------
 
-let shared: { session: Promise<Session>; connected?: Session; users: number; idleTimer?: NodeJS.Timeout } | null = null;
+interface Warm {
+  session: Promise<Session>;
+  connected?: Session;
+  users: number;
+  idleTimer?: NodeJS.Timeout;
+}
+const warm = new Map<string, Warm>();
 
-export async function acquireSharedSession(opts: OpenSessionOptions = {}): Promise<Session> {
+/** Whoever is still using the session loses it. */
+async function drop(key: string, cur: Warm): Promise<void> {
+  if (warm.get(key) === cur) warm.delete(key);
+  clearTimeout(cur.idleTimer);
+  await cur.session.then((s) => s.close()).catch(() => undefined);
+}
+
+export async function acquireSharedSession(opts: OpenSessionOptions): Promise<Session> {
+  // A browser of the user's own is one for all platforms.
+  const key = process.env.BROWSER_CDP_URL ? 'cdp' : opts.provider;
+  const known = warm.get(key);
   // The keeper may already have unpublished this browser for shutdown, before
   // Playwright emits 'disconnected'. Never reuse that connection for a new task.
-  if (shared && shared.users === 0) {
-    const s = shared.connected;
+  if (known && known.users === 0) {
+    const s = known.connected;
     if (
       !s?.browser.isConnected() ||
       (s.keeperPid && readRunInfo(s.target.id)?.keeperPid !== s.keeperPid) ||
       (s.visibility && !satisfies(s.visibility, opts.visibility))
-    ) await closeSharedSession();
+    ) await drop(key, known);
   }
-  if (!shared) {
-    const p = openSession(opts);
-    shared = { session: p, users: 0 };
-    p.then((s) => {
-      if (shared?.session !== p) return;
-      shared.connected = s;
-      const reset = () => {
-        if (shared?.session === p) {
-          clearTimeout(shared.idleTimer);
-          shared = null;
-        }
-      };
-      s.context.once('close', reset);
-      s.browser.once('disconnected', reset);
-    }).catch(() => {
-      if (shared && shared.session === p) shared = null;
-    });
+  const cur = warm.get(key) ?? { session: openSession(opts), users: 0 };
+  if (!warm.has(key)) {
+    warm.set(key, cur);
+    const forget = () => {
+      clearTimeout(cur.idleTimer);
+      if (warm.get(key) === cur) warm.delete(key);
+    };
+    cur.session.then((s) => {
+      cur.connected = s;
+      s.context.once('close', forget);
+      s.browser.once('disconnected', forget);
+    }).catch(forget);
   }
-  const cur = shared;
-  if (cur.idleTimer) clearTimeout(cur.idleTimer);
+  clearTimeout(cur.idleTimer);
   cur.users++;
   const session = await cur.session;
   if (session.visibility && !satisfies(session.visibility, opts.visibility)) {
@@ -415,27 +429,20 @@ export async function acquireSharedSession(opts: OpenSessionOptions = {}): Promi
 }
 
 export function releaseSharedSession(session: Session): void {
-  const cur = shared;
+  const [key, cur] = [...warm].find(([, w]) => w.connected === session) ?? [];
   // A disconnected task may finish after a replacement has already been acquired.
-  if (!cur || cur.connected !== session || cur.users === 0) return;
+  if (!key || !cur || cur.users === 0) return;
   cur.users--;
   if (cur.users === 0) {
     cur.idleTimer = setTimeout(() => {
-      if (shared === cur && cur.users === 0) {
-        shared = null;
-        cur.session.then((s) => s.close()).catch(() => undefined);
-        log.info('Disconnected from shared browser after idle timeout');
-      }
+      if (warm.get(key) !== cur || cur.users > 0) return;
+      void drop(key, cur);
+      log.info('Disconnected from shared browser after idle timeout');
     }, idleTimeoutMs());
     cur.idleTimer.unref?.();
   }
 }
 
-export async function closeSharedSession(): Promise<void> {
-  const cur = shared;
-  shared = null;
-  if (cur) {
-    if (cur.idleTimer) clearTimeout(cur.idleTimer);
-    await cur.session.then((s) => s.close()).catch(() => undefined);
-  }
+export async function closeSharedSessions(): Promise<void> {
+  await Promise.all([...warm].map(([key, cur]) => drop(key, cur)));
 }

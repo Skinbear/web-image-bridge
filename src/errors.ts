@@ -95,7 +95,7 @@ function describeRouteError(e: RouteError): ErrorReport {
         ...base,
         code: e.code,
         reason: `${names} 均未登录或登录已失效，至少需要手动登录其中一个（不要重试生图）。`,
-        recovery: [`一次登录全部平台：在终端运行 ${cliCommand('login')} ，在弹出的窗口中手动登录后关闭窗口，再重新生图。`, ...fixes],
+        recovery: [`依次登录全部平台：在终端运行 ${cliCommand('login')} ，每个平台会弹出自己的窗口，手动登录后关闭它就会打开下一个，不需要的直接关闭。完成后再重新生图。`, ...fixes],
       };
     case 'ALL_PROVIDERS_UNAVAILABLE':
       return { ...base, code: e.code, reason: `${names} 当前都无法生图，见各平台状态。`, recovery: [...new Set(fixes)] };

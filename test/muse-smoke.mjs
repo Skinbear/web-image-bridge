@@ -130,11 +130,11 @@ test('Muse makes pictures and videos at the same time, and nobody loses a file',
   fs.writeFileSync(file, JSON.stringify({ muse: { ...muse, url, timeouts: { ...muse.timeouts, stableMs: 200, pollMs: 60, idleMs: 1500 } } }), 'utf-8');
   const info = JSON.parse(await cli('status', '--json'));
   assert.equal(info.appHome, path.join(home, '.web-image-bridge'));
-  assert.equal(info.sharedBrowser, 'not running');
+  assert.equal(info.sharedBrowser.muse, 'never used');
   isolated = true;
   // What the browser would do with a file that nobody takes. Never the real folder of whoever runs this test.
   const stray = path.join(home, 'stray');
-  const preferences = path.join(info.appHome, 'profiles', info.browser.id, 'Default', 'Preferences');
+  const preferences = path.join(info.profiles.muse, 'Default', 'Preferences');
   fs.mkdirSync(stray);
   fs.mkdirSync(path.dirname(preferences), { recursive: true });
   fs.writeFileSync(preferences, JSON.stringify({ download: { default_directory: stray }, savefile: { default_directory: stray } }), 'utf-8');

@@ -2,9 +2,9 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { needsConnection, setConnection } from '../browser/connections.js';
+import { browserIdFor, neverSignedIn, profileDirFor, setConnection, signedInBefore } from '../browser/profiles.js';
 import { loginLocks, runExclusiveAll } from '../browser/queue.js';
-import { acquireSharedSession, profileDirFor, releaseSharedSession } from '../browser/session.js';
+import { acquireSharedSession, releaseSharedSession } from '../browser/session.js';
 import { describeError } from '../errors.js';
 import { selectorsFor } from '../providers/config.js';
 import { DEFAULT_ORDER as ALL, MAKES, providerOrder } from '../providers/router.js';
@@ -19,28 +19,21 @@ import type { Channel, ChannelView, LoginStatus } from './types.js';
 const log = createLogger('channels');
 const KNOWN: readonly string[] = ['logged_in', 'logged_out', 'captcha_required', 'unknown'] satisfies LoginStatus[];
 
-// Sign out locally only. Never take the cookie filter from a page, custom selectors or MCP input.
-// Google sign-in cookies on .google.com are shared with Gemini. Keep ChatGPT's session separate
-// even when the user originally signed in to ChatGPT with Google.
-const SIGN_IN = {
-  chatgpt: { origin: 'https://chatgpt.com', domain: /^\.?(?:(?:[\w-]+\.)*chatgpt\.com|(?:(?:auth|chat)\.)?openai\.com)$/i },
-  gemini: { origin: 'https://gemini.google.com', domain: /^\.?(?:(?:accounts|gemini)\.)?google\.com$/i },
-  // auth.meta.com only signs in to Muse here. Left alone, it would bring back the same account.
-  muse: { origin: 'https://muse.ai', domain: /^\.?(?:(?:[\w-]+\.)*muse\.ai|auth\.meta\.com)$/i },
-};
 const EXTERNAL_BROWSER = '使用外部浏览器时，请在该浏览器中手动退出登录。';
 
-/** Waits for the platform's pictures and videos that are being made. */
+/**
+ * Signs out on this computer only. The profile is the channel's own: all its cookies go, also those of the Google
+ * or Meta account behind the login, which would bring it back. Waits for the pictures and videos that are being made.
+ */
 async function clearLogin(channel: Channel): Promise<void> {
   const heldKeys = loginLocks(channel);
   await runExclusiveAll(heldKeys, async () => {
-    const session = await acquireSharedSession({ heldKeys });
+    const session = await acquireSharedSession({ provider: channel, heldKeys });
     try {
-      if (session.target.cdpUrl || !session.keeperPid || session.profileDir !== profileDirFor(session.target)) {
-        throw new InvalidInputError(EXTERNAL_BROWSER);
-      }
-      await session.context.clearCookies({ domain: SIGN_IN[channel].domain });
-      setConnection(channel, session.profileDir, SIGN_IN[channel].origin, false);
+      // Never in a browser of the user's own.
+      if (!session.profileDir || !session.keeperPid) throw new InvalidInputError(EXTERNAL_BROWSER);
+      await session.context.clearCookies();
+      setConnection(channel, session.profileDir, siteOf(channel), false);
     } finally {
       releaseSharedSession(session);
     }
@@ -56,18 +49,39 @@ function siteOf(id: Channel): string {
   }
 }
 
-type Seen = Partial<Record<Channel, { login: LoginStatus; checkedAt: number }>>;
+/** `browser`: the id of the one that was looked at. Up to 0.9 it was the same for all channels, and not noted down. */
+type Seen = Partial<Record<Channel, { login: LoginStatus; checkedAt: number; browser?: string }>>;
 
 export class Channels {
   private readonly store: JsonStore<Seen>;
   private readonly busy = new Map<Channel, NonNullable<ChannelView['busy']>>();
   private readonly problems = new Map<Channel, string>();
 
-  constructor(file: string, private readonly onChange: () => void, private readonly profileDir: string | null) {
+  /** `program`: the id of the browser program (resolveBrowser), null when there is none. */
+  constructor(file: string, private readonly onChange: () => void, private readonly program: string | null) {
     this.store = new JsonStore<Seen>(file, {});
   }
 
-  private disconnected = (id: Channel): boolean => needsConnection(id, this.profileDir, siteOf(id));
+  private browserOf = (id: Channel): string | null => this.program && browserIdFor(this.program, id);
+
+  private profileOf(id: Channel): string | null {
+    const browser = this.browserOf(id);
+    return browser && browser !== 'cdp' ? profileDirFor(browser) : null;
+  }
+
+  private neverUsed = (id: Channel): boolean => neverSignedIn(id, this.profileOf(id), siteOf(id));
+
+  private loginOf(id: Channel, last: Seen[Channel]): Pick<ChannelView, 'login' | 'checkedAt' | 'needsConnection'> {
+    if (this.neverUsed(id)) return { login: 'logged_out', ...(id === 'muse' ? { needsConnection: true } : {}) };
+    // What was seen in another browser says nothing about this one.
+    if (!last || (last.browser ?? this.program) !== this.browserOf(id)) return { login: 'unknown' };
+    return { login: last.login, checkedAt: last.checkedAt };
+  }
+
+  private problemOf(id: Channel): string | undefined {
+    if (this.busy.has(id)) return undefined;
+    return this.problems.get(id) ?? (this.program && signedInBefore(this.program, id) ? '现在每个渠道使用自己的浏览器，请重新登录一次。' : undefined);
+  }
 
   view(): ChannelView[] {
     const seen = this.store.read();
@@ -80,18 +94,16 @@ export class Channels {
       site: siteOf(id),
       on: Object.fromEntries(MAKES[id].map((kind) => [kind, enabled[kind].includes(id)])),
       enabled: enabled.image.includes(id),
-      ...(this.disconnected(id)
-        ? { login: 'logged_out' as const, needsConnection: true }
-        : { login: seen[id]?.login ?? 'unknown', checkedAt: seen[id]?.checkedAt }),
+      ...this.loginOf(id, seen[id]),
       cooldown: cooldown[id],
       busy: this.busy.get(id),
-      problem: this.problems.get(id),
+      problem: this.problemOf(id),
     }));
   }
 
   private remember(channel: Channel, login: LoginStatus): Promise<void> {
     return this.store.update((s) => {
-      s[channel] = { login, checkedAt: Date.now() };
+      s[channel] = { login, checkedAt: Date.now(), browser: this.browserOf(channel) ?? undefined };
     });
   }
 
@@ -103,29 +115,27 @@ export class Channels {
   }
 
   /**
-   * The sign-in window uses the profile of the shared browser: nothing else may start that
-   * browser before the user has closed the window.
+   * The sign-in window uses the browser profile of its channel: nothing else may start that browser
+   * before the user has closed the window.
    */
-  get signingIn(): boolean {
-    return [...this.busy.values()].includes('login');
+  get signingIn(): Channel[] {
+    return ALL.filter((id) => this.busy.get(id) === 'login');
   }
 
-  /** Hold new jobs until the selected account is ready. */
-  get changingSession(): boolean {
-    return this.signingIn || [...this.busy.values()].includes('logout');
+  /** Hold new jobs of this channel until the selected account is ready. */
+  changingSession(channel: Channel): boolean {
+    const doing = this.busy.get(channel);
+    return doing === 'login' || doing === 'logout';
   }
 
   get working(): boolean {
     return this.busy.size > 0;
   }
 
-  /** A shared browser may still be in use by a CLI or MCP generation. Wait under its lock. */
+  /** The browser may still be in use by a CLI or MCP generation. Wait under its lock. */
   logout(channel: Channel): void {
-    if (this.busy.size) throw new InvalidInputError('渠道正在检查或切换登录状态，请稍后再退出。');
+    if (this.busy.has(channel)) throw new InvalidInputError('渠道正在检查或切换登录状态，请稍后再退出。');
     if (process.env.BROWSER_CDP_URL) throw new InvalidInputError(EXTERNAL_BROWSER);
-    if (new URL(selectorsFor(channel).url).origin !== SIGN_IN[channel].origin) {
-      throw new InvalidInputError('此渠道使用了自定义网站，请在网站上手动退出登录。');
-    }
     this.busy.set(channel, 'logout');
     this.problems.delete(channel);
     this.onChange();
@@ -140,8 +150,8 @@ export class Channels {
 
   /** Runs in the background: it waits for the platform's running task and takes up to a minute. */
   check(channels: readonly Channel[] = ALL): void {
-    if (this.signingIn) throw new InvalidInputError('登录窗口还开着。请先完成登录并关掉它。');
     const idle = channels.filter((c) => !this.busy.has(c));
+    if (!idle.length && channels.some((c) => this.busy.get(c) === 'login')) throw new InvalidInputError('登录窗口还开着。请先完成登录并关掉它。');
     if (!idle.length) return;
     for (const c of idle) this.busy.set(c, 'checking');
     this.onChange();
@@ -162,8 +172,8 @@ export class Channels {
 
   /** The visible sign-in window (a plain browser, see launchNativeForLogin). It ends when the user closes it. */
   login(channel: Channel): void {
-    if (this.signingIn) throw new InvalidInputError('登录窗口还开着。请先完成登录并关掉它，再登录另一个渠道。');
-    if (this.busy.size) throw new InvalidInputError('正在检查或退出登录，请稍后再登录。');
+    const doing = this.busy.get(channel);
+    if (doing) throw new InvalidInputError(doing === 'login' ? '登录窗口已经打开。请在窗口里完成登录，再关掉它。' : '正在检查或退出登录，请稍后再登录。');
     const source = import.meta.url.endsWith('.ts');
     const cli = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', source ? 'cli.ts' : 'cli.js');
     const child = spawn(process.execPath, [...(source ? ['--import', 'tsx'] : []), cli, 'login', '-P', channel], {
@@ -188,5 +198,5 @@ export class Channels {
     child.once('close', ended);
   }
 
-  stamp = () => [this.store.stamp(), ...ALL.filter(this.disconnected)].join('-');
+  stamp = () => [this.store.stamp(), ...ALL.filter(this.neverUsed)].join('-');
 }

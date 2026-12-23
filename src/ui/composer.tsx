@@ -32,7 +32,9 @@ const ModelPicker = memo(function ModelPicker({ provider, mode, reasoning }: Pic
   const auto = provider === 'auto';
   const disabled = auto || (provider === 'gemini' && /^(自动|auto)$/i.test(mode ?? ''));
   const choices = auto ? [] : models[provider];
-  const busy = state.channels.some((c) => c.busy) || state.jobs.some(isActive);
+  // The list is read in the browser of this channel, after the pictures that are being made there.
+  const busy = state.channels.some((c) => c.id === provider && c.busy)
+    || state.jobs.some((j) => isActive(j) && [provider, 'auto', undefined].includes(j.provider ?? j.request.provider));
   async function refresh() {
     if (auto || loading || busy) return;
     setLoading(provider);
@@ -139,15 +141,15 @@ const References = memo(function References({ kind, images }: { kind: Kind; imag
 
 /** For a channel without a choice of models. A missing login is said before a request fails for the lack of it. */
 function ChannelNote({ channel, video }: { channel: ChannelView; video: boolean }) {
-  const { state, login } = useReady();
+  const { login } = useReady();
   const { id, label } = channel;
-  if (!channel.needsConnection && channel.login !== 'logged_out') {
+  if (channel.login !== 'logged_out') {
     return <p class="note">{video ? '视频一般要等几分钟，可以先做别的。' : `${label} 会自己选用模型。`}</p>;
   }
   return (
     <div class="channel-login">
       <p class="note" data-warn>{label} 还没有登录，请先登录 {siteName(channel)} 的账号。</p>
-      <Button icon="login" busy={channel.busy === 'login'} disabled={state.channels.some((c) => c.busy)} onClick={() => login(id)}>登录 {label}</Button>
+      <Button icon="login" busy={channel.busy === 'login'} disabled={!!channel.busy} onClick={() => login(id)}>登录 {label}</Button>
     </div>
   );
 }

@@ -1,13 +1,13 @@
 import './setup.js';
 import assert from 'node:assert/strict';
-import { EventEmitter, once } from 'node:events';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { after, test } from 'node:test';
+import { after, test, type TestContext } from 'node:test';
 import { chromium } from 'playwright-core';
 
-// A simulated keeper and CDP connection. No installed browser, account or network required.
+// Simulated keepers and CDP connections. No installed browser, account or network required.
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-logout-'));
 const originalHome = os.homedir;
 os.homedir = () => home;
@@ -15,18 +15,51 @@ const { Channels } = await import('../src/studio/channels.js');
 const { Studio } = await import('../src/studio/studio.js');
 const { READ_OPS, WRITE_OPS } = await import('../src/studio/types.js');
 const { selectorsFor } = await import('../src/providers/config.js');
-const { needsConnection, setConnection } = await import('../src/browser/connections.js');
+const { browserIdFor, neverSignedIn, profileDirFor, setConnection } = await import('../src/browser/profiles.js');
 const { checkLogin, generate, listModels, routingEnv } = await import('../src/runner.js');
 const { describeError } = await import('../src/errors.js');
 const { heldLocks, runExclusive } = await import('../src/browser/queue.js');
 const { writeRunInfo, RUN_DIR } = await import('../src/browser/broker.js');
 const { providerOrder } = await import('../src/providers/router.js');
-const { closeSharedSession, profileDirFor, resolveBrowser } = await import('../src/browser/session.js');
+const { browsersUsedHere, closeSharedSessions, resolveBrowser } = await import('../src/browser/session.js');
 os.homedir = originalHome;
 assert.equal(RUN_DIR, path.join(home, '.web-image-bridge', 'run'));
 after(() => fs.rmSync(home, { recursive: true, force: true }));
 
-test('logout is a write for one provider, never an external browser or a custom website', async (t) => {
+const ALL = ['chatgpt', 'gemini', 'muse'] as const;
+const site = (channel: (typeof ALL)[number]) => selectorsFor(channel).url;
+async function until(done: () => boolean): Promise<void> {
+  for (let i = 0; i < 1500 && !done(); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(done(), 'timed out');
+}
+/** The browser of each platform "runs" and has cookies of its own, also those of the account behind a login. */
+function mockBrowsers(t: TestContext) {
+  const program = resolveBrowser().id;
+  const jars = { chatgpt: ['chatgpt.com', 'auth.openai.com', '.google.com'], gemini: ['gemini.google.com', '.google.com'], muse: ['muse.ai', 'auth.meta.com'] };
+  const mock = { jars, locks: [] as string[][], fail: false };
+  const contexts = ALL.map((channel, i) => {
+    const browserId = browserIdFor(program, channel);
+    const [port, profileDir] = [2345 + i, profileDirFor(browserId)];
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.writeFileSync(path.join(profileDir, 'DevToolsActivePort'), `${port}\n/devtools/browser/mock`, 'utf-8');
+    writeRunInfo({ browserId, keeperPid: process.pid, browserPid: process.pid, port, profileDir, visibility: 'headless', startedAt: '' });
+    return Object.assign(new EventEmitter(), {
+      async addInitScript() {},
+      async clearCookies() {
+        mock.locks.push(heldLocks().map((l) => l.key).filter((k) => k.startsWith(channel) || k.startsWith('all')).sort());
+        if (mock.fail) throw new Error('mock browser disconnected');
+        jars[channel] = [];
+      },
+    });
+  });
+  t.mock.method(globalThis, 'fetch', async (url: string) => Response.json({ webSocketDebuggerUrl: `ws://${new URL(url).host}/devtools/browser/mock` }));
+  t.mock.method(chromium, 'connectOverCDP', async (url: string) => Object.assign(new EventEmitter(), {
+    contexts: () => [contexts[Number(new URL(url).port) - 2345]], isConnected: () => true, async close() {},
+  }));
+  return mock;
+}
+
+test('logout is a write for one provider, and never touches a browser of the user', async (t) => {
   const env = process.env;
   t.after(() => { process.env = env; });
   process.env = { ...env, BROWSER_CDP_URL: 'http://cdp.invalid' };
@@ -35,11 +68,6 @@ test('logout is a write for one provider, never an external browser or a custom 
   assert.ok(!new Set<string>(READ_OPS).has('logout'));
   await assert.rejects(studio.call('logout', { provider: 'auto' }), /provider/);
   await assert.rejects(studio.call('logout', { provider: 'gemini' }), /外部浏览器/);
-  delete process.env.BROWSER_CDP_URL;
-  const file = path.join(home, 'selectors.json');
-  fs.writeFileSync(file, JSON.stringify({ gemini: { ...selectorsFor('gemini'), url: 'https://other.invalid/' } }), 'utf-8');
-  process.env.WIB_SELECTORS = file;
-  await assert.rejects(studio.call('logout', { provider: 'gemini' }), /自定义网站/);
   assert.equal(studio.busy, false);
 });
 
@@ -52,114 +80,125 @@ test('a stale studio draft cannot submit to a disabled channel', async (t) => {
   assert.equal(studio.busy, false);
 });
 
-test('local logout waits for the channel lock, isolates cookies and persists success only', async (t) => {
+test('a login counts for its own channel only, and who never had one hears so without a browser', async (t) => {
   const env = process.env;
-  t.after(async () => { await closeSharedSession(); process.env = env; });
+  t.after(async () => { await closeSharedSessions(); process.env = env; });
   process.env = { ...env, BROWSER_CDP_URL: '', BROWSER_PATH: process.execPath, WIB_SERIAL: '' };
-  const target = resolveBrowser();
-  const profileDir = profileDirFor(target);
-  fs.mkdirSync(profileDir, { recursive: true });
-  fs.writeFileSync(path.join(profileDir, 'DevToolsActivePort'), '2345\n/devtools/browser/mock', 'utf-8');
-  writeRunInfo({ browserId: target.id, keeperPid: process.pid, browserPid: process.pid, port: 2345, profileDir, visibility: 'headless', startedAt: '' });
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ webSocketDebuggerUrl: 'ws://127.0.0.1:2345/devtools/browser/mock' }));
-
-  const gpt = ['.chatgpt.com', 'chatgpt.com', 'auth.openai.com', '.openai.com'];
-  const gemini = ['.google.com', 'gemini.google.com', 'accounts.google.com'];
-  const muse = ['.muse.ai', 'muse.ai', 'www.muse.ai', 'auth.meta.com'];
-  const others = ['chatgpt.com.invalid', 'notgoogle.com', 'mail.google.com', 'foo.invalid', 'notmuse.ai', '.meta.com', '.facebook.com'];
-  let cookies = [...gpt, ...gemini, ...muse, ...others];
-  const locks: string[][] = [];
-  let fail = false;
-  const context = Object.assign(new EventEmitter(), {
-    async addInitScript() {},
-    async clearCookies({ domain }: { domain: RegExp }) {
-      locks.push(heldLocks().map((l) => l.key).sort());
-      if (fail) throw new Error('mock browser disconnected');
-      cookies = cookies.filter((host) => !domain.test(host));
-    },
-  });
-  t.mock.method(chromium, 'connectOverCDP', async () => Object.assign(new EventEmitter(), {
-    contexts: () => [context], isConnected: () => true, async close() {},
-  }));
-  const file = path.join(home, 'channels.json');
-  const events = new EventEmitter();
-  const channels = new Channels(file, () => { if (!channels.changingSession) events.emit('idle'); }, profileDir);
-  await channels.seen('chatgpt', 'logged_in');
-  await channels.seen('gemini', 'logged_in');
-  // An old check may have seen Google's session from ChatGPT. It cannot authorize
-  // any requests, even with Google cookies present and a warm browser connection.
-  const site = selectorsFor('gemini').url;
-  const disconnected = channels.stamp();
-  assert.equal(channels.view()[1].login, 'logged_out');
-  assert.equal(channels.view()[1].needsConnection, true);
-  assert.equal(channels.view()[1].checkedAt, undefined);
-  assert.equal(needsConnection('gemini', null, site), false);
-  assert.equal(needsConnection('gemini', profileDir, 'https://other.invalid/'), false);
-  assert.equal(needsConnection('chatgpt', profileDir, selectorsFor('chatgpt').url), false);
-  assert.deepEqual(await checkLogin(['gemini'], { shared: true }), { gemini: 'logged_out' });
+  const connect = t.mock.method(chromium, 'connectOverCDP', () => assert.fail('no browser is needed'));
+  const file = path.join(home, 'old-channels.json');
+  // From a version up to 0.9: one browser for all channels, which was signed in to all of them.
+  const before = { login: 'logged_in', checkedAt: 1 };
+  fs.writeFileSync(file, JSON.stringify({ chatgpt: before, gemini: before, muse: before }), 'utf-8');
+  const program = resolveBrowser().id;
+  const channels = new Channels(file, () => {}, program);
+  const states = () => channels.view().map((c) => [c.login, c.needsConnection, c.checkedAt]);
+  assert.deepEqual(states(), [['logged_out', undefined, undefined], ['logged_out', undefined, undefined], ['logged_out', true, undefined]]);
+  assert.ok(channels.view().every((c) => !c.problem), 'nothing to explain to a new user');
+  const profile = profileDirFor(program);
+  fs.mkdirSync(profile, { recursive: true });
+  for (const c of ['gemini', 'muse']) fs.writeFileSync(path.join(profile, `wib-${c}-connected.json`), 'true', 'utf-8');
+  assert.deepEqual(states(), [['logged_in', undefined, 1], ['logged_out', undefined, undefined], ['logged_out', true, undefined]], 'that browser is the one of ChatGPT now');
+  assert.deepEqual(channels.view().map((c) => /重新登录一次/.test(c.problem ?? '')), [false, true, true]);
+  assert.deepEqual(await checkLogin(['gemini', 'muse'], { shared: true }), { gemini: 'logged_out', muse: 'logged_out' });
   await assert.rejects(listModels('gemini'), { code: 'AUTH_REQUIRED' });
   await assert.rejects(generate({ provider: 'gemini', allowFallback: false },
     { prompt: 'must never reach Gemini', outputDir: home }, {}, { shared: true }), { code: 'AUTH_REQUIRED' });
-  assert.deepEqual(cookies, [...gpt, ...gemini, ...muse, ...others]);
+  assert.deepEqual(browsersUsedHere(), []);
+  connect.mock.restore();
 
-  setConnection('gemini', profileDir, site, true);
-  assert.notEqual(channels.stamp(), disconnected);
-  assert.equal(needsConnection('gemini', profileDir, site), false);
-  assert.equal(needsConnection('gemini', path.join(home, 'different-profile'), site), true);
-  const cleared = once(events, 'idle');
+  const stamp = channels.stamp();
+  mockBrowsers(t); // Now each has a profile.
+  assert.notEqual(channels.stamp(), stamp);
+  assert.deepEqual(states(), [['logged_in', undefined, 1], ['unknown', undefined, undefined], ['logged_out', true, undefined]], 'what was seen in the old browser says nothing about the new one');
+  assert.ok(channels.view().every((c) => !c.problem));
+  await channels.seen('gemini', 'logged_in');
+  assert.equal(channels.view()[1].login, 'logged_in');
+  assert.equal(new Channels(file, () => {}, 'chrome').view()[1].login, 'logged_out', 'nor about one of another program');
+  assert.equal(neverSignedIn('gemini', null, site('gemini')), false, 'a browser of the user');
+  assert.equal(neverSignedIn('gemini', path.join(home, 'nowhere'), 'https://other.invalid/'), false, 'a website of the user');
+});
+
+test('a logout waits for the tasks of its channel only, and leaves the browsers of the others alone', async (t) => {
+  const env = process.env;
+  t.after(async () => { await closeSharedSessions(); process.env = env; });
+  process.env = { ...env, BROWSER_CDP_URL: '', BROWSER_PATH: process.execPath, WIB_SERIAL: '' };
+  const program = resolveBrowser().id;
+  const mock = mockBrowsers(t);
+  const { jars, locks } = mock;
+  const kept = structuredClone(jars);
+  const file = path.join(home, 'channels.json');
+  const channels = new Channels(file, () => {}, program);
+  const state = (channel: (typeof ALL)[number]) => channels.view()[ALL.indexOf(channel)];
+  const idle = (channel: (typeof ALL)[number]) => until(() => !state(channel).busy);
+  setConnection('muse', profileDirFor(browserIdFor(program, 'muse')), site('muse'), true);
+  for (const channel of ALL) await channels.seen(channel, 'logged_in');
+
   await runExclusive('chatgpt', async () => {
     channels.logout('chatgpt');
-    assert.equal(channels.view()[0].busy, 'logout');
-    assert.throws(() => channels.logout('gemini'), /登录状态/);
+    assert.equal(state('chatgpt').busy, 'logout');
+    assert.deepEqual(ALL.map((c) => channels.changingSession(c)), [true, false, false]);
+    assert.throws(() => channels.logout('chatgpt'), /登录状态/);
     assert.throws(() => channels.login('chatgpt'), /退出登录/);
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(locks.length, 0);
+    // A picture is being made with ChatGPT. That is no reason to wait for Gemini.
+    channels.logout('gemini');
+    await idle('gemini');
+    assert.equal(state('gemini').login, 'logged_out');
+    assert.equal(state('chatgpt').busy, 'logout');
+    assert.deepEqual(jars, { ...kept, gemini: [] }, 'the Google account behind ChatGPT stays');
   });
-  await cleared;
-  assert.deepEqual(cookies, [...gemini, ...muse, ...others]);
-  assert.deepEqual(new Channels(file, () => {}, profileDir).view().map((c) => [c.id, c.login]), [['chatgpt', 'logged_out'], ['gemini', 'logged_in'], ['muse', 'logged_out']]);
+  await idle('chatgpt');
+  assert.deepEqual(jars, { ...kept, gemini: [], chatgpt: [] });
+  assert.deepEqual(locks, [['gemini', 'gemini-video'], ['chatgpt', 'chatgpt-video']]);
+  assert.deepEqual(new Channels(file, () => {}, program).view().map((c) => c.login), ['logged_out', 'logged_out', 'logged_in']);
+  assert.deepEqual(browsersUsedHere().sort(), ['custom', 'custom-gemini']);
 
-  fail = true;
-  channels.logout('gemini');
-  await once(events, 'idle');
-  assert.equal(channels.view()[1].login, 'logged_in');
-  assert.equal(needsConnection('gemini', profileDir, site), false);
-  assert.match(channels.view()[1].problem!, /无法确认退出登录/);
-  fail = false;
-  process.env.WIB_SERIAL = '1';
-  channels.logout('gemini');
-  await once(events, 'idle');
-  assert.equal(channels.view()[1].login, 'logged_out');
-  assert.equal(needsConnection('gemini', profileDir, site), true);
-  assert.equal(channels.view()[1].problem, undefined);
-  assert.deepEqual(cookies, [...muse, ...others]);
-  assert.deepEqual(locks, [['chatgpt', 'chatgpt-video'], ['gemini', 'gemini-video'], ['all-providers']]);
-
-  // Muse signs in through auth.meta.com. Other sites of Meta are none of our business.
-  delete process.env.WIB_SERIAL;
-  setConnection('muse', profileDir, selectorsFor('muse').url, true);
-  await channels.seen('muse', 'logged_in');
-  assert.equal(channels.view()[2].login, 'logged_in');
+  mock.fail = true;
+  channels.logout('muse');
+  await idle('muse');
+  assert.deepEqual([state('muse').login, state('muse').needsConnection], ['logged_in', undefined], 'only a success is remembered');
+  assert.match(state('muse').problem!, /无法确认退出登录/);
+  mock.fail = false;
   // A chat may be making a video with it right now.
-  const signedOut = once(events, 'idle');
   await runExclusive('muse-video', async () => {
     channels.logout('muse');
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 30));
     assert.equal(locks.length, 3);
   });
-  await signedOut;
-  assert.deepEqual(locks.at(-1), ['muse', 'muse-video']);
-  assert.equal(channels.view()[2].needsConnection, true);
-  assert.deepEqual(cookies, others);
+  await idle('muse');
+  assert.deepEqual([state('muse').login, state('muse').needsConnection, state('muse').problem], ['logged_out', true, undefined]);
+  assert.deepEqual(jars.muse, []);
+  process.env.WIB_SERIAL = '1';
+  channels.logout('chatgpt');
+  await idle('chatgpt');
+  assert.deepEqual(locks.at(-1), ['all-providers']);
   assert.deepEqual(heldLocks(), []);
+});
+
+test('two channels can be signed in to at the same time, each in a profile of its own', async (t) => {
+  const env = process.env;
+  t.after(() => { process.env = env; });
+  const own = path.join(home, 'two windows');
+  const prelude = path.join(own, 'home.cjs');
+  fs.mkdirSync(own);
+  fs.writeFileSync(prelude, "require('node:os').homedir = () => __dirname;\n", 'utf-8');
+  // In place of a browser: a program that does not know these switches and ends at once.
+  process.env = { ...env, BROWSER_CDP_URL: '', BROWSER_PATH: process.execPath, NODE_OPTIONS: '--require ' + JSON.stringify(prelude) };
+  const channels = new Channels(path.join(own, 'channels.json'), () => {}, resolveBrowser().id);
+  channels.login('chatgpt');
+  channels.login('gemini');
+  assert.deepEqual(channels.signingIn, ['chatgpt', 'gemini']);
+  assert.throws(() => channels.login('gemini'), /已经打开/);
+  assert.throws(() => channels.check(['gemini']), /登录窗口还开着/);
+  await until(() => !channels.signingIn.length);
+  assert.deepEqual(fs.readdirSync(path.join(own, '.web-image-bridge', 'profiles')).sort(), ['custom', 'custom-gemini']);
+  assert.deepEqual(channels.view().map((c) => /没有正常打开/.test(c.problem ?? '')), [true, true, false]);
 });
 
 test('Muse joins the automatic choice once the user has signed in to it, and is asked for only then', async (t) => {
   const env = process.env;
-  t.after(async () => { await closeSharedSession(); process.env = env; });
+  t.after(async () => { await closeSharedSessions(); process.env = env; });
   process.env = { ...env, BROWSER_CDP_URL: '', BROWSER_PATH: process.execPath, DEFAULT_PROVIDER_ORDER: '', DISABLED_PROVIDERS: '' };
   const profileDir = path.join(home, 'muse-profile');
-  const site = selectorsFor('muse').url;
   const order = (saved = {}) => providerOrder(routingEnv(saved, profileDir));
   assert.deepEqual(order(), ['chatgpt', 'gemini'], 'nothing changes for those who do not use it');
   assert.deepEqual(order({ preferredProvider: 'muse' }), ['chatgpt', 'gemini']);
@@ -167,11 +206,11 @@ test('Muse joins the automatic choice once the user has signed in to it, and is 
   assert.deepEqual(order({ disabledProviders: ['chatgpt', 'gemini'] }), ['muse'], 'the only one left is not swapped for one that is switched off');
   assert.deepEqual(order({ disabledProviders: ['chatgpt', 'gemini', 'muse'] }), []);
   fs.mkdirSync(profileDir, { recursive: true });
-  setConnection('muse', profileDir, site, true);
+  setConnection('muse', profileDir, site('muse'), true);
   assert.deepEqual(order(), ['chatgpt', 'gemini', 'muse']);
   assert.deepEqual(order({ preferredProvider: 'muse' }), ['muse', 'chatgpt', 'gemini']);
   assert.deepEqual(order({ disabledProviders: ['muse'] }), ['chatgpt', 'gemini']);
-  setConnection('muse', profileDir, site, false);
+  setConnection('muse', profileDir, site('muse'), false);
   assert.deepEqual(order(), ['chatgpt', 'gemini']);
   // A browser of the user's own does not tell whether Muse is signed in there.
   assert.deepEqual(providerOrder(routingEnv({}, null)), ['chatgpt', 'gemini']);
@@ -184,7 +223,7 @@ test('Muse joins the automatic choice once the user has signed in to it, and is 
   fs.writeFileSync(file, JSON.stringify({ chatgpt: selectorsFor('chatgpt'), gemini: selectorsFor('gemini') }), 'utf-8');
   process.env.WIB_SELECTORS = file;
   assert.deepEqual(order(), ['chatgpt', 'gemini']);
-  setConnection('muse', profileDir, site, true);
+  setConnection('muse', profileDir, site('muse'), true);
   assert.deepEqual(order(), ['chatgpt', 'gemini', 'muse']);
 });
 

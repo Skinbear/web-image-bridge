@@ -7,12 +7,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import { describeError } from '../errors.js';
-import { profileDirFor, resolveBrowser } from '../browser/session.js';
+import { browserIdFor, profileDirFor } from '../browser/profiles.js';
+import { resolveBrowser } from '../browser/session.js';
 import { heldLocks, serialMode } from '../browser/queue.js';
 import { PROJECT_ROOT } from '../providers/config.js';
 import { FileQuotaStore, QUOTA_STATE_FILE } from '../providers/quota-state.js';
 import { candidatesFor, MAKES, type RouteRequest } from '../providers/router.js';
-import { ASPECT_RATIO, MAX_REFERENCES, ProviderError, PROVIDERS, VIDEO_SECONDS } from '../providers/types.js';
+import { ASPECT_RATIO, MAX_REFERENCES, PROVIDER_LABEL, ProviderError, PROVIDERS, VIDEO_SECONDS } from '../providers/types.js';
 import { checkSwitchedOn, generate, listModels, makePreviews, quotaCooldowns, routingEnv } from '../runner.js';
 import { InvalidInputError, outputPath } from '../utils/input.js';
 import { readJson } from '../utils/json.js';
@@ -134,10 +135,10 @@ export class Studio {
     this.channels = new Channels(path.join(dir, 'channels.json'), () => {
       this.changed();
       this.jobs.start();
-    }, this.browser.profileDir);
+    }, this.browser.program);
     this.previews = new Previews(path.join(dir, 'previews'), async (files, side, each) => {
-      if (this.channels.signingIn || this.updates.running) throw new Error('the browser is unavailable during sign-in or updates');
-      return makePreviews(files, side, { shared: true }, each);
+      if (this.updates.running) throw new Error('the browser is unavailable during updates');
+      return makePreviews(files, side, { shared: true, avoid: this.channels.signingIn }, each);
     });
     this.jobs = new JobQueue({
       file: path.join(dir, 'jobs.json'),
@@ -150,8 +151,8 @@ export class Studio {
       },
       idsOf: (files) => this.library.byPath(files).map((i) => i.id),
       describe: describeError,
-      firstPlace: (route) => firstPlace(route, this.browser.profileDir),
-      onHold: () => this.channels.changingSession,
+      firstChannel: (route) => firstChannel(route, this.browser.museProfile),
+      onHold: (channel) => this.channels.changingSession(channel),
       onChange: this.changed,
       onDone: (job) => {
         // The browser is still running: have the small copies ready before a page asks for them.
@@ -322,6 +323,12 @@ export class Studio {
 
   // ----- operations ------------------------------------------------------------------------
 
+  /** A sign-in or sign-out takes the browser of this channel away from whatever works in it. The others go on. */
+  private requireFree(channel: Channel, what: string): void {
+    if (this.modelReads.has(channel)) throw new InvalidInputError(`正在刷新模型列表，请稍后再${what}。`);
+    if (this.jobs.uses(channel)) throw new InvalidInputError(`${PROVIDER_LABEL[channel]} 还有生成任务在运行。请等任务完成，或取消任务后再${what}。`);
+  }
+
   private readonly ops: { [K in OpName]: (p: Ops[K][0]) => Promise<Ops[K][1]> } = {
     state: async ({ since, waitMs = 0, muse }) => {
       const until = Date.now() + waitMs;
@@ -349,7 +356,7 @@ export class Studio {
     },
     list_models: async ({ provider }) => {
       if (provider === 'muse') return []; // It chooses by itself.
-      if (this.channels.changingSession) throw new InvalidInputError('请等登录或退出完成后再刷新模型。');
+      if (this.channels.changingSession(provider)) throw new InvalidInputError('请等登录或退出完成后再刷新模型。');
       const reading = this.modelReads.get(provider);
       if (reading) return reading;
       const models = listModels(provider).finally(() => this.modelReads.delete(provider));
@@ -457,14 +464,12 @@ export class Studio {
       return null;
     },
     login: async ({ provider }) => {
-      if (this.modelReads.size) throw new InvalidInputError('正在刷新模型列表，请稍后再登录。');
-      if (this.jobs.running) throw new InvalidInputError('还有生成任务在运行。请等任务完成，或取消任务后再登录。');
+      this.requireFree(provider, '登录');
       this.channels.login(provider);
       return null;
     },
     logout: async ({ provider }) => {
-      if (this.modelReads.size) throw new InvalidInputError('正在刷新模型列表，请稍后再退出登录。');
-      if (this.jobs.running) throw new InvalidInputError('还有生成任务在运行。请等任务完成，或取消任务后再退出登录。');
+      this.requireFree(provider, '退出登录');
       this.channels.logout(provider);
       return null;
     },
@@ -500,20 +505,19 @@ export class Studio {
 }
 
 /** Where a request starts: auto skips a platform that ran out of quota a moment ago (router.ts). */
-function firstPlace(route: RouteRequest, profileDir: string | null): string {
-  if (route.kind === 'video') return 'video'; // Minutes long, and pictures of Muse need not wait for it.
+function firstChannel(route: RouteRequest, museProfile: string | null): Channel | undefined {
   const saved = readSettings();
-  const candidates = candidatesFor({ ...route, allowFallback: route.allowFallback ?? saved.allowFallback }, routingEnv(saved, profileDir));
-  if (candidates.length < 2 || (route.provider ?? 'auto') !== 'auto') return candidates[0] ?? 'none';
+  const candidates = candidatesFor({ ...route, allowFallback: route.allowFallback ?? saved.allowFallback }, routingEnv(saved, museProfile));
+  if (candidates.length < 2 || (route.provider ?? 'auto') !== 'auto') return candidates[0];
   const cooling = quotaCooldowns(candidates);
   return candidates.find((p) => !cooling[p]) ?? candidates[0];
 }
 
-function browserInfo(): { label: string; profileDir: string | null } {
+function browserInfo(): { label: string; program: string | null; museProfile: string | null } {
   try {
-    const target = resolveBrowser();
-    return { label: target.label, profileDir: target.cdpUrl ? null : profileDirFor(target) };
+    const { label, id: program, cdpUrl } = resolveBrowser();
+    return { label, program, museProfile: cdpUrl ? null : profileDirFor(browserIdFor(program, 'muse')) };
   } catch {
-    return { label: '没有找到 Edge / Chrome / Brave', profileDir: null };
+    return { label: '没有找到 Edge / Chrome / Brave', program: null, museProfile: null };
   }
 }

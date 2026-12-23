@@ -7,24 +7,32 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { PROVIDERS } from '../providers/types.js';
 import { cancellable } from '../utils/cancel.js';
 import { APP_HOME, createLogger } from '../utils/logger.js';
 import { pidAlive, readLock, withFileLock } from '../utils/file-lock.js';
+import { platformOf } from './profiles.js';
 
 const log = createLogger('queue');
 const LOCK_DIR = path.join(APP_HOME, 'run', 'locks');
 
 const queues = new Map<string, { tail: Promise<void>; size: number }>();
 
-/** Locks currently held by live processes (used by status and by the keeper's idle check). */
-export function heldLocks(): { key: string; pid: number; at: string }[] {
+export interface HeldLock {
+  key: string;
+  pid: number;
+  at: string;
+}
+
+/** Locks currently held by live processes. */
+export function heldLocks(): HeldLock[] {
   let files: string[] = [];
   try {
     files = fs.readdirSync(LOCK_DIR).filter((f) => f.endsWith('.lock'));
   } catch {
     return [];
   }
-  const out: { key: string; pid: number; at: string }[] = [];
+  const out: HeldLock[] = [];
   for (const f of files) {
     const l = readLock(path.join(LOCK_DIR, f));
     if (l && pidAlive(l.pid)) out.push({ key: f.replace(/\.lock$/, ''), pid: l.pid, at: l.at });
@@ -33,8 +41,20 @@ export function heldLocks(): { key: string; pid: number; at: string }[] {
 }
 
 /**
+ * The locks of tasks that work in this browser. One that names no platform counts for every browser: WIB_SERIAL,
+ * and the tasks of a version up to 0.9 that still runs, where all platforms shared ChatGPT's.
+ */
+export function locksOn(browserId: string): HeldLock[] {
+  const mine = platformOf(browserId);
+  return heldLocks().filter(({ key }) => {
+    const platform = PROVIDERS.find((p) => key === p || key.startsWith(`${p}-`));
+    return !platform || platform === mine;
+  });
+}
+
+/**
  * Lock key for a provider task. Default: one lock per provider (different providers run in
- * parallel in the shared browser). WIB_SERIAL=1: one lock for everything (strictly serial).
+ * parallel, each in its own browser). WIB_SERIAL=1: one lock for everything (strictly serial).
  */
 export function lockKeyFor(provider: string): string {
   return serialMode() ? 'all-providers' : provider;
@@ -42,6 +62,8 @@ export function lockKeyFor(provider: string): string {
 
 /** The videos of a provider have a lock of their own: a video takes minutes, and must not hold up its pictures. */
 export const videosOf = (provider: string): string => `${provider}-video`;
+/** Pictures that are scaled in the browser of this provider. */
+export const previewsOf = (provider: string): string => `${provider}-preview`;
 
 /** The locks of everything that uses a provider's login, in the order in which to take them (the longest wait first). */
 export function loginLocks(provider: string): string[] {

@@ -416,7 +416,7 @@ export function useReady(): App & { state: StudioState } {
 export const hints = (recovery: readonly string[]) => recovery.filter((l) => !/终端运行|PowerShell|CLI|config\/|timeout_ms/.test(l));
 
 /** Muse is an addition: until the user has signed in to it, pictures do without it, and nothing makes videos. */
-export const isUsable = (c: ChannelView, kind: Kind) => !!c.on[kind] && !(c.id === 'muse' && c.needsConnection);
+export const isUsable = (c: ChannelView, kind: Kind) => !!c.on[kind] && !c.needsConnection;
 /** muse.ai */
 export const siteName = (c: ChannelView) => c.site.replace(/^https?:\/\/([^/]+).*$/, '$1');
 

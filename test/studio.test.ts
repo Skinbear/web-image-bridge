@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { describeError } from '../src/errors.js';
 import type { RoutedResult, RouteRequest } from '../src/providers/router.js';
-import type { RunHooks } from '../src/providers/types.js';
+import type { ProviderName, RunHooks } from '../src/providers/types.js';
 import { JobQueue, type JobDeps } from '../src/studio/jobs.js';
 import { Library, recordGenerated } from '../src/studio/library.js';
 import { Previews } from '../src/studio/previews.js';
@@ -282,7 +282,7 @@ test('previews: a page never waits long, what is looked at comes before what was
 });
 
 describe('jobs', () => {
-  function queue(generate: (prompt: string, hooks: RunHooks, route: RouteRequest) => Promise<string[]>, file = path.join(newDir(), 'jobs.json'), onHold = () => false) {
+  function queue(generate: (prompt: string, hooks: RunHooks, route: RouteRequest) => Promise<string[]>, file = path.join(newDir(), 'jobs.json'), onHold = (_: ProviderName) => false) {
     const ended: string[] = [];
     const deps: JobDeps = {
       file,
@@ -292,13 +292,14 @@ describe('jobs', () => {
       },
       idsOf: (files) => files.map((f) => 'id-' + f),
       describe: describeError,
-      firstPlace: (route) => (route.kind === 'video' ? 'video' : route.provider === 'gemini' ? 'gemini' : 'chatgpt'),
+      firstChannel: (route) => (route.kind === 'video' ? 'muse' : route.provider === 'gemini' ? 'gemini' : 'chatgpt'),
       onChange: () => undefined,
       onHold,
       onDone: (job) => ended.push(job.request.prompt),
     };
     return { queue: new JobQueue(deps), ended, file, deps };
   }
+  const running = (q: JobQueue) => q.list().filter((j) => j.status === 'running').length;
   const states = (q: JobQueue) => Object.fromEntries(q.list().map((j) => [j.request.prompt, j.status]));
 
   test('a library or preview error after saving is not a generation failure', async () => {
@@ -345,19 +346,19 @@ describe('jobs', () => {
 
   test('four videos of one batch leave the pictures their own places, unless everything is done one by one', async (t) => {
     t.after(() => { delete process.env.WIB_SERIAL; });
-    const running: string[] = [];
+    const started: string[] = [];
     let release!: () => void;
     const ended = new Promise<void>((r) => (release = r));
     const { queue: q } = queue(async (prompt) => {
-      running.push(prompt);
+      started.push(prompt);
       await ended;
       return [];
     });
-    const count = (prompt: string) => running.filter((p) => p === prompt).length;
+    const count = (prompt: string) => started.filter((p) => p === prompt).length;
     await q.submit({ prompt: 'film', kind: 'video', count: 4 });
     await q.submit({ prompt: 'picture', count: 4 });
     await q.submit({ prompt: 'elsewhere', provider: 'gemini' });
-    await until(() => running.length === 8);
+    await until(() => started.length === 8);
     await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual([count('film'), count('picture'), count('elsewhere')], [4, 4, 0]);
     release();
@@ -365,7 +366,7 @@ describe('jobs', () => {
     assert.equal(count('elsewhere'), 1);
     process.env.WIB_SERIAL = '1';
     const { queue: one } = queue(async (prompt) => {
-      assert.equal(one.running, 1);
+      assert.equal(running(one), 1);
       return [prompt];
     });
     await one.submit({ prompt: 'film', kind: 'video', count: 2 });
@@ -423,7 +424,7 @@ describe('jobs', () => {
     assert.equal(waiting.status, 'canceled');
     await q.cancel(jobs[1].id);
     await q.cancel(jobs[0].id);
-    await until(() => q.running === 3 && other.status === 'running');
+    await until(() => running(q) === 3 && other.status === 'running');
     assert.ok(seen[0].reason instanceof CancelledError && seen[1].reason instanceof CancelledError);
     assert.deepEqual(jobs.map((j) => j.status), ['canceled', 'canceled', 'running', 'running']);
     assert.equal(later.status, 'queued', 'another batch on the same platform still waits');
@@ -431,7 +432,7 @@ describe('jobs', () => {
     assert.deepEqual(q.list().map((j) => j.id), [later.id, other.id, jobs[3].id, jobs[2].id], 'only finished jobs can be removed');
     await q.cancel(later.id);
     q.abortAll();
-    await until(() => q.running === 0);
+    await until(() => running(q) === 0);
     assert.equal(q.active, 0);
     assert.deepEqual(ended, []);
   });
@@ -471,23 +472,44 @@ describe('jobs', () => {
     await q.cancel(jobs[0].id);
     await until(() => jobs[1].status === 'running');
     q.abortAll();
-    await until(() => q.running === 0);
+    await until(() => running(q) === 0);
     assert.deepEqual(jobs.map((j) => j.status), ['canceled', 'canceled', 'queued'], 'shutdown must not launch more jobs');
   });
 
-  test('jobs wait while the sign-in window is open', async () => {
-    let started = 0;
+  test('jobs wait while the sign-in window of their channel is open, those of other channels do not', async () => {
+    const started: string[] = [];
     let open = true;
-    const { queue: q } = queue(async () => {
-      started++;
+    const { queue: q } = queue(async (prompt) => {
+      started.push(prompt);
       return [];
-    }, undefined, () => open);
+    }, undefined, (channel) => open && channel === 'chatgpt');
     await q.submit({ prompt: 'a' });
-    assert.deepEqual([started, q.running, q.active], [0, 0, 1]);
+    await q.submit({ prompt: 'g', provider: 'gemini' });
+    await until(() => q.active === 1);
+    assert.deepEqual([started, states(q)], [['g'], { a: 'queued', g: 'done' }]);
     open = false;
     q.start();
     await until(() => q.active === 0);
-    assert.equal(started, 1);
+    assert.deepEqual(started, ['g', 'a']);
+  });
+
+  test('a channel is in use by the job that works there, also when it began with another one', async () => {
+    let move!: () => void;
+    const moved = new Promise<void>((r) => (move = r));
+    const { queue: q } = queue(async (_, hooks) => {
+      await moved;
+      hooks.onProvider?.('gemini'); // The first one ran out of quota.
+      return new Promise<string[]>(() => undefined);
+    });
+    const used = () => (['chatgpt', 'gemini', 'muse'] as const).filter((c) => q.uses(c));
+    const [job] = await q.submit({ prompt: 'a' });
+    await q.submit({ prompt: 'waits' });
+    assert.deepEqual(used(), ['chatgpt']);
+    move();
+    await until(() => job.provider === 'gemini');
+    assert.deepEqual(used(), ['gemini']);
+    q.abortAll();
+    await until(() => !used().length);
   });
 
   test('jobs of a service that ended are reported, not repeated', async () => {

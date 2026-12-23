@@ -1,8 +1,8 @@
 /**
  * Shared-browser broker.
  *
- * One browser per profile is shared by every web-image-bridge process (CLI runs in parallel,
- * the MCP server, inspect ...). The first caller spawns a detached *keeper* process which starts
+ * Every platform has one browser (profiles.ts), shared by every web-image-bridge process (CLI runs in
+ * parallel, the MCP server, inspect ...). The first caller spawns a detached *keeper* process which starts
  * the browser as a plain process with `--remote-debugging-port=0`, writes
  * ~/.web-image-bridge/run/browser-<id>.json, and closes the browser after it has been idle.
  * Everybody else just connects over CDP (127.0.0.1 only) and works in its own window.
@@ -15,7 +15,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readJson, writeJsonAtomic } from '../utils/json.js';
 import { APP_HOME, createLogger } from '../utils/logger.js';
-import { heldLocks } from './queue.js';
+import { profileDirFor } from './profiles.js';
+import { locksOn } from './queue.js';
 import { pidAlive, withFileLock } from '../utils/file-lock.js';
 import { satisfies, type Visibility } from './visibility.js';
 
@@ -73,7 +74,7 @@ export async function cdpAlive(port: number, endpoint?: string): Promise<boolean
 export function readRunInfo(id: string): RunInfo | null {
   try {
     const info = readJson(runFile(id)) as RunInfo;
-    if (info.browserId !== id || info.profileDir !== path.join(APP_HOME, 'profiles', id)) return null;
+    if (info.browserId !== id || info.profileDir !== profileDirFor(id)) return null;
     return info;
   } catch {
     return null;
@@ -90,7 +91,7 @@ export function removeRunInfo(id: string, onlyIfKeeper?: number): void {
   fs.rmSync(runFile(id), { force: true });
 }
 
-/** The running shared browser for this profile, or null. */
+/** The running shared browser with this id, or null. */
 export async function liveRunInfo(id: string): Promise<RunInfo | null> {
   const info = readRunInfo(id);
   if (!info || !pidAlive(info.keeperPid) || !pidAlive(info.browserPid)) return null;
@@ -104,13 +105,20 @@ export async function liveRunInfo(id: string): Promise<RunInfo | null> {
   return null;
 }
 
+/** All that run, also those of another program that was the default before. */
+export async function runningBrowsers(): Promise<RunInfo[]> {
+  const files = fs.existsSync(RUN_DIR) ? fs.readdirSync(RUN_DIR) : [];
+  const ids = files.map((f) => /^browser-(.+)\.json$/.exec(f)?.[1]).filter((id) => id !== undefined);
+  return (await Promise.all(ids.map(liveRunInfo))).filter((info) => info !== null);
+}
+
 export const cdpUrlFor = (info: RunInfo) => `http://127.0.0.1:${info.port}`;
 
 /** Call inside the launch lock. A task that starts after unpublication must
  * wait for that lock, and an earlier task has already published its task lock. */
 export function unpublishIfIdle(info: RunInfo, ownLocks: readonly string[] = []): boolean {
   removeRunInfo(info.browserId, info.keeperPid);
-  if (!heldLocks().some((l) => l.pid !== process.pid || !ownLocks.includes(l.key))) return true;
+  if (!locksOn(info.browserId).some((l) => l.pid !== process.pid || !ownLocks.includes(l.key))) return true;
   writeRunInfo(info);
   return false;
 }
@@ -180,11 +188,11 @@ export async function ensureSharedBrowser(target: KeeperTarget, wanted: Visibili
   });
 }
 
-async function stopUnderLaunchLock(id: string, force: boolean): Promise<boolean> {
+async function stopUnderLaunchLock(id: string, force: boolean, ownLocks?: readonly string[]): Promise<boolean> {
   const info = await liveRunInfo(id);
   if (!info) return false;
   if (force) removeRunInfo(id, info.keeperPid);
-  else if (!unpublishIfIdle(info)) throw new Error('The shared browser is busy');
+  else if (!unpublishIfIdle(info, ownLocks)) throw new Error('The shared browser is busy');
   await closeBrowser(info);
   return true;
 }
@@ -196,8 +204,8 @@ export async function stopSharedBrowser(id: string, { force = false } = {}): Pro
 
 /** Keep the profile reserved from idle shutdown until the native login process exits.
  * A competing keeper or login window must wait for the browser to flush its cookies. */
-export function withLoginWindow<T>(id: string, fn: (stopped: boolean) => Promise<T>): Promise<T> {
-  return withLaunchLock(id, async () => fn(await stopUnderLaunchLock(id, false)));
+export function withLoginWindow<T>(id: string, fn: (stopped: boolean) => Promise<T>, ownLocks?: readonly string[]): Promise<T> {
+  return withLaunchLock(id, async () => fn(await stopUnderLaunchLock(id, false, ownLocks)));
 }
 
 /** Ask the verified browser to flush cookies and exit. Only its keeper owns a

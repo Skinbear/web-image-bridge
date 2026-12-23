@@ -5,7 +5,7 @@
 import { serialMode } from '../browser/queue.js';
 import type { ErrorReport } from '../errors.js';
 import type { RoutedResult, RouteRequest } from '../providers/router.js';
-import type { MediaKind, RunHooks } from '../providers/types.js';
+import type { MediaKind, ProviderName, RunHooks } from '../providers/types.js';
 import { CancelledError } from '../utils/cancel.js';
 import { createLogger } from '../utils/logger.js';
 import { newId } from './library.js';
@@ -24,11 +24,11 @@ export interface JobDeps {
   /** Library ids of the saved files. */
   idsOf: (files: string[]) => string[];
   describe: (e: unknown, provider?: string) => ErrorReport;
-  /** Where a request would start (a platform, or its videos). Separate batches in the same place stay in order. */
-  firstPlace: (route: RouteRequest) => string;
+  /** The platform a request would start with. Separate batches of one platform and kind stay in order. */
+  firstChannel: (route: RouteRequest) => ProviderName | undefined;
   onChange: () => void;
-  /** Queued jobs wait while this is true; call start() when it no longer is. */
-  onHold?: () => boolean;
+  /** Queued jobs of this platform wait while this is true; call start() when it no longer is. */
+  onHold?: (channel: ProviderName) => boolean;
   onDone?: (job: Job) => void;
 }
 
@@ -62,7 +62,7 @@ export class JobQueue {
   private readonly store: JsonStore<Job[]>;
   /** Oldest first. The file only follows it: this process is the only writer. */
   private jobs: Job[];
-  private readonly runningJobs = new Map<string, { kind: MediaKind; place: string; batchId?: string; abort: AbortController }>();
+  private readonly runningJobs = new Map<string, { kind: MediaKind; channel?: ProviderName; batchId?: string; abort: AbortController }>();
   private stopping = false;
 
   constructor(private readonly deps: JobDeps) {
@@ -77,8 +77,9 @@ export class JobQueue {
     }
   }
 
-  get running(): number {
-    return this.runningJobs.size;
+  /** A running job works with this platform, or is about to. */
+  uses(channel: ProviderName): boolean {
+    return [...this.runningJobs].some(([id, r]) => (this.jobs.find((j) => j.id === id)?.provider ?? r.channel) === channel);
   }
 
   get active(): number {
@@ -119,9 +120,9 @@ export class JobQueue {
     return { kind, provider, allowFallback };
   }
 
-  /** Independent pages in a batch can draw together. Other batches wait until their place is free. */
+  /** Independent pages in a batch can draw together. Other batches wait until their platform is free. */
   start(): void {
-    if (this.stopping || this.deps.onHold?.()) return;
+    if (this.stopping) return;
     const serial = serialMode();
     let started = false;
     for (const job of this.jobs) {
@@ -130,10 +131,12 @@ export class JobQueue {
       const running = [...this.runningJobs.values()];
       const { batchId, request: { kind = 'image' } } = job;
       if (running.filter((r) => r.kind === kind).length >= MAX_PARALLEL) continue;
-      const place = this.deps.firstPlace(this.route(job));
-      if (running.some((r) => r.place === place && (!batchId || r.batchId !== batchId))) continue;
+      const channel = this.deps.firstChannel(this.route(job));
+      if (channel && this.deps.onHold?.(channel)) continue;
+      // By kind: a video takes minutes, and pictures of the same platform need not wait for it.
+      if (running.some((r) => r.kind === kind && r.channel === channel && (!batchId || r.batchId !== batchId))) continue;
       const abort = new AbortController();
-      this.runningJobs.set(job.id, { kind, place, batchId, abort });
+      this.runningJobs.set(job.id, { kind, channel, batchId, abort });
       started = true;
       void this.run(job, abort.signal).finally(() => {
         this.runningJobs.delete(job.id);
