@@ -28,6 +28,9 @@ export function cliCommand(args: string): string {
   return `node ${/\s/.test(cli) ? `"${cli}"` : cli} ${args}`;
 }
 
+/** After an update. Claude Desktop goes on running when its window is closed. */
+export const RESTART_CLIENT = '完全退出这个客户端再打开（Claude 要从右下角托盘图标退出，只关窗口不行）';
+
 const LOGS_DIR = path.join(APP_HOME, 'logs');
 
 const PROVIDER_FIRST = new RegExp(`^(${PROVIDERS.join('|')})\\b`);
@@ -57,6 +60,8 @@ function platformLine(a: FailedAttempt): string {
     }
     case 'AUTH_REQUIRED':
       return `${who}：未登录或登录已失效`;
+    case 'RESTART_REQUIRED':
+      return `${who}：读不到登录，生图工具更新后这个客户端还没有重启`;
     case 'CAPTCHA_REQUIRED':
       return `${who}：出现人机验证，需要手动完成`;
     default:
@@ -68,6 +73,7 @@ function platformFix(a: FailedAttempt): string[] {
   const who = PROVIDER_LABEL[a.provider];
   const login = cliCommand(`login -P ${a.provider}`);
   if (a.code === 'AUTH_REQUIRED') return [`登录 ${who}：在终端运行 ${login} ，在弹出的窗口中手动登录后关闭窗口，再重新生图。`];
+  if (a.code === 'RESTART_REQUIRED') return [`${RESTART_CLIENT}，再重新生图。`];
   if (a.code === 'CAPTCHA_REQUIRED') return [`${who} 人机验证：在终端运行 ${login} ，在窗口中手动完成验证后关闭窗口。`, VISIBILITY_TIP(a.provider)];
   if (a.code === 'QUOTA_EXCEEDED') return [`${who}：等额度恢复后再试${a.retryHint ? `（${a.retryHint}）` : ''}，不要连续重试。`];
   return [];
@@ -132,6 +138,13 @@ export function describeError(e: unknown, providerHint?: string): ErrorReport {
           reason: `${p} 未登录或登录已过期，需要你手动${p === 'muse' ? '' : '重新'}登录（不要重试${make}）。${video ? '视频只能由 Muse 生成。' : ''}`,
           recovery: [`在终端运行：${login}`, `在弹出的浏览器窗口中手动登录，完成后关闭该窗口，再重新${make}。`],
         };
+      case 'RESTART_REQUIRED':
+        return {
+          ...base,
+          code: e.code,
+          reason: `生图工具已经更新，但这个客户端还在运行旧版本，读不到 ${p} 的登录（不要重试${make}）。${video ? '视频只能由 Muse 生成。' : ''}`,
+          recovery: [`${RESTART_CLIENT}，再重新${make}。`, `重启后仍然提示未登录时，再在终端运行：${login}`],
+        };
       case 'CAPTCHA_REQUIRED':
         return {
           ...base,
@@ -179,9 +192,10 @@ export function describeError(e: unknown, providerHint?: string): ErrorReport {
         return {
           ...base,
           code: e.code,
-          reason: `${video ? '参考文件' : '参考图'}上传到 ${p} 失败，或有确认弹窗挡住了上传。`,
+          reason: `${video ? '参考文件' : '参考图'}没有传到 ${p}：网页没有加载好，或有确认弹窗挡住了上传。提示词还没有发送。`,
           recovery: [
-            `用可见窗口运行一次并手动确认弹窗：PowerShell 里运行 $env:SHOW_BROWSER="1"; ${cliCommand(`${command} ${p} -p "test" -r <${video ? '参考文件' : '参考图'}路径>`)}`,
+            '再试一次，不会重复生成。',
+            `仍失败时用可见窗口运行一次，看看有没有要手动确认的弹窗：PowerShell 里运行 $env:SHOW_BROWSER="1"; ${cliCommand(`${command} ${p} -p "test" -r <${video ? '参考文件' : '参考图'}路径>`)}`,
           ],
         };
       case 'TIMEOUT':

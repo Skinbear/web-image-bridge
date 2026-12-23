@@ -265,13 +265,15 @@ node dist\cli.js video -p "让猫转过头来看镜头" -r D:\pics\cat.jpg --ar 
 | 错误码 | 含义与处理 |
 |---|---|
 | `AUTH_REQUIRED` / `ALL_AUTH_REQUIRED` | 未登录或登录过期：菜单 →「登录账号」 |
+| `RESTART_REQUIRED` | 更新后客户端还没有重启，旧程序读不到登录：完全退出客户端再打开（Claude 要从右下角托盘图标退出），不用重新登录 |
 | `CAPTCHA_REQUIRED` | 需要人机验证：菜单 →「登录账号」，在窗口里手动完成 |
 | `QUOTA_EXCEEDED` / `ALL_QUOTAS_EXCEEDED` | 额度用完，按提示的时间再试 |
 | `ALL_PROVIDERS_UNAVAILABLE` | 所有平台都不可用，查看逐个平台列出的原因，可能都需要人机验证 |
 | `REFUSED` | 平台拒绝了提示词（内容政策） |
 | `TIMEOUT` | 等待超时。图片或视频可能仍在生成，先到网页历史里看看 |
 | `PAGE_NOT_READY` | 网页加载太慢，模型选择按钮没有出现；再试一次，仍失败时检查网络或代理 |
-| `PROMPT_NOT_FOUND` / `SUBMIT_FAILED` / `UPLOAD_FAILED` | 找不到输入框、提交失败、参考文件上传失败，多半是网站改版。Muse 找不到输入框时，先看它的初次设置有没有做完 |
+| `UPLOAD_FAILED` | 参考文件没有传上去，多半是网页没有加载好（程序已经自动重放过）。提示词还没有发送，可以直接再试一次；一直失败可能是网站改版 |
+| `PROMPT_NOT_FOUND` / `SUBMIT_FAILED` | 找不到输入框、提交失败，多半是网站改版。Muse 找不到输入框时，先看它的初次设置有没有做完 |
 | `NO_IMAGES` / `DOWNLOAD_FAILED` | 没找到图片、视频或保存失败。先检查输出目录与网页对话记录，避免重复生成 |
 | `BROWSER_BUSY` | 登录窗口占用资料、浏览器关闭超时或运行中的任务需要不同显示模式。关闭登录窗口或等其他任务完成后再试 |
 | `BROWSER_NOT_FOUND` | 没有找到 Edge / Chrome / Brave |

@@ -10,14 +10,13 @@ import { describeError } from '../errors.js';
 import { browserIdFor, profileDirFor } from '../browser/profiles.js';
 import { resolveBrowser } from '../browser/session.js';
 import { heldLocks, serialMode } from '../browser/queue.js';
-import { PROJECT_ROOT } from '../providers/config.js';
 import { FileQuotaStore, QUOTA_STATE_FILE } from '../providers/quota-state.js';
 import { candidatesFor, MAKES, type RouteRequest } from '../providers/router.js';
 import { ASPECT_RATIO, MAX_REFERENCES, PROVIDER_LABEL, ProviderError, PROVIDERS, VIDEO_SECONDS } from '../providers/types.js';
 import { checkSwitchedOn, generate, listModels, makePreviews, quotaCooldowns, routingEnv } from '../runner.js';
 import { InvalidInputError, outputPath } from '../utils/input.js';
-import { readJson } from '../utils/json.js';
 import { defaultOutputDir, polishSetting, promptRule, readSettings, saveSettings, SETTINGS_FILE, TIMEOUT_MS, type Settings } from '../utils/settings.js';
+import { VERSION } from '../utils/version.js';
 import { Channels } from './channels.js';
 import { JobQueue } from './jobs.js';
 import { Library, newId, STUDIO_DIR } from './library.js';
@@ -26,8 +25,6 @@ import { openFile, openFolder, openUrl, revealFile } from './shell.js';
 import { fileStamp, JsonStore } from './store.js';
 import { Updates } from './updates.js';
 import { MAX_SELECTION, REASONING, type Channel, type ImageSize, type ImageView, type LibraryItem, type OpName, type Ops, type SavedPrompt, type StudioSettings, type StudioState } from './types.js';
-
-const VERSION = (readJson(path.join(PROJECT_ROOT, 'package.json')) as { version: string }).version;
 
 // ----- parameters ------------------------------------------------------------------------
 

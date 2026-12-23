@@ -50,16 +50,25 @@ function picker(chatgpt) {
     </div>`;
 }
 
-/** A page that is still loading: no picker at all, or one that ignores the first click. */
+/** A page that is still loading: no picker at all, one that ignores the first click, or a composer that is drawn again and loses its file. */
 function fixture(chatgpt, loading) {
   // The old gallery image and small preview must never win over the actual download.
   return `<!DOCTYPE html><meta charset="utf-8">
     <textarea hidden></textarea><textarea id="prompt"></textarea>
     ${loading === 'no picker' ? '' : picker(chatgpt)}
+    <form><input type="file"></form>
     <button id="send" onclick="submitPrompt()">Send</button>
     <a href="/c/${oldId}">History</a><div id="results"></div>
     <script>
       let model, strength = 0, ignore = ${loading === 'first click lost'};
+      const form = document.querySelector('form');
+      const attach = () => form.firstChild.addEventListener('change', e => {
+        const img = new Image();
+        img.src = URL.createObjectURL(e.target.files[0]);
+        form.append(img);
+      });
+      if (${loading === 'file lost'}) setTimeout(() => { form.innerHTML = '<input type="file">'; attach(); }, 3000);
+      else attach();
       document.addEventListener('click', e => {
         if (ignore && e.target.dataset.testId) { ignore = false; e.stopPropagation(); }
       }, true);
@@ -89,6 +98,8 @@ function fixture(chatgpt, loading) {
       async function submitPrompt(){
         const prompt = document.querySelector('#prompt').value;
         const batch = prompt === 'parallel fixture';
+        const files = form.querySelectorAll('img').length;
+        if (files !== (prompt === 'reference fixture' ? 1 : 0)) { fetch('/bad-files', {method: 'POST'}); return; }
         if ((batch || prompt === 'slow fixture') && (!menu.hidden || model !== (location.pathname === '/images' ? 'Test' : 'Neon') || strength !== 3)) {
           fetch('/bad-picker', {method: 'POST'});
           return;
@@ -130,6 +141,7 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
   const drawing = { '/draw/gemini': [], '/draw/chatgpt': [] };
   let claims = 0;
   let pickerFailures = 0;
+  let fileFailures = 0;
   const guestPages = [];
   /** What the next Gemini pages lack, one entry per page. */
   const loading = [];
@@ -144,6 +156,7 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
       return;
     }
     if (req.url === '/bad-picker') pickerFailures++;
+    if (req.url === '/bad-files') fileFailures++;
     if (req.url === '/claim') {
       res.end('3333333' + ++claims + '-3333-3333-3333-333333333333');
       return;
@@ -178,6 +191,7 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
     const common = {
       promptInput: ['textarea'], sendButton: ['#send'], loggedOutIndicators: [], busyIndicators: [],
       responseContainer: ['#results'], generatedImage: ['#results img'], conversationLinks: ['a[href]'],
+      fileInput: ['form input'], uploadStrategy: ['input'], uploadPreview: ["form img[src^='blob:']"],
       downloadContainer: [], downloadButton: ['#results a'], errorTexts: [], fullSizeUrlRewrite: [],
       timeouts: { navigationMs: 10000, promptReadyMs: 3000, controlsMs: 1500, submitMs: 3000, generateMs: 12000, stableMs: 100, pollMs: 60 },
     };
@@ -317,6 +331,14 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
     loading.push('no picker');
     const unread = await client.callTool({ name: 'query_web_image_studio', arguments: { op: 'list_models', params: { provider: 'gemini' } } });
     assert.ok(unread.isError && unread.content[0].text.includes('没有加载完'), unread.content[0].text);
+    // A reference that the page has lost is added again, and only then the prompt goes out.
+    const reference = state.images[slow.images[0]].path;
+    for (const page of ['', 'file lost']) {
+      loading.push(page);
+      const drawn = await client.callTool({ name: 'generate_web_image', arguments: { provider: 'gemini', allow_fallback: false, prompt: 'reference fixture', reference_images: [reference] } });
+      assert.ok(!drawn.isError, drawn.content[0].text);
+    }
+    assert.equal(fileFailures, 0, 'each prompt went out with exactly one file');
     assert.equal(loading.length, 0);
 
     assert.deepEqual(fs.readdirSync(stray), [], 'every download of the parallel pages was taken');

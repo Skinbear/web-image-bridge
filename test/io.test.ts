@@ -14,6 +14,7 @@ import { detectImageExt, imageMarkdown, ImageSaver, imageSize, sanitizeBaseName 
 import { InvalidInputError } from '../src/utils/input.js';
 import { readJson } from '../src/utils/json.js';
 import { readSettings, saveSettings } from '../src/utils/settings.js';
+import { replacedBy, VERSION } from '../src/utils/version.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-io-'));
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -25,6 +26,17 @@ function png(byte = 0) {
   bytes.writeUInt32BE(768, 20);
   return bytes;
 }
+
+test('a running process notices that an update has replaced it, and nothing else', (t) => {
+  assert.match(VERSION, /^\d+\.\d+\.\d+$/);
+  assert.equal(replacedBy(), undefined);
+  let onDisk = '{"version": "99.0.0"}';
+  const read = t.mock.method(fs, 'readFileSync', () => onDisk);
+  assert.equal(replacedBy(), '99.0.0');
+  onDisk = ''; // in the middle of the update
+  assert.equal(replacedBy(), undefined);
+  read.mock.restore();
+});
 
 test('saving never replaces another task’s image and metadata follows successful, distinct writes', () => {
   const a = new ImageSaver(dir, 'chatgpt', 'test', 'name.jpg');

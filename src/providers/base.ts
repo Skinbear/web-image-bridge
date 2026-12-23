@@ -69,6 +69,9 @@ function cssAttrEscape(v: string): string {
 const QUOTA_MAY_EXPLAIN: ReadonlySet<ProviderErrorCode> = new Set(['PROMPT_NOT_FOUND', 'PAGE_NOT_READY', 'SUBMIT_FAILED', 'UPLOAD_FAILED', 'TIMEOUT', 'NO_IMAGES']);
 /** Cloudflare's "Just a moment" page usually clears by itself; only a page that stays is reported. */
 const CAPTCHA_GRACE_MS = 8000;
+/** A page shows an attached file at once, at least as a spinner. One that shows nothing for this long has lost it. */
+const UPLOAD_SILENCE_MS = 10_000;
+const UPLOAD_TRIES = 3;
 
 export abstract class BaseProvider {
   protected readonly log: Logger;
@@ -427,29 +430,35 @@ export abstract class BaseProvider {
     return false;
   }
 
+  /** False when the page has no control for it. */
+  private async putFiles(page: Page, files: string[]): Promise<boolean> {
+    for (const strategy of this.cfg.uploadStrategy ?? ['chooser', 'input']) {
+      if (strategy === 'chooser' ? await this.uploadViaChooser(page, files) : await this.uploadViaInput(page, files)) {
+        this.log.info(`reference upload via ${strategy}`);
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** Never submit a text-only prompt just because the upload UI took a long time. */
   protected async uploadReferences(page: Page, files: string[]): Promise<void> {
     const t = this.cfg.timeouts.uploadMs;
     const counts = () => Promise.all([visibleCounts(page, this.cfg.uploadPreview), visibleCounts(page, this.cfg.uploadPendingIndicators)]);
     const [previewsBefore, pendingBefore] = await counts();
 
-    let uploaded = false;
-    for (const strategy of this.cfg.uploadStrategy ?? ['chooser', 'input']) {
-      uploaded = strategy === 'chooser' ? await this.uploadViaChooser(page, files) : await this.uploadViaInput(page, files);
-      if (uploaded) {
-        this.log.info(`reference upload via ${strategy}`);
-        break;
-      }
-    }
-    if (!uploaded) {
+    if (!await this.putFiles(page, files)) {
       if (await anyVisible(page, this.cfg.uploadBlockers ?? [])) {
         throw new ProviderError('UPLOAD_FAILED', `${this.name}: a dialog is blocking uploads. Run once with SHOW_BROWSER=1 and confirm it manually.`);
       }
       throw new ProviderError('UPLOAD_FAILED', `${this.name}: could not find an upload control for reference images`);
     }
 
+    const more = (now: number[], before: number[]) => now.some((n, i) => n > before[i]);
     const start = Date.now();
     let readySince = 0;
+    let silentSince = start;
+    let tries = 1;
     while (Date.now() - start < t) {
       if (await anyVisible(page, this.cfg.uploadBlockers ?? [])) {
         throw new ProviderError('UPLOAD_FAILED', `${this.name}: a dialog appeared after upload. Run once with SHOW_BROWSER=1 and confirm it manually.`);
@@ -457,11 +466,23 @@ export abstract class BaseProvider {
       const [previews, pending] = await counts();
       // Custom configs without preview selectors can only check the pending indicators.
       const complete = previews.length ? previews.some((n, i) => n - previewsBefore[i] >= files.length) : Date.now() - start >= 20_000;
-      if (complete && pending.every((n, i) => n <= pendingBefore[i])) {
+      const loading = more(pending, pendingBefore);
+      if (complete && !loading) {
         readySince ||= Date.now();
         if (Date.now() - readySince >= 1000) return;
       } else {
         readySince = 0;
+      }
+      // The composer can be there before the page reacts to it, or be drawn again: files added too early are gone
+      // without a trace (ChatGPT, 2026-12-23). Without preview selectors nobody can tell.
+      if (loading || !previews.length || more(previews, previewsBefore)) {
+        silentSince = Date.now();
+      } else if (Date.now() - silentSince >= UPLOAD_SILENCE_MS) {
+        if (tries === UPLOAD_TRIES) throw new ProviderError('UPLOAD_FAILED', `${this.name}: the page did not take the reference files (${tries} tries)`);
+        tries++;
+        this.log.warn('the page shows no sign of the reference files, adding them again');
+        await this.putFiles(page, files).catch((e) => this.log.warn('could not add the reference files again', e));
+        silentSince = Date.now();
       }
       await sleep(Math.min(500, t - (Date.now() - start)));
     }

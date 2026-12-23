@@ -70,6 +70,8 @@ export interface RunHooks {
 
 export type ProviderErrorCode =
   | 'AUTH_REQUIRED'
+  /** Not signed in, says a process that an update has outdated: it may look for the login in the wrong place. */
+  | 'RESTART_REQUIRED'
   | 'CAPTCHA_REQUIRED'
   | 'QUOTA_EXCEEDED'
   | 'PROMPT_NOT_FOUND'

@@ -126,12 +126,12 @@ it('custom composers do not time out waiting for guest indicators', async (t) =>
 });
 
 class TestProvider extends GeminiProvider {
-  constructor() {
+  constructor(uploadMs = 22_000, uploadPreview = ['preview', 'idle']) {
     super();
     this.cfg = {
       ...this.cfg, busyIndicators: [], responseContainer: [], uploadStrategy: ['input'], fileInput: ['file'],
-      uploadPreview: ['preview', 'idle'], uploadPendingIndicators: ['pending', 'idle'], uploadBlockers: [],
-      timeouts: { ...this.cfg.timeouts, uploadMs: 22_000 },
+      uploadPreview, uploadPendingIndicators: ['pending', 'idle'], uploadBlockers: [],
+      timeouts: { ...this.cfg.timeouts, uploadMs },
     };
   }
 
@@ -219,6 +219,54 @@ it('requires all reference previews to stay present and spinners to return to ba
   start = 0;
   await provider.upload(page);
   assert.ok(Date.now() - start >= 2500);
+});
+
+it('adds files again that the page has lost, and gives up when it never takes them', async (t) => {
+  fakeClock(t);
+  /** The page reacts from this attempt on. */
+  let works = 2;
+  let puts = 0;
+  const page = {
+    locator: (sel: string) => ({
+      first() { return this; },
+      filter() { return this; },
+      setInputFiles: async () => { puts++; },
+      count: async () => (sel === 'file' ? 1 : sel === 'preview' && puts >= works ? 3 : 1),
+    }),
+  } as unknown as Page;
+  const provider = new TestProvider(90_000);
+  let start = Date.now();
+  await provider.upload(page);
+  assert.equal(puts, 2);
+  assert.ok(Date.now() - start < 15_000);
+  puts = 0;
+  works = Infinity;
+  start = Date.now();
+  await assert.rejects(provider.upload(page), { code: 'UPLOAD_FAILED', message: /did not take the reference files/ });
+  assert.equal(puts, 3);
+  assert.ok(Date.now() - start < 35_000);
+});
+
+it('never adds files twice while the page shows them, or when nobody can tell', async (t) => {
+  fakeClock(t);
+  let puts = 0;
+  const loading = (shown: string) => ({
+    locator: (sel: string) => ({
+      first() { return this; },
+      filter() { return this; },
+      setInputFiles: async () => { puts++; },
+      count: async () => (sel === 'file' ? 1 : sel === shown && puts ? 2 : 1),
+    }),
+  }) as unknown as Page;
+  // Two files: a spinner, or only one of two previews, for the whole time.
+  for (const shown of ['pending', 'preview']) {
+    puts = 0;
+    await assert.rejects(new TestProvider(60_000).upload(loading(shown)), { code: 'UPLOAD_FAILED', message: /did not finish/ });
+    assert.equal(puts, 1, shown);
+  }
+  puts = 0;
+  await new TestProvider(60_000, []).upload(loading('nothing'));
+  assert.equal(puts, 1, 'no preview selectors');
 });
 
 it('uses the Gemini menu first, but never waits for a menu item after a direct download', async (t) => {

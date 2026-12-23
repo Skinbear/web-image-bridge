@@ -18,27 +18,21 @@ import type { ServerNotification, ServerRequest } from '@modelcontextprotocol/sd
 import { z } from 'zod';
 import { stopSharedBrowser } from './browser/broker.js';
 import { browsersUsedHere, closeSharedSessions } from './browser/session.js';
-import { describeError, formatErrorReport } from './errors.js';
+import { describeError, formatErrorReport, RESTART_CLIENT } from './errors.js';
 import { PROJECT_ROOT } from './providers/config.js';
 import { ASPECT_RATIO, MAX_REFERENCES, PROVIDERS, VIDEO_RATIOS, VIDEO_SECONDS, type ProviderName } from './providers/types.js';
-import { readJson } from './utils/json.js';
 import { PROVIDER_CHOICES } from './providers/router.js';
 import { authReport, generate, makePreview, type GeneratedResult } from './runner.js';
 import { callStudio, StudioError, studioImages } from './studio/client.js';
 import { READ_OPS, WRITE_OPS, type OpName, type Ops } from './studio/types.js';
 import { LongCalls } from './utils/long-calls.js';
 import { defaultOutputDir, promptRule, SETTINGS_FILE } from './utils/settings.js';
+import { replacedBy, VERSION } from './utils/version.js';
 
 const log = createLogger('mcp');
 
-function readVersion(): string {
-  try {
-    return (readJson(path.join(PROJECT_ROOT, 'package.json')) as { version: string }).version ?? '0.0.0';
-  } catch {
-    return '0.0.0';
-  }
-}
-const VERSION = readVersion();
+/** One connection for all calls. This process lives as long as its client, also when an update replaces the program. */
+const RUN = { shared: true, replacedBy };
 
 const INSTRUCTIONS =
   'web-image-bridge 通过用户本机已登录的 ChatGPT / Gemini / Muse 网页账号生成图片，用 Muse 生成视频，文件保存在本地。' +
@@ -51,6 +45,7 @@ const INSTRUCTIONS =
   '结果带 fallbackReason 时告诉用户已自动切换。用 check_web_image_auth 检查登录状态。' +
   '遇到 [ALL_QUOTAS_EXCEEDED] 时停止重试并转告各平台的额度状态；遇到 [AUTH_REQUIRED]、[ALL_AUTH_REQUIRED]、' +
   '[CAPTCHA_REQUIRED] 或 [ALL_PROVIDERS_UNAVAILABLE] 时停止重试，把错误中的 login 命令原样交给用户在终端执行，绝不索要密码。' +
+  '遇到 [RESTART_REQUIRED] 时停止重试，请用户完全退出客户端再打开，不要让用户重新登录。' +
   // Claude Desktop only shows pages of its own in the sidebar: the studio's page there is a copy that Claude makes on request.
   '用户要把「生图工作室」放到 Claude 侧栏或更新它时：用 artifact 工具把文件 ' + path.join(PROJECT_ROOT, 'dist', 'ui', 'claude.html') +
   ' 原样做成用户的私有页面「生图工作室」（已有就更新），声明 mcp 能力 {"servers":[{"server":"host:web-image-bridge","tools":["query_web_image_studio","update_web_image_studio"]}]}，再固定到侧栏。';
@@ -82,7 +77,7 @@ server.registerTool(
   async ({ provider }) => {
     try {
       const list: ProviderName[] = !provider || provider === 'all' ? [...PROVIDERS] : [provider];
-      const report = await authReport(list, { shared: true });
+      const report = await authReport(list, RUN);
       return { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] };
     } catch (e) {
       log.error('check_web_image_auth failed', e);
@@ -128,6 +123,11 @@ async function preview(file: string | undefined, deadline?: number): Promise<Con
 function failed(tool: string, e: unknown, provider?: ProviderName) {
   const report = describeError(e, provider);
   if (report.code !== 'INVALID_INPUT') log.error(`${tool} failed`, e);
+  // What failed here may be what the update has repaired.
+  const version = replacedBy();
+  if (version && !report.recovery.some((s) => s.includes(RESTART_CLIENT))) {
+    report.recovery.push(`生图工具已更新到 ${version}，但这个客户端还在运行旧版本 ${VERSION}：${RESTART_CLIENT}后才会用上新版本。`);
+  }
   return { isError: true, content: [{ type: 'text' as const, text: formatErrorReport(report) }] };
 }
 
@@ -214,7 +214,7 @@ const generateTool = server.registerTool(
         mode: args.mode,
         timeoutMs: args.timeout_ms,
       };
-      const result = await generate({ provider: args.provider, allowFallback: args.allow_fallback }, opts, { onProgress: progressTo(extra) }, { shared: true });
+      const result = await generate({ provider: args.provider, allowFallback: args.allow_fallback }, opts, { onProgress: progressTo(extra) }, RUN);
       const payload = { ...result };
       const content: Content[] = [{ type: 'text', text: JSON.stringify(payload, null, 2) }];
       if (args.return_preview) content.push(...await preview(result.savedFiles[0]));
@@ -284,7 +284,7 @@ const videoTool = server.registerTool(
         aspectRatio: args.aspect_ratio,
         durationSec: args.duration_seconds,
         timeoutMs: args.timeout_ms,
-      }, { onProgress }, { shared: true }), progressTo(extra), extra.signal);
+      }, { onProgress }, RUN), progressTo(extra), extra.signal);
       if (!call.done) {
         const waited = call.seconds < 90 ? `${call.seconds} 秒` : `${Math.round(call.seconds / 60)} 分钟`;
         const payload = {

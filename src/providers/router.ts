@@ -29,7 +29,7 @@ export const MAKES: Record<ProviderName, readonly MediaKind[]> = { chatgpt: ['im
 /** "ChatGPT、Gemini 与 Muse" */
 export const namesZh = (names: readonly string[]): string => [names.slice(0, -1).join('、'), ...names.slice(-1)].filter(Boolean).join(' 与 ');
 
-const SWITCH_ON: ReadonlySet<string> = new Set<ProviderErrorCode>(['AUTH_REQUIRED', 'QUOTA_EXCEEDED', 'CAPTCHA_REQUIRED']);
+const SWITCH_ON: ReadonlySet<string> = new Set<ProviderErrorCode>(['AUTH_REQUIRED', 'RESTART_REQUIRED', 'QUOTA_EXCEEDED', 'CAPTCHA_REQUIRED']);
 
 export interface RouteRequest {
   /** Default "image". */
@@ -124,6 +124,7 @@ function reasonZh(a: FailedAttempt): string {
   const who = PROVIDER_LABEL[a.provider];
   if (a.code === 'QUOTA_EXCEEDED') return `${who} 当前额度已耗尽${a.retryHint ? `（页面提示${a.retryHint}恢复）` : ''}`;
   if (a.code === 'AUTH_REQUIRED') return `${who} 未登录或登录已失效`;
+  if (a.code === 'RESTART_REQUIRED') return `生图工具更新后，这个客户端还没有重启，读不到 ${who} 的登录（完全退出客户端再打开即可）`;
   if (a.code === 'CAPTCHA_REQUIRED') return `${who} 出现人机验证`;
   return `${who} 失败（${a.code}）`;
 }

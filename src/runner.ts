@@ -14,13 +14,14 @@ import { acquireSharedSession, browserFor, displayEndpoint, openSession, release
 import { liveRunInfo } from './browser/broker.js';
 import { browserIdFor, neverSignedIn, profileDirFor, setConnection } from './browser/profiles.js';
 import { visibilityForProvider } from './browser/visibility.js';
-import { cliCommand, describeError } from './errors.js';
+import { cliCommand, describeError, RESTART_CLIENT } from './errors.js';
 import { recordGenerated } from './studio/library.js';
 import { cancellable } from './utils/cancel.js';
 import { imageMarkdown, videoMarkdown } from './utils/image.js';
 import { InvalidInputError, outputPath, referencePaths } from './utils/input.js';
 import { createLogger } from './utils/logger.js';
 import { defaultOutputDir, readSettings, routeEnv, type Settings } from './utils/settings.js';
+import { VERSION } from './utils/version.js';
 import { VIDEO_FILE } from './utils/video.js';
 
 const log = createLogger('runner');
@@ -32,6 +33,8 @@ export interface RunOptions {
   parallel?: string;
   /** Previews: leave the browsers of these platforms alone, the user is signing in there. */
   avoid?: readonly ProviderName[];
+  /** For a process that only its client can restart (MCP): the version that has replaced the running one. */
+  replacedBy?: () => string | undefined;
 }
 
 type GenerationInput = Partial<GenerateOptions> & { prompt: string };
@@ -101,6 +104,15 @@ async function withProviderPage<T>(name: ProviderName, key: string, run: RunOpti
   }
   const options = { provider: name, visibility: visibilityForProvider(name), heldKeys: [key] };
   return withSession(!!run.shared, options, (session) => withPage(session, (page) => fn(page, session)));
+}
+
+/**
+ * After an update a client goes on with the old code until it is restarted, and the new one may keep its logins
+ * elsewhere (0.10 did). Signing in again would not help there, so it must not be asked for.
+ */
+function outdatedLogin(e: unknown, name: ProviderName, { replacedBy }: RunOptions): unknown {
+  const version = e instanceof ProviderError && e.code === 'AUTH_REQUIRED' && replacedBy?.();
+  return version ? new ProviderError('RESTART_REQUIRED', `${name}: no login found by the old program, which still runs after the update to ${version}`, e.debugDir) : e;
 }
 
 /** Muse has signed the user out: from now on it is left out again until the next login. */
@@ -182,7 +194,8 @@ export async function generate(
             ? { ...opts, mode: undefined, reasoning: undefined } : opts;
           // Leaving withProviderPage closes the page, which ends whatever a cancelled provider still waits for.
           const made = withProviderPage(provider, lockKeyFor(place), run, (page, session) =>
-            cancellable(() => createProvider(provider).generate(session.context, page, options, hooks), signal));
+            cancellable(() => createProvider(provider).generate(session.context, page, options, hooks), signal))
+            .catch((e) => { throw outdatedLogin(e, provider, run); });
           made.then(() => hooks.onAttempt?.(provider), (e) => {
             if (e instanceof ProviderError) {
               e.kind = opts.kind;
@@ -215,7 +228,7 @@ export async function checkLogin(providers: ProviderName[], run: RunOptions = {}
     const key = lockKeyFor(name);
     try {
       const state = await runExclusive(key, () => withProviderPage(name, key, run, (page) => createProvider(name).checkLogin(page)));
-      if (state === 'logged_out') forgetMuse(name);
+      if (state === 'logged_out' && !run.replacedBy?.()) forgetMuse(name);
       return state;
     } catch (e) {
       if (e instanceof ProviderError && e.code === 'AUTH_REQUIRED') return 'logged_out';
@@ -375,6 +388,8 @@ export interface AuthReport {
   allLoggedIn: boolean;
   /** Platforms that ran out of quota recently (generation skips them for a while). */
   quotaCooldown?: Partial<Record<ProviderName, string>>;
+  /** Set when an update has replaced the program that this client still runs: what to tell the user. */
+  restart?: string;
   /** Set when all platforms were checked and Muse is not signed in: only videos need it. Pictures work without. */
   videoLogin?: string;
   /** provider -> command to run in a terminal (only for providers that need it). */
@@ -385,6 +400,7 @@ export interface AuthReport {
 const STATUS_ZH: Record<string, string> = {
   logged_in: '已登录',
   logged_out: '未登录',
+  restart_required: '读不到登录，需要重启客户端',
   captcha_required: '需要人机验证',
   unknown: '状态未知（页面未正常加载）',
 };
@@ -396,11 +412,15 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
   // Muse is an addition. Without it pictures work as before, so its missing login is not a fault to repair.
   const without = providers.length > 1 && status.muse === 'logged_out';
   if (without) delete status.muse;
+  const version = run.replacedBy?.();
+  const restart = version && `生图工具已更新到 ${version}，但这个客户端还在运行旧版本 ${VERSION}。请${RESTART_CLIENT}。`;
+  if (restart) for (const p of Object.keys(status)) if (status[p] === 'logged_out') status[p] = 'restart_required';
   const env = routeEnv();
-  const videoLogin = without && providerOrder(env, 'video').includes('muse') ? cliCommand('login -P muse') : undefined;
+  const videoLogin = without && !restart && providerOrder(env, 'video').includes('muse') ? cliCommand('login -P muse') : undefined;
   const quotaCooldown = quotaCooldowns(providers);
   const fix: Record<string, string> = {};
   for (const [p, st] of Object.entries(status)) {
+    if (st === 'restart_required') continue;
     if (st === 'logged_out' || st === 'captcha_required') fix[p] = cliCommand(`login -P ${p}`);
     else if (st !== 'logged_in') fix[p] = cliCommand('status --check');
   }
@@ -413,6 +433,7 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
   else if (!providers.some((p) => enabled.includes(p))) pictures += '本次检查的渠道已停用生图，请检查其他已启用的渠道。';
   else if (enabled.some((p) => fix[p])) pictures += '请在终端运行对应的修复命令，如需登录或验证，请手动完成后关闭窗口。';
   else pictures += '请先登录已启用的生图渠道。';
+  if (restart) pictures = `${restart}${parts.join('；')}。`;
   const summary = videoLogin ? `${pictures}生成视频需要另外登录 Muse（只在用户要视频时才需要）：${videoLogin}` : pictures;
   return {
     browser: {
@@ -424,8 +445,9 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
     },
     profiles: target.cdpUrl ? null : Object.fromEntries(providers.map((p) => [p, profileDirFor(browserIdFor(target.id, p))])),
     status,
-    allLoggedIn: Object.keys(fix).length === 0,
+    allLoggedIn: Object.values(status).every((st) => st === 'logged_in'),
     ...(Object.keys(quotaCooldown).length ? { quotaCooldown } : {}),
+    ...(restart ? { restart } : {}),
     ...(videoLogin ? { videoLogin } : {}),
     fix,
     summary,

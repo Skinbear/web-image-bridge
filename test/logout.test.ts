@@ -16,7 +16,7 @@ const { Studio } = await import('../src/studio/studio.js');
 const { READ_OPS, WRITE_OPS } = await import('../src/studio/types.js');
 const { selectorsFor } = await import('../src/providers/config.js');
 const { browserIdFor, neverSignedIn, profileDirFor, setConnection } = await import('../src/browser/profiles.js');
-const { checkLogin, generate, listModels, routingEnv } = await import('../src/runner.js');
+const { authReport, checkLogin, generate, listModels, routingEnv } = await import('../src/runner.js');
 const { describeError } = await import('../src/errors.js');
 const { heldLocks, runExclusive } = await import('../src/browser/queue.js');
 const { writeRunInfo, RUN_DIR } = await import('../src/browser/broker.js');
@@ -103,6 +103,16 @@ test('a login counts for its own channel only, and who never had one hears so wi
   await assert.rejects(listModels('gemini'), { code: 'AUTH_REQUIRED' });
   await assert.rejects(generate({ provider: 'gemini', allowFallback: false },
     { prompt: 'must never reach Gemini', outputDir: home }, {}, { shared: true }), { code: 'AUTH_REQUIRED' });
+  // The same in a client that still runs the program from before an update: another login would not help there.
+  const old = { shared: true, replacedBy: () => '99.0.0' };
+  await assert.rejects(generate({ provider: 'gemini', allowFallback: false }, { prompt: 'must never reach Gemini', outputDir: home }, {}, old),
+    { code: 'RESTART_REQUIRED' });
+  const report = await authReport(['gemini', 'muse'], old);
+  assert.deepEqual([report.status, report.fix, report.videoLogin, report.allLoggedIn], [{ gemini: 'restart_required' }, {}, undefined, false]);
+  assert.match(report.restart ?? '', /已更新到 99\.0\.0.*完全退出/);
+  assert.ok(report.summary.startsWith(report.restart!));
+  const current = await authReport(['gemini', 'muse'], { shared: true, replacedBy: () => undefined });
+  assert.deepEqual([current.status, Object.keys(current.fix), current.restart], [{ gemini: 'logged_out' }, ['gemini'], undefined]);
   assert.deepEqual(browsersUsedHere(), []);
   connect.mock.restore();
 

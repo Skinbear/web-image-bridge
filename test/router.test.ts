@@ -122,6 +122,20 @@ describe('routing rules', () => {
     assert.match(report.recovery.join('\n'), /cli\.js"? login /);
   });
 
+  it('a client that was not restarted after an update hears that, not that it is signed out', async () => {
+    const r = await setup({ chatgpt: 'RESTART_REQUIRED', gemini: 'ok' }).go();
+    assert.equal(r.actualProvider, 'gemini');
+    assert.match(r.fallbackReason ?? '', /还没有重启，读不到 ChatGPT 的登录/);
+    const text = formatErrorReport(describeError(await setup({ chatgpt: 'RESTART_REQUIRED', gemini: 'RESTART_REQUIRED' }).goFail()));
+    assert.equal(text.match(/托盘图标退出/g)?.length, 1, 'one restart is enough for both');
+    assert.doesNotMatch(text, /未登录|login -P/);
+    const mixed = formatErrorReport(describeError(await setup({ chatgpt: 'RESTART_REQUIRED', gemini: 'UPLOAD_FAILED' }).goFail()));
+    assert.match(mixed, /^\[UPLOAD_FAILED\][\s\S]*再试一次[\s\S]*托盘图标退出/);
+    const alone = describeError(await setup({ chatgpt: 'RESTART_REQUIRED' }).goFail({ provider: 'chatgpt', allowFallback: false }));
+    assert.equal(alone.code, 'RESTART_REQUIRED');
+    assert.match(alone.recovery[0], /完全退出/);
+  });
+
   it('human verification switches platform too', async () => {
     const r = await setup({ chatgpt: 'CAPTCHA_REQUIRED', gemini: 'ok' }).go();
     assert.equal(r.actualProvider, 'gemini');
@@ -220,7 +234,7 @@ describe('Muse', () => {
   });
 
   it('a video that cannot be made is never tried elsewhere, and its limit is not held against pictures', async () => {
-    for (const code of ['QUOTA_EXCEEDED', 'AUTH_REQUIRED', 'CAPTCHA_REQUIRED'] as const) {
+    for (const code of ['QUOTA_EXCEEDED', 'AUTH_REQUIRED', 'RESTART_REQUIRED', 'CAPTCHA_REQUIRED'] as const) {
       const t = setup({ chatgpt: 'ok', gemini: 'ok', muse: code }, {}, SIGNED_IN);
       const e = await t.goFail({ kind: 'video' });
       assert.ok(e instanceof ProviderError && e.code === code);
