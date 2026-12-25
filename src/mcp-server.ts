@@ -235,7 +235,7 @@ const videos = new LongCalls<GeneratedResult>(VIDEO_CALL_MS);
 
 const videoDescription = () =>
   '用用户登录的 Muse（muse.ai）或 Gemini（gemini.google.com/videos）网页版生成视频，也能让图片动起来、续写或修改一段视频，MP4（720p，带声音）保存到本地。只在用户要视频时使用。' +
-  '省略 provider 或传 "auto" 时，用户登录过 Muse 就用 Muse，否则用 Gemini；只有用户明确点名时才传 provider。' +
+  '省略 provider 或传 "auto" 时，使用用户设置的视频默认渠道；没有设置时，登录过 Muse 就用 Muse，否则用 Gemini。只有用户明确点名时才传 provider。' +
   promptRule(undefined, 'video') +
   '返回 JSON：status、provider（实际使用的渠道）、savedFiles（绝对路径）、markdown（文件链接，原样放进回复；聊天里一般不能直接播放）、videos（宽高、时长、字节数）、durationMs、notes（没有照办的要求，需要转告用户）。' +
   'status 为 "running" 表示还没做完：立刻用完全相同的参数再调用一次继续等待，不会重复生成；不要改参数，也不要让用户自己去等。' +
@@ -379,7 +379,7 @@ server.registerTool(
       '工作台的 generate 接受 count (1–4)、mode (网页模型名称)、reasoning (low/medium/high，ChatGPT 另有 instant/max)；kind="video" 时生成视频，provider 可选 "auto"|"muse"|"gemini"，可加 durationSec (4–30，只有 Muse 能指定)。' +
       '仅在用户明确要求退出指定渠道时，使用 op="logout" 和 params {provider: "chatgpt"|"gemini"|"muse"} 退出该渠道专用浏览器中的账号，其他渠道不受影响。' +
       '常用：op="update_images" params {ids, favorite?, addTags?, tags?, name?}；op="delete_images" params {ids, keepFiles?}（文件移到回收站，先征得用户同意）；' +
-      'op="save_prompt" params {text, title?, kind?: "video"}；op="save_settings" params {preferredProvider?, allowFallback?, promptPolish?, outputDir?}；op="open" params {target: "studio"|"folder"|"image"|"player", id?}；op="update" 把本程序更新到新版本（只在用户要求更新时使用，完成后提醒用户重启客户端）。\n' +
+      'op="save_prompt" params {text, title?, kind?: "video"}；op="save_settings" params {preferredProvider?, preferredVideoProvider?, allowFallback?, promptPolish?, outputDir?}（前两项是图片和视频的默认渠道，"auto" 恢复自动）；op="open" params {target: "studio"|"folder"|"image"|"player", id?}；op="update" 把本程序更新到新版本（只在用户要求更新时使用，完成后提醒用户重启客户端）。\n' +
       "Change the user's local image studio. Use generate_web_image to draw in chat. Only sign out of a channel on explicit request.",
     inputSchema: { op: z.enum(WRITE_OPS), params },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },

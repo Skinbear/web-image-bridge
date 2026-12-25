@@ -123,6 +123,18 @@ test('setup: a login to Muse becomes the first choice for pictures only when it 
   assert.deepEqual(saved(), ['muse', 'gemini']);
 });
 
+test('setup: the menu shows the default channel for pictures and the one for videos', (t) => {
+  const { home, run, mockBuild } = fixture(t);
+  mockBuild('ok');
+  const data = path.join(home, '.web-image-bridge');
+  fs.mkdirSync(path.join(data, 'studio'), { recursive: true });
+  // Checked a moment ago: the menu does not ask GitHub.
+  fs.writeFileSync(path.join(data, 'studio', 'update.json'), JSON.stringify({ checkedAt: Date.now() }), 'utf-8');
+  assert.match(run().stdout, /图片默认渠道 自动（ChatGPT 优先）\n +视频默认渠道 自动\n/);
+  fs.writeFileSync(path.join(data, 'settings.json'), JSON.stringify({ preferredProvider: 'gemini', preferredVideoProvider: 'muse' }), 'utf-8');
+  assert.match(run().stdout, /图片默认渠道 Gemini\n +视频默认渠道 Muse\n/);
+});
+
 test('setup: validate all selected clients before writing and connect each once', (t) => {
   const { home, run } = fixture(t);
   const dsh = path.join(home, '.dsh');

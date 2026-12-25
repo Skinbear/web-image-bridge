@@ -5,7 +5,10 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
+import { browserIdFor, profileDirFor, setConnection } from '../src/browser/profiles.js';
+import { resolveBrowser } from '../src/browser/session.js';
 import { describeError } from '../src/errors.js';
+import { selectorsFor } from '../src/providers/config.js';
 import type { RoutedResult, RouteRequest } from '../src/providers/router.js';
 import type { ProviderName, RunHooks } from '../src/providers/types.js';
 import { JobQueue, type JobDeps } from '../src/studio/jobs.js';
@@ -588,9 +591,18 @@ test('simultaneous studio changes merge switches against the latest settings', a
     assert.equal(readSettings().preferredProvider, undefined);
     await studio.call('save_settings', { preferredProvider: 'gemini' });
     assert.equal(readSettings().preferredProvider, undefined, 'a stale form cannot prefer an off channel');
+    // The same for videos. The switches for pictures have no say in it.
+    await studio.call('save_settings', { preferredVideoProvider: 'gemini' });
+    assert.equal(readSettings().preferredVideoProvider, 'gemini');
+    await studio.call('save_settings', { enabledForVideo: { gemini: false } });
+    assert.equal(readSettings().preferredVideoProvider, undefined);
+    await studio.call('save_settings', { preferredVideoProvider: 'gemini' });
+    assert.equal(readSettings().preferredVideoProvider, undefined);
+    await studio.call('save_settings', { preferredVideoProvider: 'gemini', enabledForVideo: { gemini: true } });
+    assert.equal(readSettings().preferredVideoProvider, 'gemini', 'switched on and chosen at once');
   } finally {
     studio.stop();
-    await saveSettings({ disabledProviders: undefined, preferredProvider: undefined });
+    await saveSettings({ disabledProviders: undefined, preferredProvider: undefined, preferredVideoProvider: undefined });
   }
 });
 
@@ -680,6 +692,29 @@ test('service: access, uploads, images, parameters, long polling', async () => {
   await api('save_settings', { enabled: { muse: true } });
   assert.deepEqual(await muse(), [true, true, true]);
   assert.equal((await api('save_settings', { enabledForVideo: { chatgpt: true } })).status, 400, 'makes no videos');
+  // Muse makes the videos once it is signed in to, unless the user has chosen another channel for them.
+  const signedIn = (yes: boolean) => setConnection('muse', museProfile, selectorsFor('muse').url, yes);
+  const museProfile = profileDirFor(browserIdFor(resolveBrowser().id, 'muse'));
+  fs.mkdirSync(museProfile, { recursive: true });
+  signedIn(true);
+  assert.equal(await videoChannel(), 'muse');
+  const byDefault = async (preferredVideoProvider: string) => {
+    const saved = await api<StudioSettings>('save_settings', { preferredVideoProvider });
+    return [saved.status, saved.body.preferredVideoProvider, saved.body.preferredProvider, await videoChannel()];
+  };
+  assert.deepEqual(await byDefault('gemini'), [200, 'gemini', 'auto', 'gemini']);
+  assert.match((await api('generate', { prompt: 'a', kind: 'video', aspectRatio: '21:9' })).body.error!.reason, /Gemini 只能生成/, 'what is asked for has to suit it');
+  assert.deepEqual(await byDefault('chatgpt'), [400, undefined, undefined, 'gemini']);
+  assert.deepEqual(await byDefault('auto'), [200, 'auto', 'auto', 'muse']);
+  assert.deepEqual(await byDefault('muse'), [200, 'muse', 'auto', 'muse']);
+  signedIn(false);
+  assert.equal(await videoChannel(), 'gemini', 'chosen, but signed out: as if nothing was chosen');
+  await byDefault('auto');
+  process.env.DEFAULT_VIDEO_PROVIDER_ORDER = 'gemini';
+  signedIn(true);
+  assert.deepEqual([(await api<StudioState>('state')).body.settings.fixedBy.preferredVideoProvider, await videoChannel()], ['DEFAULT_VIDEO_PROVIDER_ORDER', 'gemini']);
+  delete process.env.DEFAULT_VIDEO_PROVIDER_ORDER;
+  signedIn(false);
   for (const [request, reason] of [
     [{ prompt: 'a', kind: 'video', durationSec: 3 }, /durationSec/],
     [{ prompt: 'a', durationSec: 5 }, /只有视频/],

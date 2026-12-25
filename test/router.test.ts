@@ -7,7 +7,7 @@ import { describe, it } from 'node:test';
 import { describeError, formatErrorReport } from '../src/errors.js';
 import { ProviderError, type GenerateResult, type ProviderErrorCode, type ProviderName } from '../src/providers/types.js';
 import { FileQuotaStore, type QuotaEntry, type QuotaStore } from '../src/providers/quota-state.js';
-import { providerOrder, RouteError, routeGenerate, type RouteRequest } from '../src/providers/router.js';
+import { providerOrder, RouteError, routeGenerate, videoChoices, type RouteRequest } from '../src/providers/router.js';
 
 type Outcome = 'ok' | ProviderErrorCode | { code: ProviderErrorCode; retryHint?: string } | Error;
 
@@ -241,6 +241,24 @@ describe('Muse', () => {
       assert.deepEqual([t.calls, r.actualProvider, r.fallbackReason, r.notes], [['gemini'], 'gemini', undefined, undefined]);
       assert.ok(t.quota.state.gemini, 'a video says nothing about the quota for pictures');
     }
+  });
+
+  it('one of them can be chosen for videos, apart from the choice for pictures', async () => {
+    const GEMINI = { DEFAULT_VIDEO_PROVIDER_ORDER: 'gemini' };
+    assert.deepEqual(providerOrder(GEMINI, 'video'), ['gemini', 'muse']);
+    assert.deepEqual(providerOrder(GEMINI), ['chatgpt', 'gemini', 'muse'], 'pictures stay as they are');
+    assert.deepEqual(providerOrder({ ...GEMINI, DEFAULT_PROVIDER_ORDER: 'muse' }, 'video'), ['gemini', 'muse']);
+    assert.deepEqual(providerOrder({ ...GEMINI, DISABLED_VIDEO_PROVIDERS: 'gemini' }, 'video'), ['muse'], 'switched off counts more');
+    assert.deepEqual(providerOrder({ DEFAULT_VIDEO_PROVIDER_ORDER: 'chatgpt, nope' }, 'video'), ['muse', 'gemini'], 'only who can make videos');
+    assert.deepEqual(videoChoices(), ['auto', 'muse', 'gemini']);
+    for (const [req, made] of [[{}, 'gemini'], [{ provider: 'auto' }, 'gemini'], [{ provider: 'muse' }, 'muse']] as const) {
+      const t = setup({ gemini: 'ok', muse: 'ok' }, {}, { ...SIGNED_IN, ...GEMINI });
+      assert.equal((await t.go({ kind: 'video', ...req })).actualProvider, made);
+      assert.deepEqual(t.calls, [made]);
+    }
+    const t = setup({ gemini: 'AUTH_REQUIRED', muse: 'ok' }, {}, { ...SIGNED_IN, ...GEMINI });
+    await t.goFail({ kind: 'video', allowFallback: true });
+    assert.deepEqual(t.calls, ['gemini'], 'the other one is not asked in its place');
   });
 
   it('a video that cannot be made is never tried elsewhere, and its limit is not held against pictures', async () => {

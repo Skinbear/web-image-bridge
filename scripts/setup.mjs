@@ -529,7 +529,7 @@ async function doLogin(preset) {
   if (which === 'none') return true;
   // The platform the user picked goes first; with all of them, the default order (ChatGPT first) applies.
   // Who adds Muse for its videos keeps the platform for pictures.
-  if ((which !== EXTRA || !hasProfile()) && !cli(['config', '--provider', which === 'all' ? 'auto' : which]).ok) return bad('优先平台保存失败');
+  if ((which !== EXTRA || !hasProfile()) && !cli(['config', '--provider', which === 'all' ? 'auto' : which]).ok) return bad('图片默认渠道保存失败');
   const all = which === 'all';
   say(`\n${all ? '每个平台使用自己的浏览器窗口，会按 ChatGPT、Gemini、Muse 的顺序依次打开' : '正在打开一个浏览器窗口'}：
   1. 在网页里正常登录${all ? '，不需要的平台可以跳过' : ` ${NAME[which]}`}
@@ -870,13 +870,14 @@ async function doUninstall(opt = {}) {
 function banner(inst) {
   say(`\n${bold('web-image-bridge')} ${dim(`v${version()}`)}  用你自己的 ChatGPT / Gemini / Muse 账号生成图片和视频`);
   say(dim('────────────────────────────────────────────'));
-  say(`  安装状态   ${inst ? green('已安装') : yellow('未安装')}`);
+  say(`  安装状态     ${inst ? green('已安装') : yellow('未安装')}`);
   if (!inst) return;
   const s = settings();
   const connected = Object.values(CLIENTS).filter((c) => c.connected()).map((c) => c.label);
-  say(`  优先平台   ${s.preferredProvider ? NAME[s.preferredProvider] : '自动（ChatGPT 优先）'}`);
-  say(`  提示词润色 ${s.promptPolish ? '开启' : '关闭'}`);
-  say(`  已接入     ${connected.join('、') || '无'}`);
+  say(`  图片默认渠道 ${NAME[s.preferredProvider] ?? '自动（ChatGPT 优先）'}`);
+  say(`  视频默认渠道 ${NAME[s.preferredVideoProvider] ?? '自动'}`);
+  say(`  提示词润色   ${s.promptPolish ? '开启' : '关闭'}`);
+  say(`  已接入       ${connected.join('、') || '无'}`);
   const { latest } = updateNotes();
   if (latest && isNewer(latest, version())) say(`  ${yellow(`有新版本 ${latest}，选「更新到最新版」就能装上`)}`);
 }

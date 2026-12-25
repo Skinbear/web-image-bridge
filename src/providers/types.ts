@@ -29,6 +29,9 @@ export const VIDEO_LIMITS: Partial<Record<ProviderName, VideoLimits>> = {
   gemini: { ratios: ['16:9', '9:16'], references: { pictures: 5, clips: 1 }, clipKeepsRatio: true },
 };
 
+/** Goes before the others for videos: it was the only one that made them, and lets one choose more. */
+export const FIRST_FOR_VIDEOS: ProviderName = 'muse';
+
 export function isProviderName(value: string): value is ProviderName {
   return PROVIDERS.some((p) => p === value);
 }

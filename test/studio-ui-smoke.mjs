@@ -22,10 +22,11 @@ async function exercise(page) {
       ...(label !== 'ChatGPT' && { on: { image: true, video: true } }),
       ...(label === 'Muse' ? { login: 'logged_out', needsConnection: true } : { login: 'logged_in' }),
     })),
-    /** As the service says it: Muse once somebody has signed in to it. */
+    /** As the service says it: the chosen one, else Muse, as soon as somebody has signed in to it. */
     get videoChannel() {
       const on = this.channels.filter((c) => c.on.video);
-      return (on.find((c) => c.id === 'muse' && !c.needsConnection) ?? on.find((c) => c.id !== 'muse') ?? on[0])?.id;
+      const ready = on.filter((c) => !c.needsConnection);
+      return (ready.find((c) => c.id === this.settings.preferredVideoProvider) ?? ready.find((c) => c.id === 'muse') ?? ready[0] ?? on[0])?.id;
     },
     settings: { preferredProvider: 'auto', allowFallback: true, promptPolish: true, timeoutMs: null, outputDir: 'Pictures', fixedBy: {} },
   };
@@ -586,6 +587,53 @@ async function exercise(page) {
   await shot('prompts');
   await button('使用').click();
   assert.equal(await button('视频工作台').getAttribute('aria-current'), 'page');
+
+  // The channel for videos can be chosen like the one for pictures. A service that does not know this yet is not asked for it.
+  await button('设置').click();
+  const byDefault = (noun) => page.getByLabel(noun + '默认渠道');
+  const offered = (noun) => byDefault(noun).locator('option').evaluateAll((all) => all.map((o) => o.label + (o.disabled ? ' (off)' : '')));
+  const settings = async (now) => {
+    Object.assign(state.settings, now);
+    state.rev = String(+state.rev + 1);
+  };
+  assert.deepEqual(await offered('图片'), ['自动（ChatGPT 优先）', 'ChatGPT', 'Gemini (off)', 'Muse (off)']);
+  assert.equal(await byDefault('视频').count(), 0);
+  await settings({ preferredVideoProvider: 'auto' });
+  await byDefault('视频').waitFor();
+  assert.deepEqual(await offered('视频'), ['自动（用 Muse）', 'Gemini', 'Muse'], 'only channels that make videos');
+  await turn('视频渠道', 'Muse').uncheck();
+  assert.deepEqual(await offered('视频'), ['自动（用 Gemini）', 'Gemini', 'Muse (off)'], 'follows the switches at once');
+  await button('放弃修改').click();
+  assert.equal(await button('保存设置').isDisabled(), true);
+  await byDefault('视频').selectOption('gemini');
+  for (const width of [400, 700, 1280]) {
+    await page.setViewportSize({ width, height: 840 });
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme });
+      assert.ok(await page.locator('.settings').evaluate((el) => el.scrollWidth <= el.clientWidth), `${width}`);
+      await byDefault('视频').scrollIntoViewIfNeeded();
+      await shot(`defaults-${width}-${colorScheme}`);
+    }
+  }
+  await page.emulateMedia({ colorScheme: 'light' });
+  await button('保存设置').click();
+  await page.getByText('设置已保存').first().waitFor();
+  assert.deepEqual(writes.at(-1), { op: 'save_settings', params: { preferredVideoProvider: 'gemini' } });
+  assert.deepEqual([await byDefault('视频').inputValue(), await byDefault('图片').inputValue()], ['gemini', 'auto']);
+  // The workbench says it, and offers what this channel can do. The form still holds a clip.
+  await button('视频工作台').click();
+  await provider.selectOption('auto');
+  assert.deepEqual(await choices(), ['自动选择（用 Gemini）', 'Gemini', 'Muse']);
+  assert.deepEqual([await ratios(), await length.isDisabled()], [['跟随参考视频'], true]);
+  // Chosen, but signed out in the meantime: the page shows who makes the videos now.
+  await button('设置').click();
+  state.channels.find((c) => c.id === 'muse').needsConnection = true;
+  await settings({ preferredVideoProvider: 'muse' });
+  await byDefault('视频').locator('option', { hasText: '用 Gemini' }).waitFor({ state: 'attached' });
+  assert.deepEqual([await byDefault('视频').inputValue(), await offered('视频')], ['auto', ['自动（用 Gemini）', 'Gemini', 'Muse (off)']]);
+  await settings({ fixedBy: { preferredVideoProvider: 'DEFAULT_VIDEO_PROVIDER_ORDER' } });
+  await page.getByText('由环境变量 DEFAULT_VIDEO_PROVIDER_ORDER 决定。').waitFor();
+  assert.deepEqual([await byDefault('视频').isDisabled(), await byDefault('图片').isDisabled()], [true, false]);
   assert.deepEqual(errors, []);
 }
 

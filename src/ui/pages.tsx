@@ -1,6 +1,7 @@
 /** Favourites and settings. */
 import { useState } from 'preact/hooks';
-import type { Channel, ChannelView, Kind, SavedPrompt, SettingsPatch } from '../studio/types.js';
+import { FIRST_FOR_VIDEOS } from '../providers/types.js';
+import type { Channel, ChannelChoice, ChannelView, Kind, SavedPrompt, SettingsPatch } from '../studio/types.js';
 import { ago, CHANNELS, isUsable, KINDS, kindOf, NOUN, siteName, useReady } from './app.js';
 import { Library } from './library.js';
 import { Button, Choice, Empty, Status, Submit, Switch, useWorking } from './parts.js';
@@ -101,6 +102,8 @@ function ChannelCard({ channel, kind, enabled, onEnabled }: { channel: ChannelVi
 }
 
 const SWITCHES = { image: 'enabled', video: 'enabledForVideo' } as const satisfies Record<Kind, keyof SettingsPatch>;
+/** The channel for requests that name none. */
+const DEFAULTS = { image: 'preferredProvider', video: 'preferredVideoProvider' } as const satisfies Record<Kind, keyof SettingsPatch>;
 
 /** Only "save" writes the settings; leaving the page drops what was not saved. */
 export function Settings({ onOpen }: { onOpen?: () => void }) {
@@ -111,16 +114,17 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
   const change = (p: SettingsPatch) => setPatch((old) => ({ ...old, ...p }));
   const now = { ...settings, ...patch };
   const isOn = (c: ChannelView, kind: Kind) => patch[SWITCHES[kind]]?.[c.id] ?? !!c.on[kind];
-  /** Those that pictures can come from. */
-  const on = channels.filter((c) => isUsable({ ...c, on: { image: isOn(c, 'image') } }, 'image'));
+  /** Those that pictures or videos can come from. */
+  const usable = (kind: Kind) => channels.filter((c) => isUsable({ ...c, on: { [kind]: isOn(c, kind) } }, kind));
+  const several = usable('image').length > 1;
   const savedFolder = settings.customOutputDir || settings.fixedBy.outputDir ? settings.outputDir : '';
   const folder = patch.outputDir === undefined ? savedFolder : patch.outputDir ?? '';
   const [typed, setTyped] = useState<string>();
   const seconds = typed ?? (settings.timeoutMs === null ? '' : String(Math.round(settings.timeoutMs / 1000)));
   const badTime = !!seconds && !(Number(seconds) >= 30 && Number(seconds) <= 900);
   const dirty = badTime || folder !== savedFolder || now.timeoutMs !== settings.timeoutMs
-    || now.preferredProvider !== settings.preferredProvider || now.allowFallback !== settings.allowFallback || now.promptPolish !== settings.promptPolish
-    || channels.some((c) => KINDS.some((kind) => isOn(c, kind) !== !!c.on[kind]));
+    || now.allowFallback !== settings.allowFallback || now.promptPolish !== settings.promptPolish
+    || KINDS.some((kind) => now[DEFAULTS[kind]] !== settings[DEFAULTS[kind]] || channels.some((c) => isOn(c, kind) !== !!c.on[kind]));
   const fixed = (name: keyof typeof settings.fixedBy) => settings.fixedBy[name] && <small>由环境变量 {settings.fixedBy[name]} 决定。</small>;
 
   function discard() {
@@ -152,14 +156,25 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
       </fieldset>
       <fieldset disabled={saving} aria-label="生成设置">
         <header><h2>生成设置</h2><p class="note">对工作室、AI 对话和命令行都有效。</p></header>
-        <div class="field line">
-          <label for="wib-first">图片默认渠道{fixed('preferredProvider')}</label>
-          <select id="wib-first" disabled={!!settings.fixedBy.preferredProvider} value={on.some((c) => c.id === now.preferredProvider) ? now.preferredProvider : 'auto'} onChange={(e) => change({ preferredProvider: e.currentTarget.value as Channel | 'auto' })}>
-            <option value="auto">{on.length && !settings.fixedBy.preferredProvider ? `自动（${on[0].label} 优先）` : '自动'}</option>
-            {channels.map((c) => <option key={c.id} value={c.id} disabled={!on.includes(c)}>{c.label}</option>)}
-          </select>
-        </div>
-        <Switch checked={now.allowFallback!} disabled={on.length < 2} onChange={(allowFallback) => change({ allowFallback })} note={on.length < 2 ? '启用两个渠道后可用' : '图片：额度用完、未登录或要人机验证时，换其他渠道继续'}>自动换渠道</Switch>
+        {KINDS.map((kind) => {
+          const name = DEFAULTS[kind];
+          const chosen = now[name];
+          // Services up to 0.11.0 know no default for videos.
+          if (!chosen) return null;
+          const on = usable(kind);
+          const video = kind === 'video';
+          const auto = (video && on.find((c) => c.id === FIRST_FOR_VIDEOS)) || on[0];
+          return (
+            <div class="field line" key={kind}>
+              <label for={`wib-first-${kind}`}>{NOUN[kind]}默认渠道{fixed(name)}</label>
+              <select id={`wib-first-${kind}`} disabled={!!settings.fixedBy[name]} value={on.some((c) => c.id === chosen) ? chosen : 'auto'} onChange={(e) => change({ [name]: e.currentTarget.value as ChannelChoice })}>
+                <option value="auto">{!auto || settings.fixedBy[name] ? '自动' : video ? `自动（用 ${auto.label}）` : `自动（${auto.label} 优先）`}</option>
+                {channels.filter((c) => kind in c.on).map((c) => <option key={c.id} value={c.id} disabled={!on.includes(c)}>{c.label}</option>)}
+              </select>
+            </div>
+          );
+        })}
+        <Switch checked={now.allowFallback!} disabled={!several} onChange={(allowFallback) => change({ allowFallback })} note={several ? '图片：额度用完、未登录或要人机验证时，换其他渠道继续' : '启用两个生图渠道后可用'}>自动换渠道</Switch>
         <Switch checked={now.promptPolish!} disabled={!!settings.fixedBy.promptPolish} onChange={(promptPolish) => change({ promptPolish })} note={<>只对 AI 对话有效。工作台会原样发送你写的提示词。{fixed('promptPolish')}</>}>AI 对话润色提示词</Switch>
         <div class="field line">
           <label for="wib-time">图片最长等待时间<small data-bad={badTime || undefined}>每个渠道可等 30 到 900 秒。留空使用渠道默认值，内置配置为 240 秒。</small></label>

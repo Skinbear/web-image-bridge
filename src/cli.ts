@@ -50,8 +50,9 @@ Usage:
       -t, --timeout MS       wait after submission per provider, default 240000
           --json             print result as JSON; "markdown" shows the images in a chat, paste it unchanged
   web-image-bridge video   -p "prompt" [options]                Make a video
-      -P, --provider NAME    ${videoChoices().join('|')} (auto takes Muse once you have signed in to it with "login -P muse",
-                             else Gemini; a video never switches to another platform by itself)
+      -P, --provider NAME    ${videoChoices().join('|')} (auto takes the one saved with "config --video-provider"; without
+                             one it is Muse once you have signed in to it with "login -P muse", else Gemini.
+                             A video never switches to another platform by itself)
       -r, --ref PATH         reference image or clip (.mp4, .mov), repeatable (image-to-video, change or extend a clip);
                              Gemini takes 5 images and 1 clip at the most
           --ar RATIO         16:9 (default), 9:16, 4:3, 3:4, 1:1, 21:9; Gemini has 16:9 and 9:16, and keeps the shape of a clip
@@ -62,7 +63,8 @@ Usage:
       The prompt is sent as written. For AI assistants: ${promptRule()}
       每次都按用户这次的话重新画；用户没有要求时，不要沿用以前的提示词，也不要拿以前的图片当参考图。
   web-image-bridge studio                                       Open the studio in the browser: library, image and video workbench, settings
-  web-image-bridge config  [-P ${PROVIDER_CHOICES.join('|')}] [--polish on|off]   Show or change the saved defaults
+  web-image-bridge config  [-P ${PROVIDER_CHOICES.join('|')}] [--video-provider ${videoChoices().join('|')}] [--polish on|off]
+                                                                Show or change the saved defaults: platform for pictures and for videos, polishing
   web-image-bridge inspect -P ${ONE} [--video] [--url URL]   Dump screenshot + simplified DOM + selector hits
   web-image-bridge stop                                         Close the shared browsers and the studio service now (interrupts running tasks)
 
@@ -74,8 +76,8 @@ Up to 0.9.0 all platforms shared the browser that is ChatGPT's now: sign in to G
 The browser runs headless (no window). BROWSER_VISIBILITY / CHATGPT_VISIBILITY / GEMINI_VISIBILITY / MUSE_VISIBILITY =
 headless|offscreen|minimized|visible change that; SHOW_BROWSER=1 shows it for debugging.
 
-Env: PROMPT_POLISH, DEFAULT_PROVIDER_ORDER, DISABLED_PROVIDERS, DISABLED_VIDEO_PROVIDERS, QUOTA_COOLDOWN_MINUTES, BROWSER_CDP_URL, BROWSER_PATH, BROWSER_CHANNEL, PROXY_SERVER,
-     BROWSER_IDLE_MS, WEB_IMAGE_OUTPUT_DIR, WIB_DEBUG, LOG_LEVEL
+Env: PROMPT_POLISH, DEFAULT_PROVIDER_ORDER, DEFAULT_VIDEO_PROVIDER_ORDER, DISABLED_PROVIDERS, DISABLED_VIDEO_PROVIDERS, QUOTA_COOLDOWN_MINUTES,
+     BROWSER_CDP_URL, BROWSER_PATH, BROWSER_CHANNEL, PROXY_SERVER, BROWSER_IDLE_MS, WEB_IMAGE_OUTPUT_DIR, WIB_DEBUG, LOG_LEVEL
 `;
 
 function out(s: string): void {
@@ -234,25 +236,31 @@ async function cmdGen(argv: string[], kind: MediaKind): Promise<void> {
 }
 
 async function cmdConfig(argv: string[]): Promise<void> {
-  const { values } = parseArgs({ args: argv, options: { provider: { type: 'string', short: 'P' }, polish: { type: 'string' }, json: { type: 'boolean' } } });
+  const { values } = parseArgs({ args: argv, options: {
+    provider: { type: 'string', short: 'P' }, 'video-provider': { type: 'string' }, polish: { type: 'string' }, json: { type: 'boolean' },
+  } });
   const patch: Settings = {};
-  if (values.provider !== undefined) {
-    const p = values.provider.toLowerCase();
-    if (p !== 'auto' && !isProviderName(p)) fail(`Unknown provider "${values.provider}" (expected ${PROVIDER_CHOICES.join('|')})`);
-    patch.preferredProvider = p === 'auto' ? undefined : p;
-  }
+  const chosen = (value: string, choices: readonly ProviderChoice[]) => {
+    const choice = choices.find((c) => c === value.toLowerCase());
+    if (!choice) fail(`Unknown provider "${value}" (expected ${choices.join('|')})`);
+    return choice === 'auto' ? undefined : choice;
+  };
+  if (values.provider !== undefined) patch.preferredProvider = chosen(values.provider, PROVIDER_CHOICES);
+  if (values['video-provider'] !== undefined) patch.preferredVideoProvider = chosen(values['video-provider'], videoChoices());
   if (values.polish !== undefined) {
     if (!/^(on|off)$/i.test(values.polish)) fail('--polish expects on or off');
     patch.promptPolish = values.polish.toLowerCase() === 'on';
   }
   const s = Object.keys(patch).length ? await saveSettings(patch) : readSettings();
   const polish = polishSetting(process.env, s) ?? false;
+  const makers = providerOrder(routeEnv(process.env, s), 'video');
+  const forVideos = makers.find((p) => p === s.preferredVideoProvider) ?? 'auto';
   if (values.json) return out(JSON.stringify({ ...s, promptPolish: polish, promptRule: promptRule(polish) }, null, 2));
   out(`provider  ${s.preferredProvider ? `${s.preferredProvider} first` : 'auto (chatgpt first)'}`);
   out(`polish    ${polish ? 'on' : 'off'}`);
   out(`          ${promptRule(polish)}`);
   out(`fallback  ${s.allowFallback === false ? 'off' : 'on'}${s.disabledProviders ? ` (disabled: ${s.disabledProviders.join(', ')})` : ''}`);
-  out(`videos    ${providerOrder(routeEnv(process.env, s), 'video').join(', ') || 'off (switched on in the studio: settings)'}`);
+  out(`videos    ${makers.length ? `${forVideos} (switched on: ${makers.join(', ')})` : 'off (switched on in the studio: settings)'}`);
   out(`output    ${defaultOutputDir(s)}`);
   out(`file      ${SETTINGS_FILE}`);
 }

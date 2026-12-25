@@ -171,8 +171,8 @@ function museConnected(profileDir: string): boolean {
 /**
  * Settings for the router. Muse takes part in the automatic choice only once the user has signed in to it:
  * for everybody else nothing changes. A browser of the user's own does not tell: there the user names Muse
- * (order or preferred platform) for pictures, and videos come from it as they always did. If it is the only
- * platform that is enabled, it stays, and the user hears that it is signed out.
+ * (order or preferred platform) for pictures, and videos come from it as they always did, unless another one is
+ * preferred for them. If it is the only platform that is enabled, it stays, and the user hears that it is signed out.
  */
 export function routingEnv(saved = readSettings(), museProfile = profileOf('muse')): Record<string, string | undefined> {
   const env = routeEnv(process.env, saved);

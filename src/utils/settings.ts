@@ -11,8 +11,10 @@ import { readJson, writeJsonAtomic } from './json.js';
 import { APP_HOME } from './logger.js';
 
 export interface Settings {
-  /** Platform that auto routing tries first. */
+  /** Platform that auto routing tries first for pictures. */
   preferredProvider?: ProviderName;
+  /** Platform for the videos that name none. */
+  preferredVideoProvider?: ProviderName;
   /** In a chat the assistant expands short prompts before it calls the tool (promptRule). undefined = never chosen. */
   promptPolish?: boolean;
   /** Platforms that make no pictures, not even as the backup or when they are named. */
@@ -32,13 +34,16 @@ export const TIMEOUT_MS = { min: 30_000, max: 900_000 } as const;
 
 export const SETTINGS_FILE = path.join(APP_HOME, 'settings.json');
 
+const isPlatform = (value: unknown): value is ProviderName => typeof value === 'string' && isProviderName(value);
+
 function knownSettings(v: Record<string, unknown>): Settings {
   const listed = (value: unknown) => PROVIDERS.filter((p) => Array.isArray(value) && value.includes(p));
   const disabledProviders = listed(v.disabledProviders);
   const disabledVideoProviders = listed(v.disabledVideoProviders);
   const { timeoutMs } = v;
   return {
-    ...(typeof v.preferredProvider === 'string' && isProviderName(v.preferredProvider) ? { preferredProvider: v.preferredProvider } : {}),
+    ...(isPlatform(v.preferredProvider) ? { preferredProvider: v.preferredProvider } : {}),
+    ...(isPlatform(v.preferredVideoProvider) ? { preferredVideoProvider: v.preferredVideoProvider } : {}),
     ...(typeof v.promptPolish === 'boolean' ? { promptPolish: v.promptPolish } : {}),
     ...(disabledProviders.length ? { disabledProviders } : {}),
     ...(disabledVideoProviders.length ? { disabledVideoProviders } : {}),
@@ -103,6 +108,7 @@ export function routeEnv(env: Record<string, string | undefined> = process.env, 
   return {
     ...env,
     DEFAULT_PROVIDER_ORDER: env.DEFAULT_PROVIDER_ORDER?.trim() || saved.preferredProvider,
+    DEFAULT_VIDEO_PROVIDER_ORDER: env.DEFAULT_VIDEO_PROVIDER_ORDER?.trim() || saved.preferredVideoProvider,
     DISABLED_PROVIDERS: env.DISABLED_PROVIDERS?.trim() || saved.disabledProviders?.join(','),
     DISABLED_VIDEO_PROVIDERS: env.DISABLED_VIDEO_PROVIDERS?.trim() || saved.disabledVideoProviders?.join(','),
   };

@@ -6,8 +6,8 @@
  *   allowFallback=false -> only the first candidate
  *   DISABLED_PROVIDERS  -> not used for pictures (runner.ts adds Muse until the user has signed in to it)
  *   DISABLED_VIDEO_PROVIDERS -> not used for videos
- *   video     -> the named platform, or the first that makes videos and is switched on (Muse for who has signed in
- *                to it, else Gemini), never another one
+ *   video     -> the named platform, or the first that makes videos and is switched on: DEFAULT_VIDEO_PROVIDER_ORDER,
+ *                then Muse for who has signed in to it, then Gemini. Never another one
  *
  * Only "this account cannot do it right now" failures switch platform (not signed in, no quota,
  * human verification). Everything else (timeout, refusal, download ...) is reported as it is: the
@@ -16,7 +16,7 @@
  * No browser code here: the caller supplies `run`, so the rules are unit-tested with mocks.
  */
 import { createLogger } from '../utils/logger.js';
-import { ProviderError, PROVIDER_LABEL, type GenerateResult, type MediaKind, type ProviderErrorCode, type ProviderName } from './types.js';
+import { FIRST_FOR_VIDEOS, ProviderError, PROVIDER_LABEL, type GenerateResult, type MediaKind, type ProviderErrorCode, type ProviderName } from './types.js';
 import { cooldownLeft, cooldownMs, type QuotaEntry, type QuotaStore } from './quota-state.js';
 
 const log = createLogger('router');
@@ -28,8 +28,6 @@ export const PROVIDER_CHOICES = ['auto', ...DEFAULT_ORDER] as const;
 export const videoChoices = (): [ProviderChoice, ...ProviderChoice[]] => ['auto', ...providerOrder({}, 'video')];
 /** What each platform can make. The user switches it on or off for each kind. */
 export const MAKES: Record<ProviderName, readonly MediaKind[]> = { chatgpt: ['image'], gemini: ['image', 'video'], muse: ['image', 'video'] };
-/** Goes before the others for videos: it was the only one that made them, and lets one choose more. */
-const FIRST_FOR_VIDEOS: ProviderName = 'muse';
 
 /** "ChatGPT、Gemini 与 Muse" */
 export const namesZh = (names: readonly string[], and = '与'): string => [names.slice(0, -1).join('、'), ...names.slice(-1)].filter(Boolean).join(` ${and} `);
@@ -103,12 +101,13 @@ function platformsIn(env: Record<string, string | undefined>, name: string): Pro
 
 /**
  * Platforms that are switched on for this kind; there may be none. Pictures: DEFAULT_PROVIDER_ORDER="gemini,chatgpt",
- * missing platforms are appended, DISABLED_PROVIDERS left out. Videos: Muse first, without DISABLED_VIDEO_PROVIDERS.
+ * missing platforms are appended, DISABLED_PROVIDERS left out. Videos: DEFAULT_VIDEO_PROVIDER_ORDER, then Muse before
+ * the others, without DISABLED_VIDEO_PROVIDERS.
  */
 export function providerOrder(env: Record<string, string | undefined> = process.env, kind: MediaKind = 'image'): ProviderName[] {
   const video = kind === 'video';
-  const first = video ? [FIRST_FOR_VIDEOS] : platformsIn(env, 'DEFAULT_PROVIDER_ORDER');
-  const order = [...new Set([...first, ...DEFAULT_ORDER])].filter((p) => MAKES[p].includes(kind));
+  const chosen = platformsIn(env, video ? 'DEFAULT_VIDEO_PROVIDER_ORDER' : 'DEFAULT_PROVIDER_ORDER');
+  const order = [...new Set([...chosen, ...(video ? [FIRST_FOR_VIDEOS] : []), ...DEFAULT_ORDER])].filter((p) => MAKES[p].includes(kind));
   const disabled = platformsIn(env, video ? 'DISABLED_VIDEO_PROVIDERS' : 'DISABLED_PROVIDERS');
   return order.filter((p) => !disabled.includes(p));
 }

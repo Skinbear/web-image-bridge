@@ -229,6 +229,7 @@ test('Muse joins the automatic choice once the user has signed in to it, and is 
   assert.deepEqual(videos({ disabledProviders: ['gemini'] }), ['gemini'], 'pictures have switches of their own');
   assert.deepEqual(videos({ disabledVideoProviders: ['gemini'] }), ['muse'], 'the only one left says itself that it needs a login');
   assert.deepEqual(videos({ disabledVideoProviders: ['gemini', 'muse'] }), []);
+  assert.deepEqual(videos({ preferredVideoProvider: 'muse' }), ['gemini'], 'chosen, but nobody has signed in to it');
   assert.deepEqual(order(), ['chatgpt', 'gemini'], 'nothing changes for those who do not use it');
   assert.deepEqual(order({ preferredProvider: 'muse' }), ['chatgpt', 'gemini']);
   assert.deepEqual(order({ disabledProviders: ['gemini'] }), ['chatgpt']);
@@ -241,6 +242,8 @@ test('Muse joins the automatic choice once the user has signed in to it, and is 
   assert.deepEqual(order({ disabledProviders: ['muse'] }), ['chatgpt', 'gemini']);
   assert.deepEqual(videos(), ['muse', 'gemini'], 'videos come from where they always did');
   assert.deepEqual(videos({ preferredProvider: 'gemini' }), ['muse', 'gemini']);
+  assert.deepEqual(videos({ preferredVideoProvider: 'gemini' }), ['gemini', 'muse']);
+  assert.deepEqual(order({ preferredVideoProvider: 'gemini' }), ['chatgpt', 'gemini', 'muse'], 'pictures have a choice of their own');
   assert.deepEqual(videos({ disabledVideoProviders: ['muse'] }), ['gemini']);
   setConnection('muse', profileDir, site('muse'), false);
   assert.deepEqual(order(), ['chatgpt', 'gemini']);
@@ -248,6 +251,7 @@ test('Muse joins the automatic choice once the user has signed in to it, and is 
   assert.deepEqual(providerOrder(routingEnv({}, null)), ['chatgpt', 'gemini']);
   assert.deepEqual(providerOrder(routingEnv({ preferredProvider: 'muse' }, null)), ['muse', 'chatgpt', 'gemini']);
   assert.deepEqual(providerOrder(routingEnv({}, null), 'video'), ['muse', 'gemini']);
+  assert.deepEqual(providerOrder(routingEnv({ preferredVideoProvider: 'gemini' }, null), 'video'), ['gemini', 'muse']);
   process.env.DEFAULT_PROVIDER_ORDER = 'gemini, Muse';
   assert.deepEqual(providerOrder(routingEnv({}, null)), ['gemini', 'muse', 'chatgpt']);
   process.env.DEFAULT_PROVIDER_ORDER = '';

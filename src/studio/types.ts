@@ -150,7 +150,10 @@ export interface ChannelView {
 }
 
 export interface StudioSettings {
+  /** For pictures. */
   preferredProvider: ChannelChoice;
+  /** For videos. Services up to 0.11.0 do not have it. */
+  preferredVideoProvider?: ChannelChoice;
   allowFallback: boolean;
   promptPolish: boolean;
   /** For AI clients reading the setting. */
@@ -161,11 +164,12 @@ export interface StudioSettings {
   /** The user chose the folder (undefined and false: the default one). */
   customOutputDir?: boolean;
   /** Settings that an environment variable overrides, with its name. */
-  fixedBy: Partial<Record<'preferredProvider' | 'promptPolish' | 'outputDir' | 'enabled' | 'enabledForVideo', string>>;
+  fixedBy: Partial<Record<'preferredProvider' | 'preferredVideoProvider' | 'promptPolish' | 'outputDir' | 'enabled' | 'enabledForVideo', string>>;
 }
 
 export interface SettingsPatch {
   preferredProvider?: ChannelChoice;
+  preferredVideoProvider?: ChannelChoice;
   allowFallback?: boolean;
   promptPolish?: boolean;
   timeoutMs?: number | null;

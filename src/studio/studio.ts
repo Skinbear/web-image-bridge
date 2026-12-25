@@ -11,7 +11,7 @@ import { browserIdFor, profileDirFor } from '../browser/profiles.js';
 import { resolveBrowser } from '../browser/session.js';
 import { heldLocks, serialMode } from '../browser/queue.js';
 import { FileQuotaStore, QUOTA_STATE_FILE } from '../providers/quota-state.js';
-import { candidatesFor, MAKES, type RouteRequest } from '../providers/router.js';
+import { candidatesFor, MAKES, videoChoices, type RouteRequest } from '../providers/router.js';
 import { ASPECT_RATIO, MAX_REFERENCES, PROVIDER_LABEL, ProviderError, PROVIDERS, VIDEO_SECONDS } from '../providers/types.js';
 import { checkSwitchedOn, checkVideo, generate, listModels, makePreviews, quotaCooldowns, routingEnv } from '../runner.js';
 import { InvalidInputError, outputPath } from '../utils/input.js';
@@ -87,6 +87,7 @@ const PARAMS: { [K in OpName]: z.ZodType<Ops[K][0]> } = {
   delete_prompts: z.object({ ids }),
   save_settings: z.object({
     preferredProvider: choice.optional(),
+    preferredVideoProvider: z.enum(videoChoices()).optional(),
     allowFallback: z.boolean().optional(),
     promptPolish: z.boolean().optional(),
     timeoutMs: z.number().int().min(TIMEOUT_MS.min).max(TIMEOUT_MS.max).nullable().optional(),
@@ -274,6 +275,7 @@ export class Studio {
     const promptPolish = polishSetting(env, saved) ?? false;
     return {
       preferredProvider: saved.preferredProvider ?? 'auto',
+      preferredVideoProvider: saved.preferredVideoProvider ?? 'auto',
       allowFallback: saved.allowFallback ?? true,
       promptPolish,
       promptRule: promptRule(promptPolish),
@@ -284,6 +286,7 @@ export class Studio {
         ...(fixed('DISABLED_PROVIDERS') ? { enabled: 'DISABLED_PROVIDERS' } : {}),
         ...(fixed('DISABLED_VIDEO_PROVIDERS') ? { enabledForVideo: 'DISABLED_VIDEO_PROVIDERS' } : {}),
         ...(fixed('DEFAULT_PROVIDER_ORDER') ? { preferredProvider: 'DEFAULT_PROVIDER_ORDER' } : {}),
+        ...(fixed('DEFAULT_VIDEO_PROVIDER_ORDER') ? { preferredVideoProvider: 'DEFAULT_VIDEO_PROVIDER_ORDER' } : {}),
         ...(fixed('PROMPT_POLISH') ? { promptPolish: 'PROMPT_POLISH' } : {}),
         ...(outputDir ? { outputDir } : {}),
       },
@@ -441,9 +444,10 @@ export class Studio {
       this.changed();
       return null;
     },
-    save_settings: async ({ enabled, enabledForVideo, preferredProvider, outputDir, timeoutMs, ...rest }) => {
+    save_settings: async ({ enabled, enabledForVideo, preferredProvider, preferredVideoProvider, outputDir, timeoutMs, ...rest }) => {
       const patch: Settings = { ...rest };
       if (preferredProvider) patch.preferredProvider = preferredProvider === 'auto' ? undefined : preferredProvider;
+      if (preferredVideoProvider) patch.preferredVideoProvider = preferredVideoProvider === 'auto' ? undefined : preferredVideoProvider;
       if (timeoutMs !== undefined) patch.timeoutMs = timeoutMs ?? undefined;
       if (outputDir !== undefined) {
         if (outputDir && !path.isAbsolute(outputDir)) throw new InvalidInputError('输出文件夹请填写完整路径，例如 D:\\图片。');
@@ -456,9 +460,10 @@ export class Studio {
       await saveSettings((saved) => {
         if (enabledForVideo) patch.disabledVideoProviders = switched(saved.disabledVideoProviders, enabledForVideo);
         if (enabled) patch.disabledProviders = switched(saved.disabledProviders, enabled);
-        const off = enabled ? patch.disabledProviders : saved.disabledProviders;
-        const first = 'preferredProvider' in patch ? patch.preferredProvider : saved.preferredProvider;
-        if (first && off?.includes(first)) patch.preferredProvider = undefined;
+        // A default channel goes with its switch.
+        const next = { ...saved, ...patch };
+        if (next.preferredProvider && next.disabledProviders?.includes(next.preferredProvider)) patch.preferredProvider = undefined;
+        if (next.preferredVideoProvider && next.disabledVideoProviders?.includes(next.preferredVideoProvider)) patch.preferredVideoProvider = undefined;
         return patch;
       });
       this.changed();

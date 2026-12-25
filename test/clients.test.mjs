@@ -204,6 +204,15 @@ test('settings: saved values, removal, environment precedence', async () => {
   assert.equal(polishSetting({}, {}), undefined);
   assert.equal(routeEnv({}, { preferredProvider: 'gemini' }).DEFAULT_PROVIDER_ORDER, 'gemini');
   assert.equal(routeEnv({ DEFAULT_PROVIDER_ORDER: 'chatgpt' }, { preferredProvider: 'gemini' }).DEFAULT_PROVIDER_ORDER, 'chatgpt');
+  // Videos have a choice of their own.
+  await saveSettings({ preferredVideoProvider: 'gemini' }, f);
+  assert.deepEqual(readSettings(f), { promptPolish: true, preferredVideoProvider: 'gemini' });
+  assert.deepEqual(await saveSettings({ preferredProvider: 'chatgpt', preferredVideoProvider: undefined }, f), { promptPolish: true, preferredProvider: 'chatgpt' });
+  fs.writeFileSync(f, '{"preferredVideoProvider":"nope"}', 'utf-8');
+  assert.deepEqual(readSettings(f), {});
+  const both = routeEnv({}, { preferredProvider: 'chatgpt', preferredVideoProvider: 'gemini' });
+  assert.deepEqual([both.DEFAULT_PROVIDER_ORDER, both.DEFAULT_VIDEO_PROVIDER_ORDER], ['chatgpt', 'gemini']);
+  assert.equal(routeEnv({ DEFAULT_VIDEO_PROVIDER_ORDER: 'muse' }, { preferredVideoProvider: 'gemini' }).DEFAULT_VIDEO_PROVIDER_ORDER, 'muse');
 });
 
 test('the rule for chat models: never chosen counts as off, like the switch on the settings page', () => {

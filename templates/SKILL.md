@@ -107,7 +107,7 @@ description: 用用户自己登录的 ChatGPT / Gemini / Muse 网页版生成或
 ## 5. 生成视频
 
 只在用户要视频时调用 `generate_web_video`。视频由 Muse（muse.ai）或 Gemini（gemini.google.com/videos）生成，用户登录其中一个就能用。
-省略 `provider` 时，用户登录过 Muse 就用 Muse，否则用 Gemini。视频不会自动换渠道。
+省略 `provider` 时，使用用户设置的视频默认渠道；没有设置时，登录过 Muse 就用 Muse，否则用 Gemini。视频不会自动换渠道。
 
 | 参数 | 必填 | 说明 |
 |---|---|---|
@@ -165,7 +165,7 @@ description: 用用户自己登录的 ChatGPT / Gemini / Muse 网页版生成或
 | 「找一下上次的视频」「播放刚才的视频」 | `query_web_image_studio`：`op: "list_images"`，`params: {"filter": "video"}`；要播放时再用 `update_web_image_studio`：`op: "open"`，`params: {"target": "player", "id": "…"}`，会用电脑上的播放器打开 |
 | 「把这几张收藏」「打上标签」 | `update_web_image_studio`：`op: "update_images"`，`params: {"ids": ["…"], "favorite": true}` 或 `{"ids": ["…"], "addTags": ["海报"]}` |
 | 「有没有新版本」「更新生图工具」 | 先用 `query_web_image_studio`：`op: "check_update"`。有新版本且用户要更新时，用 `update_web_image_studio`：`op: "update"`，再用 `op: "state"` 看 `update` 里的进度（`step` 进行中、`done` 完成、`failed` 失败原因）。完成后提醒用户重启客户端 |
-| 「以后默认用 Gemini」「关掉润色」 | `update_web_image_studio`：`op: "save_settings"`，`params: {"preferredProvider": "gemini"}` 或 `{"promptPolish": false}` |
+| 「以后默认用 Gemini」「以后视频都用 Gemini」「关掉润色」 | `update_web_image_studio`：`op: "save_settings"`，`params: {"preferredProvider": "gemini"}`（图片）、`{"preferredVideoProvider": "gemini"}`（视频，可用 `muse`、`gemini`）或 `{"promptPolish": false}`。两个默认渠道都可以用 `"auto"` 恢复自动 |
 | 「查看 Gemini 可用模型」 | 调用 `query_web_image_studio`，传 `op: "list_models"` 和 `params: {"provider": "gemini"}`。Muse 没有可选的模型 |
 | 「退出工作室的 ChatGPT 登录」 | 仅在明确要求退出指定渠道时调用 `update_web_image_studio`，传 `op: "logout"` 和 `params: {"provider": "chatgpt"}`。只退出这个渠道，其他渠道保持登录 |
 | 「把生图工作室放到侧栏」「更新侧栏里的生图工作室」 | Claude 桌面版：按下面的步骤做。DeepSeek Harness：请用户在安装菜单里选「接入 AI 客户端」 |

@@ -204,6 +204,11 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
     const status = async () => JSON.parse(await cli('status', '--json'));
     const info = await status();
     assert.match(JSON.parse(await cli('config', '--json')).promptRule, /已关闭.*原话一字不改/);
+    // Videos have a default platform of their own.
+    assert.match(await cli('config', '--video-provider', 'Gemini'), /^provider +auto [^]*^videos +gemini \(switched on: gemini, muse\)$/m);
+    await assert.rejects(cli('config', '--video-provider', 'chatgpt'), /expected auto\|muse\|gemini/);
+    assert.equal(JSON.parse(await cli('config', '--json')).preferredVideoProvider, 'gemini');
+    assert.match(await cli('config', '--video-provider', 'auto'), /^videos +auto \(switched on: muse, gemini\)$/m);
     assert.equal(info.appHome, path.join(home, '.web-image-bridge'));
     assert.deepEqual(info.sharedBrowser, { chatgpt: 'never used', gemini: 'never used', muse: 'never used' });
     isolated = true;
