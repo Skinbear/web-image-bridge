@@ -2,16 +2,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Page } from 'playwright-core';
-import { ASPECT_RATIO, PROVIDER_LABEL, ProviderError, VIDEO_SECONDS, type GenerateOptions, type ProviderName, type RunHooks } from './providers/types.js';
+import {
+  ASPECT_RATIO, PROVIDER_LABEL, ProviderError, VIDEO_LIMITS, VIDEO_SECONDS, type GenerateOptions, type MediaKind, type ProviderName, type RunHooks,
+} from './providers/types.js';
 import { selectorsFor } from './providers/config.js';
 import { createProvider } from './providers/index.js';
 import { cooldownLeft, cooldownMs, FileQuotaStore } from './providers/quota-state.js';
 import {
-  clockZh, DEFAULT_ORDER, MAKES, providerOrder, routeGenerate, type RoutedResult, type RouteRequest,
+  clockZh, DEFAULT_ORDER, makersZh, MAKES, namesZh, providerOrder, routeGenerate, type RoutedResult, type RouteRequest,
 } from './providers/router.js';
 import { lockKeyFor, previewsOf, runExclusive, runGeneration, videosOf } from './browser/queue.js';
 import { acquireSharedSession, browserFor, displayEndpoint, openSession, releaseSharedSession, resolveBrowser, type OpenSessionOptions, type Session } from './browser/session.js';
 import { liveRunInfo } from './browser/broker.js';
+import { giveFiles } from './browser/cdp.js';
 import { browserIdFor, neverSignedIn, profileDirFor, setConnection } from './browser/profiles.js';
 import { visibilityForProvider } from './browser/visibility.js';
 import { cliCommand, describeError, RESTART_CLIENT } from './errors.js';
@@ -65,6 +68,42 @@ export function normalizeOptions(o: GenerationInput, saved: Settings = {}): Gene
     // Otherwise the selected provider's generateMs or videoMs. The saved time is meant for pictures.
     timeoutMs: o.timeoutMs ?? (video ? undefined : saved.timeoutMs),
   };
+}
+
+/** What a platform cannot make is said before its page is opened. */
+export function checkVideo(provider: ProviderName, { aspectRatio, pictures, clips }: { aspectRatio?: string; pictures: number; clips: number }): void {
+  const limits = VIDEO_LIMITS[provider];
+  if (!limits) return;
+  const { ratios, references } = limits;
+  const who = PROVIDER_LABEL[provider];
+  const others = makersZh('video', provider);
+  const elsewhere = others ? [`也可以改用 ${others} 生成这个视频。`] : [];
+  if (aspectRatio && !limits.otherRatios && !ratios.includes(aspectRatio) && !(clips && limits.clipKeepsRatio)) {
+    throw new InvalidInputError(`${who} 只能生成 ${namesZh(ratios, '或')} 的视频。`, ['改用其中一种比例，或不指定比例。', ...elsewhere]);
+  }
+  if (references && (pictures > references.pictures || clips > references.clips)) {
+    throw new InvalidInputError(`${who} 生成视频时，最多用 ${references.pictures} 张参考图和 ${references.clips} 段参考视频。`, ['减少参考文件后再试。', ...elsewhere]);
+  }
+}
+
+/** The options as this platform can follow them. Whatever it decides by itself is left to it, and said in the notes. */
+function fitVideo(provider: ProviderName, opts: GenerateOptions): { options: GenerateOptions; notes: string[] } {
+  const files = opts.referenceImages ?? [];
+  const clips = files.filter((f) => VIDEO_FILE.test(f)).length;
+  checkVideo(provider, { aspectRatio: opts.aspectRatio, pictures: files.length - clips, clips });
+  const { seconds, clipKeepsRatio } = VIDEO_LIMITS[provider] ?? {};
+  const who = PROVIDER_LABEL[provider];
+  const options = { ...opts };
+  const notes: string[] = [];
+  if (opts.durationSec && !seconds) {
+    notes.push(`${who} decides the length of a video by itself, ${opts.durationSec} s could not be asked for`);
+    delete options.durationSec;
+  }
+  if (opts.aspectRatio && clips && clipKeepsRatio) {
+    notes.push(`the video keeps the shape of the reference clip, ${opts.aspectRatio} was not used`);
+    delete options.aspectRatio;
+  }
+  return { options, notes };
 }
 
 // All processes share the browser of a platform (broker/keeper); each task works in its own
@@ -132,14 +171,19 @@ function museConnected(profileDir: string): boolean {
 /**
  * Settings for the router. Muse takes part in the automatic choice only once the user has signed in to it:
  * for everybody else nothing changes. A browser of the user's own does not tell: there the user names Muse
- * (order or preferred platform). If it is the only platform that is enabled, it stays, and the user hears
- * that it is signed out.
+ * (order or preferred platform) for pictures, and videos come from it as they always did. If it is the only
+ * platform that is enabled, it stays, and the user hears that it is signed out.
  */
 export function routingEnv(saved = readSettings(), museProfile = profileOf('muse')): Record<string, string | undefined> {
   const env = routeEnv(process.env, saved);
-  if (museProfile ? museConnected(museProfile) : /\bmuse\b/i.test(env.DEFAULT_PROVIDER_ORDER ?? '')) return env;
-  const without = { ...env, DISABLED_PROVIDERS: [env.DISABLED_PROVIDERS, 'muse'].filter(Boolean).join(',') };
-  return providerOrder(without).length ? without : env;
+  const connected = museProfile ? museConnected(museProfile) : undefined;
+  const leaveOut = (kind: MediaKind, name: 'DISABLED_PROVIDERS' | 'DISABLED_VIDEO_PROVIDERS') => {
+    const off = [env[name], 'muse'].filter(Boolean).join(',');
+    if (providerOrder({ ...env, [name]: off }, kind).length) env[name] = off;
+  };
+  if (!(connected ?? /\bmuse\b/i.test(env.DEFAULT_PROVIDER_ORDER ?? ''))) leaveOut('image', 'DISABLED_PROVIDERS');
+  if (connected === false) leaveOut('video', 'DISABLED_VIDEO_PROVIDERS');
+  return env;
 }
 
 /**
@@ -150,7 +194,7 @@ export function checkSwitchedOn({ kind = 'image', provider = 'auto' }: RouteRequ
   const on = providerOrder(env, kind);
   const group = kind === 'video' ? '视频渠道' : '生图渠道';
   if (provider !== 'auto' && !MAKES[provider].includes(kind)) {
-    throw new InvalidInputError(`${PROVIDER_LABEL[provider]} 不能生成视频。`, ['不指定渠道，或改用能生成视频的渠道（目前是 Muse）。']);
+    throw new InvalidInputError(`${PROVIDER_LABEL[provider]} 不能生成视频。`, [`不指定渠道，或改用能生成视频的渠道（${makersZh('video')}）。`]);
   }
   if (provider === 'auto' ? on.length : on.includes(provider)) return;
   throw new InvalidInputError(`${provider === 'auto' ? `${group}都已停用` : `${PROVIDER_LABEL[provider]} 已在${group}里停用`}，启用后才能使用。`, [
@@ -180,9 +224,10 @@ export async function generate(
     quota: new FileQuotaStore(),
     env: routingEnv(saved),
     onProgress: hooks.onProgress,
-    run: (provider) => {
+    run: async (provider) => {
       const place = video ? videosOf(provider) : provider;
-      return runGeneration(
+      const { options: fitting, notes } = video ? fitVideo(provider, opts) : { options: opts, notes: [] };
+      const made = await runGeneration(
         place,
         run.parallel,
         () => {
@@ -191,23 +236,24 @@ export async function generate(
           hooks.onProvider?.(provider);
           // The requested model and reasoning controls belong to the selected site.
           const options = route.provider && route.provider !== 'auto' && route.provider !== provider
-            ? { ...opts, mode: undefined, reasoning: undefined } : opts;
+            ? { ...fitting, mode: undefined, reasoning: undefined } : fitting;
           // Leaving withProviderPage closes the page, which ends whatever a cancelled provider still waits for.
-          const made = withProviderPage(provider, lockKeyFor(place), run, (page, session) =>
+          const task = withProviderPage(provider, lockKeyFor(place), run, (page, session) =>
             cancellable(() => createProvider(provider).generate(session.context, page, options, hooks), signal))
             .catch((e) => { throw outdatedLogin(e, provider, run); });
-          made.then(() => hooks.onAttempt?.(provider), (e) => {
+          task.then(() => hooks.onAttempt?.(provider), (e) => {
             if (e instanceof ProviderError) {
               e.kind = opts.kind;
               if (e.code === 'AUTH_REQUIRED') forgetMuse(provider);
             }
             hooks.onAttempt?.(provider, e);
           });
-          return made;
+          return task;
         },
         hooks.onProgress,
         signal,
       );
+      return notes.length ? { ...made, notes: [...notes, made.notes].filter(Boolean).join('; ') } : made;
     },
   });
   // The files are safe on disk: a problem with the index must not turn success into an error.
@@ -338,10 +384,7 @@ async function offerFiles(page: Page, files: string[]): Promise<void> {
     input.multiple = true;
     (window as Offered).wibFiles = input;
   });
-  const cdp = await page.context().newCDPSession(page);
-  const { result } = await cdp.send('Runtime.evaluate', { expression: 'wibFiles' });
-  await cdp.send('DOM.setFileInputFiles', { files: files.map((f) => path.resolve(f)), objectId: result.objectId });
-  await cdp.detach();
+  await giveFiles(page, 'wibFiles', files);
 }
 
 async function scaleImage(page: Page, source: { index?: number; data?: string; max: number; clip: boolean }): Promise<Preview | null> {
@@ -390,7 +433,7 @@ export interface AuthReport {
   quotaCooldown?: Partial<Record<ProviderName, string>>;
   /** Set when an update has replaced the program that this client still runs: what to tell the user. */
   restart?: string;
-  /** Set when all platforms were checked and Muse is not signed in: only videos need it. Pictures work without. */
+  /** Set when all platforms were checked and none that makes videos is signed in: only who wants a video needs one. */
   videoLogin?: string;
   /** provider -> command to run in a terminal (only for providers that need it). */
   fix: Record<string, string>;
@@ -405,18 +448,25 @@ const STATUS_ZH: Record<string, string> = {
   unknown: '状态未知（页面未正常加载）',
 };
 
+/** Channels to sign in to for a video: one is enough. Empty when one is signed in, or videos are switched off. */
+export function videoLogins(login: Record<string, string>, env = routeEnv()): ProviderName[] {
+  const channels = providerOrder(env, 'video');
+  return channels.every((p) => login[p] === 'logged_out') ? channels : [];
+}
+
 /** Browser detection + profile + per-provider login state + repair commands. */
 export async function authReport(providers: ProviderName[], run: RunOptions = {}): Promise<AuthReport> {
   const target = resolveBrowser();
   const status = await checkLogin(providers, run);
+  const env = routeEnv();
+  const several = providers.length > 1;
+  const forVideos = several ? videoLogins(status, env) : [];
   // Muse is an addition. Without it pictures work as before, so its missing login is not a fault to repair.
-  const without = providers.length > 1 && status.muse === 'logged_out';
-  if (without) delete status.muse;
+  if (several && status.muse === 'logged_out') delete status.muse;
   const version = run.replacedBy?.();
   const restart = version && `生图工具已更新到 ${version}，但这个客户端还在运行旧版本 ${VERSION}。请${RESTART_CLIENT}。`;
   if (restart) for (const p of Object.keys(status)) if (status[p] === 'logged_out') status[p] = 'restart_required';
-  const env = routeEnv();
-  const videoLogin = without && !restart && providerOrder(env, 'video').includes('muse') ? cliCommand('login -P muse') : undefined;
+  const videoLogin = restart ? '' : forVideos.map((p) => cliCommand(`login -P ${p}`)).join(' 或 ');
   const quotaCooldown = quotaCooldowns(providers);
   const fix: Record<string, string> = {};
   for (const [p, st] of Object.entries(status)) {
@@ -434,7 +484,7 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
   else if (enabled.some((p) => fix[p])) pictures += '请在终端运行对应的修复命令，如需登录或验证，请手动完成后关闭窗口。';
   else pictures += '请先登录已启用的生图渠道。';
   if (restart) pictures = `${restart}${parts.join('；')}。`;
-  const summary = videoLogin ? `${pictures}生成视频需要另外登录 Muse（只在用户要视频时才需要）：${videoLogin}` : pictures;
+  const summary = videoLogin ? `${pictures}生成视频需要登录 ${namesZh(forVideos.map((p) => PROVIDER_LABEL[p]), '或')}（只在用户要视频时才需要）：${videoLogin}` : pictures;
   return {
     browser: {
       name: target.label,

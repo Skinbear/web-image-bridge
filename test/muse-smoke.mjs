@@ -209,8 +209,14 @@ test('Muse makes pictures and videos at the same time, and nobody loses a file',
   assert.equal(beside.status, 'done', JSON.stringify(beside.error));
   assert.deepEqual([beside.files[0].kind, beside.files[0].bytes], [undefined, fs.statSync(pictures[0]).size]);
 
-  const moved = await client.callTool({ name: 'generate_web_video', arguments: { prompt: 'chat fixture', return_preview: true } });
+  // Playwright refuses files of this size in a browser that it has only connected to.
+  const large = path.join(home, 'large.mp4');
+  fs.writeFileSync(large, film);
+  fs.truncateSync(large, 60 * 1024 * 1024);
+  const moved = await client.callTool({ name: 'generate_web_video', arguments: { prompt: 'chat fixture', reference_files: [large], return_preview: true } });
+  fs.rmSync(large);
   assert.equal(moved.structuredContent?.status, 'done', moved.content[0].text);
+  assert.deepEqual([moved.structuredContent.provider, order('chat fixture').files], ['muse', 1]);
   assert.equal(moved.structuredContent.videos[0].durationSec, 2);
   assert.equal(moved.content[1]?.mimeType, 'image/jpeg', 'a still of the clip');
 

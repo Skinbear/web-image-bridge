@@ -35,7 +35,7 @@ export interface Draft {
 }
 const EMPTY: Draft = { kind: 'text', prompt: '', provider: 'auto', references: [], count: 1 };
 const DRAFT_KEY: Record<Kind, string> = { image: 'web-image-studio:draft', video: 'web-image-studio:draft-video' };
-/** Of a video, in seconds. The first and the last are the limits of Muse. */
+/** Of a video, in seconds. The first and the last are those of VIDEO_SECONDS. */
 export const LENGTHS = [4, 5, 6, 8, 10, 12, 15, 20, 25, 30];
 
 /** On a canvas: a job (progress, results or failure) or one picture or video of the library. */
@@ -415,7 +415,7 @@ export function useReady(): App & { state: StudioState } {
 /** Error reports also serve the command line. A page has buttons for those steps. */
 export const hints = (recovery: readonly string[]) => recovery.filter((l) => !/终端运行|PowerShell|CLI|config\/|timeout_ms/.test(l));
 
-/** Muse is an addition: until the user has signed in to it, pictures do without it, and nothing makes videos. */
+/** Muse is an addition: until the user has signed in to it, the other channels do the work. */
 export const isUsable = (c: ChannelView, kind: Kind) => !!c.on[kind] && !c.needsConnection;
 /** muse.ai */
 export const siteName = (c: ChannelView) => c.site.replace(/^https?:\/\/([^/]+).*$/, '$1');

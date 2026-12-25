@@ -20,7 +20,7 @@ async function exercise(page) {
   const images = Array.from({ length: 130 }, (_, n) => ({ id: 'image' + n, key: 'k', name: `图片 ${n}`, prompt: '示例 ' + n, path: 'x.png', source: 'generated', createdAt: Date.now() - n * 1000, width: 300, height: 300, bytes: 1000, tags: [] }));
   const state = {
     version: '0.0.0', rev: '1', libraryRev: '1', images: {}, jobs: [], prompts: [], imageCount: images.length, browser: 'Chromium', update: { checkedAt: Date.now() },
-    channels: ['ChatGPT', 'Gemini', 'Muse'].map((label) => ({ id: label.toLowerCase(), label, site: 'https://example.invalid', enabled: true, on: label === 'Muse' ? { image: true, video: true } : { image: true }, login: 'logged_in' })),
+    channels: ['ChatGPT', 'Gemini', 'Muse'].map((label) => ({ id: label.toLowerCase(), label, site: 'https://example.invalid', enabled: true, on: label === 'ChatGPT' ? { image: true } : { image: true, video: true }, login: 'logged_in' })),
     settings: { preferredProvider: 'auto', allowFallback: true, promptPolish: true, timeoutMs: null, outputDir: 'Pictures', fixedBy: {} },
   };
   const answers = {
@@ -261,7 +261,7 @@ async function exercise(page) {
   state.channels[0].cooldown = '冷却剩余约 1 分钟';
   state.channels[1].busy = 'checking';
   state.rev = String(+state.rev + 1);
-  const card = page.locator('.channel').filter({ hasText: 'Gemini' });
+  const card = page.locator('.channel').filter({ hasText: 'Gemini' }).first();
   await card.locator('button[aria-busy=true]').waitFor();
   const cooldown = page.getByText(/冷却剩余约 1 分钟/);
   await cooldown.waitFor();

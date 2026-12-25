@@ -16,7 +16,7 @@ const { Studio } = await import('../src/studio/studio.js');
 const { READ_OPS, WRITE_OPS } = await import('../src/studio/types.js');
 const { selectorsFor } = await import('../src/providers/config.js');
 const { browserIdFor, neverSignedIn, profileDirFor, setConnection } = await import('../src/browser/profiles.js');
-const { authReport, checkLogin, generate, listModels, routingEnv } = await import('../src/runner.js');
+const { authReport, checkLogin, generate, listModels, routingEnv, videoLogins } = await import('../src/runner.js');
 const { describeError } = await import('../src/errors.js');
 const { heldLocks, runExclusive } = await import('../src/browser/queue.js');
 const { writeRunInfo, RUN_DIR } = await import('../src/browser/broker.js');
@@ -113,6 +113,10 @@ test('a login counts for its own channel only, and who never had one hears so wi
   assert.ok(report.summary.startsWith(report.restart!));
   const current = await authReport(['gemini', 'muse'], { shared: true, replacedBy: () => undefined });
   assert.deepEqual([current.status, Object.keys(current.fix), current.restart], [{ gemini: 'logged_out' }, ['gemini'], undefined]);
+  assert.match(current.videoLogin ?? '', /login -P muse 或 .*login -P gemini$/, 'one of them is enough for a video');
+  assert.match(current.summary, /生成视频需要登录 Muse 或 Gemini（只在用户要视频时才需要）/);
+  const alone = await authReport(['gemini'], { shared: true, replacedBy: () => undefined });
+  assert.equal(alone.videoLogin, undefined, 'nobody has asked about the others');
   assert.deepEqual(browsersUsedHere(), []);
   connect.mock.restore();
 
@@ -204,12 +208,27 @@ test('two channels can be signed in to at the same time, each in a profile of it
   assert.deepEqual(channels.view().map((c) => /没有正常打开/.test(c.problem ?? '')), [true, true, false]);
 });
 
+test('a login for videos is asked for only while no channel has one', () => {
+  const out = { chatgpt: 'logged_in', gemini: 'logged_out', muse: 'logged_out' };
+  assert.deepEqual(videoLogins(out, {}), ['muse', 'gemini']);
+  assert.deepEqual(videoLogins(out, { DISABLED_VIDEO_PROVIDERS: 'gemini' }), ['muse']);
+  assert.deepEqual(videoLogins(out, { DISABLED_VIDEO_PROVIDERS: 'gemini,muse' }), [], 'the user wants no videos');
+  assert.deepEqual(videoLogins({ ...out, gemini: 'logged_in' }, {}), []);
+  assert.deepEqual(videoLogins({ ...out, gemini: 'logged_in' }, { DISABLED_VIDEO_PROVIDERS: 'gemini' }), ['muse']);
+  assert.deepEqual(videoLogins({ ...out, gemini: 'unknown' }, {}), [], 'not on a guess');
+});
+
 test('Muse joins the automatic choice once the user has signed in to it, and is asked for only then', async (t) => {
   const env = process.env;
   t.after(async () => { await closeSharedSessions(); process.env = env; });
   process.env = { ...env, BROWSER_CDP_URL: '', BROWSER_PATH: process.execPath, DEFAULT_PROVIDER_ORDER: '', DISABLED_PROVIDERS: '' };
   const profileDir = path.join(home, 'muse-profile');
   const order = (saved = {}) => providerOrder(routingEnv(saved, profileDir));
+  const videos = (saved = {}) => providerOrder(routingEnv(saved, profileDir), 'video');
+  assert.deepEqual(videos(), ['gemini'], 'Gemini makes the videos of those who do not use Muse');
+  assert.deepEqual(videos({ disabledProviders: ['gemini'] }), ['gemini'], 'pictures have switches of their own');
+  assert.deepEqual(videos({ disabledVideoProviders: ['gemini'] }), ['muse'], 'the only one left says itself that it needs a login');
+  assert.deepEqual(videos({ disabledVideoProviders: ['gemini', 'muse'] }), []);
   assert.deepEqual(order(), ['chatgpt', 'gemini'], 'nothing changes for those who do not use it');
   assert.deepEqual(order({ preferredProvider: 'muse' }), ['chatgpt', 'gemini']);
   assert.deepEqual(order({ disabledProviders: ['gemini'] }), ['chatgpt']);
@@ -220,11 +239,15 @@ test('Muse joins the automatic choice once the user has signed in to it, and is 
   assert.deepEqual(order(), ['chatgpt', 'gemini', 'muse']);
   assert.deepEqual(order({ preferredProvider: 'muse' }), ['muse', 'chatgpt', 'gemini']);
   assert.deepEqual(order({ disabledProviders: ['muse'] }), ['chatgpt', 'gemini']);
+  assert.deepEqual(videos(), ['muse', 'gemini'], 'videos come from where they always did');
+  assert.deepEqual(videos({ preferredProvider: 'gemini' }), ['muse', 'gemini']);
+  assert.deepEqual(videos({ disabledVideoProviders: ['muse'] }), ['gemini']);
   setConnection('muse', profileDir, site('muse'), false);
   assert.deepEqual(order(), ['chatgpt', 'gemini']);
   // A browser of the user's own does not tell whether Muse is signed in there.
   assert.deepEqual(providerOrder(routingEnv({}, null)), ['chatgpt', 'gemini']);
   assert.deepEqual(providerOrder(routingEnv({ preferredProvider: 'muse' }, null)), ['muse', 'chatgpt', 'gemini']);
+  assert.deepEqual(providerOrder(routingEnv({}, null), 'video'), ['muse', 'gemini']);
   process.env.DEFAULT_PROVIDER_ORDER = 'gemini, Muse';
   assert.deepEqual(providerOrder(routingEnv({}, null)), ['gemini', 'muse', 'chatgpt']);
   process.env.DEFAULT_PROVIDER_ORDER = '';
@@ -237,11 +260,18 @@ test('Muse joins the automatic choice once the user has signed in to it, and is 
   assert.deepEqual(order(), ['chatgpt', 'gemini', 'muse']);
 });
 
-test('a video goes to Muse alone, and never to a platform that cannot make one', async (t) => {
+test('a video never goes to a platform that cannot make it, and the browser stays closed', async (t) => {
   const env = process.env;
   t.after(() => { process.env = env; });
   process.env = { ...env, BROWSER_CDP_URL: 'http://cdp.invalid' };
-  await assert.rejects(generate({ provider: 'chatgpt' }, { kind: 'video', prompt: 'a boat', outputDir: home }), /ChatGPT 不能生成视频/);
+  const video = (request: Parameters<typeof generate>[0], more = {}) => generate(request, { kind: 'video', prompt: 'a boat', outputDir: home, ...more });
+  await assert.rejects(video({ provider: 'chatgpt' }), /ChatGPT 不能生成视频/);
+  await assert.rejects(video({ provider: 'gemini' }, { aspectRatio: '1:1' }), (e) => {
+    const report = describeError(e);
+    assert.deepEqual([report.code, report.reason], ['INVALID_INPUT', 'Gemini 只能生成 16:9 或 9:16 的视频。']);
+    assert.match(report.recovery.join(), /也可以改用 Muse 生成这个视频/);
+    return true;
+  });
 });
 
 test('a channel that is switched off is not used from anywhere, also when it is named', async (t) => {
@@ -263,7 +293,12 @@ test('a channel that is switched off is not used from anywhere, also when it is 
   // These get as far as the browser: Muse makes videos when only its pictures are off, and the other way round.
   await assert.rejects(generate({}, { kind: 'video', prompt: 'a boat', outputDir: home }), (e) => describeError(e).code !== 'INVALID_INPUT');
   process.env = { ...env, BROWSER_CDP_URL: 'http://127.0.0.1:1', DISABLED_VIDEO_PROVIDERS: 'muse' };
-  await refused({}, 'video', /^视频渠道都已停用/);
   await refused({ provider: 'muse' }, 'video', /^Muse 已在视频渠道里停用/);
+  const used: string[] = [];
+  await assert.rejects(generate({}, { kind: 'video', prompt: 'a boat', outputDir: home }, { onProvider: (p) => used.push(p) }), (e) => describeError(e).code !== 'INVALID_INPUT');
+  assert.deepEqual(used, ['gemini'], 'the other one makes it');
+  process.env.DISABLED_VIDEO_PROVIDERS = 'muse,gemini';
+  await refused({}, 'video', /^视频渠道都已停用/);
+  await refused({ provider: 'gemini' }, 'video', /^Gemini 已在视频渠道里停用/);
   await assert.rejects(generate({ provider: 'muse' }, { prompt: 'a boat', outputDir: home }), (e) => describeError(e).code !== 'INVALID_INPUT');
 });

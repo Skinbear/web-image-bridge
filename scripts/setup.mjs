@@ -511,7 +511,7 @@ function showStatus(which = 'all') {
   for (const [p, label] of Object.entries(NAME)) {
     if (which !== 'all' && p !== which) continue;
     const skipped = which === 'all' && p === EXTRA && status.login[p] === 'logged_out';
-    say(`  ${label.padEnd(8)} ${skipped ? dim('未登录（可选，生成视频时才需要）') : LOGIN_ZH[status.login[p]] ?? status.login[p]}`);
+    say(`  ${label.padEnd(8)} ${skipped ? dim('未登录（可选，多一个生成视频和图片的渠道）') : LOGIN_ZH[status.login[p]] ?? status.login[p]}`);
   }
   return status;
 }
@@ -521,9 +521,9 @@ async function doLogin(preset) {
     preset ??
     (await choose('要登录哪个平台？（需要你自己的账号，密码只在官网页面里输入）', [
       ['chatgpt', 'ChatGPT（OpenAI）：图片'],
-      ['gemini', 'Gemini（Google）：图片'],
+      ['gemini', 'Gemini（Google）：图片和视频（个人账号生成视频需要 Google AI 会员）'],
       ['muse', 'Muse（Meta，muse.ai）：视频和图片'],
-      ['all', '全部登录（额度用完时可自动切换；不需要视频可以跳过 Muse）'],
+      ['all', '全部登录（额度用完时可自动切换；Muse 可以跳过）'],
       ['none', '暂时不登录'],
     ], 1));
   if (which === 'none') return true;
@@ -890,7 +890,7 @@ async function menu() {
       ? [
           ['studio', '打开生图工作室（图片 / 视频 / 素材库 / 设置）'],
           ['generate', '生成图片'],
-          ['video', '生成视频（Muse）'],
+          ['video', '生成视频（Muse / Gemini）'],
           ['login', '登录账号（ChatGPT / Gemini / Muse）'],
           ['polish', '提示词润色 开 / 关'],
           ['connect', '接入 AI 客户端（Claude / DeepSeek Harness 等）'],

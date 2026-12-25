@@ -5,11 +5,11 @@
  *   status  [--check] [--provider chatgpt|gemini|muse|all]
  *   gen     --prompt "..." [--provider auto|chatgpt|gemini|muse] [--no-fallback] [--out DIR] [--filename NAME]
  *           [--ref a.png --ref b.png] [--ar 16:9] [--mode thinking] [--timeout 240000] [--json]
- *   video   --prompt "..." [--ref a.png --ref b.mp4] [--ar 16:9] [--duration 10] [--out DIR] [--filename NAME]
- *           [--timeout 900000] [--json]                         made by Muse
+ *   video   --prompt "..." [--provider auto|muse|gemini] [--ref a.png --ref b.mp4] [--ar 16:9] [--duration 10]
+ *           [--out DIR] [--filename NAME] [--timeout 900000] [--json]
  *   config  [--provider auto|chatgpt|gemini|muse] [--polish on|off]   show / change saved settings
  *   studio                       open the studio page (library, workbenches, settings) in the browser
- *   inspect --provider chatgpt|gemini|muse [--url URL]
+ *   inspect --provider chatgpt|gemini|muse [--video] [--url URL]
  *   stop                         close the shared browsers and the studio service
  */
 import fs from 'node:fs';
@@ -19,12 +19,12 @@ import { browserFor, displayEndpoint, launchNativeForLogin, openSession, readDef
 import { visibilityForProvider } from './browser/visibility.js';
 import { runningBrowsers, stopSharedBrowser, withLoginWindow } from './browser/broker.js';
 import { browserIdFor, profileDirFor, setConnection } from './browser/profiles.js';
-import { heldLocks, lockKeyFor, previewsOf, runExclusive } from './browser/queue.js';
+import { heldLocks, lockKeyFor, previewsOf, runExclusive, videosOf } from './browser/queue.js';
 import { anyVisible, simplifiedDom } from './providers/base.js';
-import { selectorGroups, selectorsFor, type ProviderConfig } from './providers/config.js';
+import { configFor, selectorGroups, selectorsFor, type ProviderConfig } from './providers/config.js';
 import { isProviderName, PROVIDER_LABEL, PROVIDERS, VIDEO_SECONDS, type MediaKind, type ProviderName } from './providers/types.js';
-import { DEFAULT_ORDER, PROVIDER_CHOICES, providerOrder, type ProviderChoice } from './providers/router.js';
-import { checkLogin, generate, quotaCooldowns, routingEnv } from './runner.js';
+import { DEFAULT_ORDER, MAKES, PROVIDER_CHOICES, providerOrder, videoChoices, type ProviderChoice } from './providers/router.js';
+import { checkLogin, generate, quotaCooldowns, routingEnv, videoLogins } from './runner.js';
 import { cliCommand, describeError, formatErrorReport } from './errors.js';
 import { callStudio, stopStudio } from './studio/client.js';
 import { APP_HOME } from './utils/logger.js';
@@ -32,7 +32,7 @@ import { defaultOutputDir, polishSetting, promptRule, readSettings, routeEnv, sa
 
 const ONE = PROVIDER_CHOICES.slice(1).join('|');
 
-const HELP = `web-image-bridge — make images with ChatGPT / Gemini / Muse and videos with Muse, in your logged-in browser
+const HELP = `web-image-bridge — make images with ChatGPT / Gemini / Muse and videos with Muse / Gemini, in your logged-in browser
 
 Usage:
   web-image-bridge login   [-P ${ONE}|all]   Open a visible browser to sign in; close the window when done (all: one after another)
@@ -49,18 +49,21 @@ Usage:
       -m, --mode MODE        ChatGPT or Gemini model label. ChatGPT also accepts instant|thinking
       -t, --timeout MS       wait after submission per provider, default 240000
           --json             print result as JSON; "markdown" shows the images in a chat, paste it unchanged
-  web-image-bridge video   -p "prompt" [options]                Make a video with Muse (sign in once with "login -P muse")
-      -r, --ref PATH         reference image or clip (.mp4, .mov), repeatable (image-to-video, change or extend a clip)
-          --ar RATIO         16:9 (default), 9:16, 4:3, 3:4, 1:1, 21:9
-      -d, --duration SEC     ${VIDEO_SECONDS.min} to ${VIDEO_SECONDS.max}; Muse decides when omitted (about 10)
-      -t, --timeout MS       wait after submission, default 900000
+  web-image-bridge video   -p "prompt" [options]                Make a video
+      -P, --provider NAME    ${videoChoices().join('|')} (auto takes Muse once you have signed in to it with "login -P muse",
+                             else Gemini; a video never switches to another platform by itself)
+      -r, --ref PATH         reference image or clip (.mp4, .mov), repeatable (image-to-video, change or extend a clip);
+                             Gemini takes 5 images and 1 clip at the most
+          --ar RATIO         16:9 (default), 9:16, 4:3, 3:4, 1:1, 21:9; Gemini has 16:9 and 9:16, and keeps the shape of a clip
+      -d, --duration SEC     ${VIDEO_SECONDS.min} to ${VIDEO_SECONDS.max}, Muse only; the platform decides when omitted (about 10)
+      -t, --timeout MS       wait after submission, default 900000 (Gemini 1200000)
       -o, -f, --json         as for "gen"
 
       The prompt is sent as written. For AI assistants: ${promptRule()}
       每次都按用户这次的话重新画；用户没有要求时，不要沿用以前的提示词，也不要拿以前的图片当参考图。
   web-image-bridge studio                                       Open the studio in the browser: library, image and video workbench, settings
   web-image-bridge config  [-P ${PROVIDER_CHOICES.join('|')}] [--polish on|off]   Show or change the saved defaults
-  web-image-bridge inspect -P ${ONE} [--url URL]       Dump screenshot + simplified DOM + selector hits
+  web-image-bridge inspect -P ${ONE} [--video] [--url URL]   Dump screenshot + simplified DOM + selector hits
   web-image-bridge stop                                         Close the shared browsers and the studio service now (interrupts running tasks)
 
 Each platform has a browser of its own (started on demand, closed after BROWSER_IDLE_MS idle) with its own
@@ -116,7 +119,7 @@ async function cmdLogin(argv: string[]): Promise<void> {
   if (program.cdpUrl) throw new Error('BROWSER_CDP_URL is set: sign in directly in that browser instead of using "login".');
   out(`Browser: ${program.label}`);
   const several = asked.length > 1;
-  if (several) out('Each platform has a window of its own: close one to go on to the next, at once if you do not need it.\nMuse makes videos, and images as a third platform.');
+  if (several) out('Each platform has a window of its own: close one to go on to the next, at once if you do not need it.\nMuse is optional: it makes videos, and images as a third platform.');
   let saved = 0;
   for (const provider of DEFAULT_ORDER.filter((p) => asked.includes(p))) {
     if (several) out(`\n--- ${PROVIDER_LABEL[provider]} ---`);
@@ -151,7 +154,6 @@ async function cmdStatus(argv: string[]): Promise<void> {
     return each((p) => live.get(idOf(p)) ?? (fs.existsSync(profileDirFor(idOf(p))) ? 'not running' : 'never used'));
   };
   const saved = readSettings();
-  const videos = providerOrder(routingEnv(saved), 'video');
   const info: Record<string, unknown> = {
     node: process.version,
     defaultBrowserProgId: readDefaultBrowserProgId() ?? null,
@@ -161,7 +163,7 @@ async function cmdStatus(argv: string[]): Promise<void> {
     sharedBrowser: await running(),
     visibility: each((p) => visibilityForProvider(p)),
     providerOrder: providerOrder(routingEnv(saved)),
-    videoProviders: videos,
+    videoProviders: providerOrder(routingEnv(saved), 'video'),
     promptPolish: polishSetting(process.env, saved) ?? false,
     promptRule: promptRule(polishSetting(process.env, saved)),
     quotaCooldown: quotaCooldowns(PROVIDERS),
@@ -177,7 +179,8 @@ async function cmdStatus(argv: string[]): Promise<void> {
     const optional = broken.filter((p) => providers.length > 1 && p === 'muse' && login[p] === 'logged_out');
     const fix = broken.filter((p) => !optional.includes(p));
     if (fix.length) info.fix = fix.map((p) => cliCommand(`login -P ${p}`)).join('  |  ');
-    if (optional.some((p) => videos.includes(p as ProviderName))) info.forVideos = cliCommand('login -P muse');
+    const forVideos = providers.length > 1 ? videoLogins(login, routeEnv(process.env, saved)) : [];
+    if (forVideos.length) info.forVideos = forVideos.map((p) => cliCommand(`login -P ${p}`)).join('  |  ');
     info.sharedBrowser = await running();
   }
   if (values.json) return out(JSON.stringify(info, null, 2));
@@ -255,11 +258,12 @@ async function cmdConfig(argv: string[]): Promise<void> {
 }
 
 async function cmdInspect(argv: string[]): Promise<void> {
-  const { values } = parseArgs({ args: argv, options: { provider: { type: 'string', short: 'P' }, url: { type: 'string' } } });
+  const { values } = parseArgs({ args: argv, options: { provider: { type: 'string', short: 'P' }, video: { type: 'boolean' }, url: { type: 'string' } } });
   const [name] = parseProviders(values.provider, false);
-  const cfg = selectorsFor(name);
+  if (values.video && !MAKES[name].includes('video')) fail(`${PROVIDER_LABEL[name]} makes no videos`);
+  const cfg = configFor(selectorsFor(name), values.video ? 'video' : 'image');
   // Under the provider lock: never inspect while a task of the same provider is running.
-  const key = lockKeyFor(name);
+  const key = lockKeyFor(values.video ? videosOf(name) : name);
   await runExclusive(key, () => inspectLocked(name, cfg, key, values.url), (m) => out(m));
 }
 

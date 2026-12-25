@@ -1,6 +1,6 @@
 ---
 name: web-image-bridge
-description: 用用户自己登录的 ChatGPT / Gemini / Muse 网页版生成或修改图片，用 Muse 生成视频（web-image-bridge MCP：generate_web_image、generate_web_video、check_web_image_auth），文件保存到本地；也用来打开「生图工作室」、在素材库里找图、把工作室放到 Claude 侧栏。当用户说 生图、画一张、出图、做海报、做 logo、配图、封面、插画、分镜、改图、换背景、换风格、生成视频、做一段视频、让图片动起来、续写视频、生图工作室、素材库，或 create / draw / render / edit an image, poster, logo, illustration, cover、generate / animate / extend a video 时使用。
+description: 用用户自己登录的 ChatGPT / Gemini / Muse 网页版生成或修改图片，用 Muse 或 Gemini 生成视频（web-image-bridge MCP：generate_web_image、generate_web_video、check_web_image_auth），文件保存到本地；也用来打开「生图工作室」、在素材库里找图、把工作室放到 Claude 侧栏。当用户说 生图、画一张、出图、做海报、做 logo、配图、封面、插画、分镜、改图、换背景、换风格、生成视频、做一段视频、让图片动起来、续写视频、生图工作室、素材库，或 create / draw / render / edit an image, poster, logo, illustration, cover、generate / animate / extend a video 时使用。
 ---
 
 # Web Image Bridge 图片和视频工作流
@@ -106,24 +106,27 @@ description: 用用户自己登录的 ChatGPT / Gemini / Muse 网页版生成或
 
 ## 5. 生成视频
 
-只在用户要视频时调用 `generate_web_video`。只有 Muse 能生成视频，需要用户登录过 muse.ai，不会切换平台。
+只在用户要视频时调用 `generate_web_video`。视频由 Muse（muse.ai）或 Gemini（gemini.google.com/videos）生成，用户登录其中一个就能用。
+省略 `provider` 时，用户登录过 Muse 就用 Muse，否则用 Gemini。视频不会自动换渠道。
 
 | 参数 | 必填 | 说明 |
 |---|---|---|
 | `prompt` | ✔ | 和生图一样按第 2 节的润色状态来：已关闭时用用户的原话，已开启时用你扩写好的描述 |
-| `reference_files` | | 图片、MP4 或 MOV 的**本地绝对路径**，最多 10 个。图片会动起来，视频会被续写或修改 |
-| `duration_seconds` | | 4～30 的整数。用户没说就省略 |
-| `aspect_ratio` | | `16:9`（默认）、`9:16`、`1:1`、`4:3`、`3:4`、`21:9` |
+| `provider` | | **默认省略**（= `auto`）；只有用户点名时才传 `muse` \| `gemini` |
+| `reference_files` | | 图片、MP4 或 MOV 的**本地绝对路径**，最多 10 个。图片会动起来，视频会被续写或修改。Gemini 最多用 5 张图片和 1 段视频 |
+| `duration_seconds` | | 4～30 的整数。用户没说就省略。只有 Muse 能指定，Gemini 总是自己决定（约 10 秒） |
+| `aspect_ratio` | | `16:9`（默认）、`9:16`、`1:1`、`4:3`、`3:4`、`21:9`。Gemini 只有 `16:9` 和 `9:16`，有参考视频时跟随它 |
 | `output_dir` / `filename` / `return_preview` | | 和生图一样，`return_preview` 附带的是一张截图 |
-| `timeout_ms` | | 提交后等待视频的总毫秒数，默认 900000，可设 60000～1800000。排队、上传和下载另计 |
+| `timeout_ms` | | 提交后等待视频的总毫秒数，默认 Muse 900000、Gemini 1200000，可设 60000～1800000。排队、上传和下载另计 |
 
 - 润色已开启时，除了画面，还要写清三件事：动作怎样发展、镜头怎样移动、有什么声音。一段视频只写一个连贯的镜头。
 - 有参考文件时，只说清怎样动起来或怎样修改，并写明没有提到的部分保持不变。
 - 时长和比例用参数传，不要写在提示词里。
 - **收到 `status: "running"` 时**，在同一个 MCP 服务进程里立刻用**完全相同的参数**再次调用，接着等待同一段视频。只有 `return_preview` 不影响任务匹配。不要改用命令行。收到 `done` 后再次调用会新建任务。如果 MCP 服务已重启，先检查素材库和输出目录，避免重复生成。
-- `status` 是 `done` 时，把 `markdown`（打开文件的链接）**原样**放进回复，写上保存的绝对路径和时长。聊天里一般不能直接播放视频。
-- 一般要 1～5 分钟。多段视频分别调用，会自动排队。等视频时可以照常生图，两者互不影响。
-- 报 `AUTH_REQUIRED` 时，说明没有登录 Muse：把错误里的 `login` 命令交给用户，不要改成生图来代替。
+- `status` 是 `done` 时，把 `markdown`（打开文件的链接）**原样**放进回复，写上保存的绝对路径和时长。聊天里一般不能直接播放视频。结果里有 `notes` 时，把没有照办的要求（比如 Gemini 不能指定时长）告诉用户。
+- 一般要 1～5 分钟，Gemini 忙的时候可能要十几分钟。多段视频分别调用，会自动排队。等视频时可以照常生图，两者互不影响。
+- 报 `AUTH_REQUIRED` 时，把错误里的 `login` 命令交给用户，不要改成生图来代替。
+- 失败时不要自己换渠道重做：把原因告诉用户，问要不要改用另一个渠道。
 
 ## 6. 异常恢复
 
@@ -134,15 +137,15 @@ description: 用用户自己登录的 ChatGPT / Gemini / Muse 网页版生成或
 | `ALL_QUOTAS_EXCEEDED` | **停止重试**，也不要换平台再试。把各个账号的额度状态和恢复时间直接转告用户，等用户决定何时再来。 |
 | `ALL_AUTH_REQUIRED` | **停止重试。** 所有平台都没登录：把错误里的 `login` 命令原样交给用户，至少登录一个。 |
 | `ALL_PROVIDERS_UNAVAILABLE` | **停止重试。** 转告各平台状态和对应的 `login` 命令。也可能都需要人机验证。 |
-| `QUOTA_EXCEEDED` | 只在 `allow_fallback: false` 或生成视频时出现。**不要重试**；告诉用户额度已用完和恢复时间。生图时问是否改用其他平台，视频只能等。 |
+| `QUOTA_EXCEEDED` | 只在 `allow_fallback: false` 或生成视频时出现。**不要重试**；告诉用户额度已用完和恢复时间。问用户是否改用其他平台（生成视频时，是另一个视频渠道）。 |
 | `AUTH_REQUIRED` | **停止重试。** 把错误里的 `login` 命令原样交给用户，请用户在终端运行，在弹出的窗口中手动登录后关闭窗口，再告诉你继续。绝不索要密码。 |
 | `CAPTCHA_REQUIRED` | **停止重试。** 同上：请用户运行 `login` 命令，在窗口中手动完成人机验证后关闭窗口。不要尝试自动处理验证。 |
 | `TIMEOUT` | 网站可能仍在生成。先请用户看一下输出目录，再决定是否重试（可加大 `timeout_ms`）。 |
-| `PAGE_NOT_READY` | 网页没加载完，重试一次；仍失败就告诉用户检查网络或代理。 |
+| `PAGE_NOT_READY` | 网页没加载完，重试一次；仍失败就告诉用户检查网络或代理。用 Gemini 生成视频时出现，也可能是账号还不能做视频：按 Google 的说明，个人账号要有 Google AI 会员。 |
 | `PROMPT_NOT_FOUND` / `SUBMIT_FAILED` | 重试一次；仍失败就把恢复方法转告用户（可能网站改版）。 |
 | `RESTART_REQUIRED` | **停止重试。** 生图工具更新后客户端还没有重启，读不到登录。请用户完全退出客户端再打开（Claude 要从右下角托盘图标退出），不要让用户重新登录。结果的 `fallbackReason` 里提到「还没有重启」时，也这样转告。 |
 | `UPLOAD_FAILED` | 重试一次（提示词还没有发送，不会重复生成）。仍失败时检查参考文件的路径和大小（Muse 要求图片不超过 25 MB，视频不超过 100 MB）；把错误里的可见窗口命令转告用户。 |
-| `REFUSED` | 说明被拒原因（用 Muse 时，错误里有它的原话），提供符合政策的改写方案；不要试图绕过平台政策。 |
+| `REFUSED` | 说明被拒原因（用 Muse 或生成视频时，错误里有它的原话），提供符合政策的改写方案；不要试图绕过平台政策。Gemini 生成视频时偶尔会无故拒绝，内容没有问题时可以问用户要不要再试一次。用视频当参考时一直被拒，可能是所在地区还不支持，建议改用图片或 Muse。 |
 | `NO_IMAGES` / `DOWNLOAD_FAILED` | 先检查输出目录和网页对话记录，避免重复生成。Muse 用一句反问代替了结果时，把问题转告用户，把答案写进提示词再试。保存失败时可从对话记录手动下载。 |
 | `BROWSER_BUSY` | 关闭登录窗口或等待其他任务、浏览器关停完成后再试。主动执行 `stop` 会中断其他任务。 |
 | `BROWSER_NOT_FOUND` | 检查 Edge、Chrome 或 Brave 的安装位置和 `BROWSER_PATH`。 |

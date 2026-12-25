@@ -21,7 +21,7 @@ import { browsersUsedHere, closeSharedSessions } from './browser/session.js';
 import { describeError, formatErrorReport, RESTART_CLIENT } from './errors.js';
 import { PROJECT_ROOT } from './providers/config.js';
 import { ASPECT_RATIO, MAX_REFERENCES, PROVIDERS, VIDEO_RATIOS, VIDEO_SECONDS, type ProviderName } from './providers/types.js';
-import { PROVIDER_CHOICES } from './providers/router.js';
+import { PROVIDER_CHOICES, videoChoices } from './providers/router.js';
 import { authReport, generate, makePreview, type GeneratedResult } from './runner.js';
 import { callStudio, StudioError, studioImages } from './studio/client.js';
 import { READ_OPS, WRITE_OPS, type OpName, type Ops } from './studio/types.js';
@@ -35,12 +35,12 @@ const log = createLogger('mcp');
 const RUN = { shared: true, replacedBy };
 
 const INSTRUCTIONS =
-  'web-image-bridge 通过用户本机已登录的 ChatGPT / Gemini / Muse 网页账号生成图片，用 Muse 生成视频，文件保存在本地。' +
+  'web-image-bridge 通过用户本机已登录的 ChatGPT / Gemini / Muse 网页账号生成图片，用 Muse 或 Gemini 生成视频，文件保存在本地。' +
   '用 generate_web_image 生成或修改图片（每次 30 秒～4 分钟，不要重复调用同一请求），返回本地绝对路径；' +
   '除非用户点名平台，否则省略 provider。按用户配置选择平台，默认先用 ChatGPT。未登录、额度耗尽或需要人机验证时自动切换。' +
   // Not the setting itself: a client reads this text once, but the tool descriptions again after a change.
   'prompt 怎么写，按 generate_web_image 说明里「提示词润色」的状态来。每次都按用户这次的话重新画，不要沿用以前的提示词或图片，用户要求时除外。' +
-  '用户要视频时用 generate_web_video（只有 Muse 能生成，需要用户登录 muse.ai）；结果的 status 是 running 时，用完全相同的参数再调用一次继续等。' +
+  '用户要视频时用 generate_web_video（登录 Muse 或 Gemini 中的一个就能用，除非用户点名，否则省略 provider）；结果的 status 是 running 时，用完全相同的参数再调用一次继续等。' +
   '客户端能显示本地图片时，把结果里的 markdown 原样放进回复，不要自己拼图片路径。' +
   '结果带 fallbackReason 时告诉用户已自动切换。用 check_web_image_auth 检查登录状态。' +
   '遇到 [ALL_QUOTAS_EXCEEDED] 时停止重试并转告各平台的额度状态；遇到 [AUTH_REQUIRED]、[ALL_AUTH_REQUIRED]、' +
@@ -66,7 +66,7 @@ server.registerTool(
     description:
       '检查本机浏览器 Profile 中 ChatGPT、Gemini 与 Muse 网页版的登录状态，返回自动检测到的浏览器（Edge / Chrome / Brave）、Profile 路径、' +
       '各平台状态（logged_in / logged_out / captcha_required / unknown），以及未登录时可直接在终端执行的修复命令。每个平台使用自己的浏览器 Profile，登录互不影响：登录过 ChatGPT 的 Google 账号不会用于 Gemini。' +
-      'Muse 是可选的：没有登录只表示不能生成视频，命令在 videoLogin 里，用户要视频时才需要（用户停用了它的视频渠道时没有这一项）。约 5–15 秒。\n' +
+      'Muse 是可选的：没有登录时不列出它的状态，也不需要修复。生成视频要登录 Muse 或 Gemini 中的一个：都没有登录时命令在 videoLogin 里，用户要视频时才需要。约 5–15 秒。\n' +
       'Check login state of the ChatGPT, Gemini and Muse web apps in their local browser profiles. Returns the detected browser, profile paths, ' +
       'per-provider status and, when needed, a ready-to-run terminal command to fix it.',
     inputSchema: {
@@ -234,35 +234,39 @@ const VIDEO_CALL_MS = 210_000;
 const videos = new LongCalls<GeneratedResult>(VIDEO_CALL_MS);
 
 const videoDescription = () =>
-  '用用户登录的 Muse（muse.ai）网页版生成视频，也能让图片动起来、续写或修改一段视频，MP4（720p，带声音）保存到本地。只在用户要视频时使用。' +
+  '用用户登录的 Muse（muse.ai）或 Gemini（gemini.google.com/videos）网页版生成视频，也能让图片动起来、续写或修改一段视频，MP4（720p，带声音）保存到本地。只在用户要视频时使用。' +
+  '省略 provider 或传 "auto" 时，用户登录过 Muse 就用 Muse，否则用 Gemini；只有用户明确点名时才传 provider。' +
   promptRule(undefined, 'video') +
-  '返回 JSON：status、savedFiles（绝对路径）、markdown（文件链接，原样放进回复；聊天里一般不能直接播放）、videos（宽高、时长、字节数）、durationMs。' +
+  '返回 JSON：status、provider（实际使用的渠道）、savedFiles（绝对路径）、markdown（文件链接，原样放进回复；聊天里一般不能直接播放）、videos（宽高、时长、字节数）、durationMs、notes（没有照办的要求，需要转告用户）。' +
   'status 为 "running" 表示还没做完：立刻用完全相同的参数再调用一次继续等待，不会重复生成；不要改参数，也不要让用户自己去等。' +
-  '一般要 1–5 分钟。只有 Muse 能生成视频，不会切换平台；未登录时停止，把错误里的 login 命令交给用户；提示渠道已停用时停止，请用户自己到工作室的设置里启用。\n' +
-  "Generate a video with the user's own Muse (muse.ai) web account, animate a picture, or continue / edit a clip. Saves an MP4 to disk. " +
+  '一般要 1–5 分钟。视频不会自动换渠道：失败时停止，把原因告诉用户，由用户决定要不要换另一个渠道重做；未登录时把错误里的 login 命令交给用户；提示渠道已停用时，请用户自己到工作室的设置里启用。\n' +
+  "Generate a video with the user's own Muse (muse.ai) or Gemini web account, animate a picture, or continue / edit a clip. Saves an MP4 to disk. " +
   'When status is "running", call again with exactly the same arguments: it goes on waiting for the same video.';
 
 const videoTool = server.registerTool(
   'generate_web_video',
   {
-    title: '网页生成视频 Muse (generate video via web app)',
+    title: '网页生成视频 Muse / Gemini (generate video via web app)',
     description: videoDescription(),
     inputSchema: {
+      // With a default: a call without it and one with "auto" are the same request, and fetch the same video.
+      provider: z.enum(videoChoices()).default('auto').describe('视频渠道，默认 "auto"；仅当用户点名时传 "muse" 或 "gemini" / channel, default "auto"'),
       prompt: z.string().trim().min(1).max(8000).describe('视频提示词（任意语言），会原样发给网页。润色开启时填你扩写好的描述；关闭时填用户这次的原话，一字不改 / sent as it is: your expanded description while polishing is on, the user\'s exact words while it is off'),
       reference_files: z
         .array(absPath('reference_files 中的路径'))
         .max(MAX_REFERENCES)
         .optional()
-        .describe('参考图片或 MP4 / MOV 视频的本地绝对路径（图片会动起来，视频会被续写或修改）。只在用户要求时才传 / absolute paths of pictures or clips to animate, continue or edit'),
-      aspect_ratio: z.enum(VIDEO_RATIOS).optional().describe('画面比例，默认 16:9 / aspect ratio'),
-      duration_seconds: z.number().int().min(VIDEO_SECONDS.min).max(VIDEO_SECONDS.max).optional().describe(`时长（秒），${VIDEO_SECONDS.min}–${VIDEO_SECONDS.max}，省略则由 Muse 决定 / length in seconds`),
+        .describe('参考图片或 MP4 / MOV 视频的本地绝对路径（图片会动起来，视频会被续写或修改）。Gemini 最多用 5 张图和 1 段视频。只在用户要求时才传 / absolute paths of pictures or clips to animate, continue or edit'),
+      aspect_ratio: z.enum(VIDEO_RATIOS).optional().describe('画面比例，默认 16:9。Gemini 只有 16:9 和 9:16，有参考视频时跟随它 / aspect ratio (Gemini: 16:9 or 9:16)'),
+      duration_seconds: z.number().int().min(VIDEO_SECONDS.min).max(VIDEO_SECONDS.max).optional().describe(`时长（秒），${VIDEO_SECONDS.min}–${VIDEO_SECONDS.max}，省略则由渠道决定。只有 Muse 能指定时长 / length in seconds, Muse only`),
       output_dir: absPath('output_dir').optional().describe('保存目录（绝对路径），默认与图片相同 / absolute output directory'),
       filename: filename.describe('文件名（不含后缀）/ base file name'),
-      timeout_ms: z.number().int().min(60_000).max(1_800_000).optional().describe('提交后等待视频的毫秒数，默认 900000 / time to wait for the video after submission'),
+      timeout_ms: z.number().int().min(60_000).max(1_800_000).optional().describe('提交后等待视频的毫秒数，默认 Muse 900000、Gemini 1200000 / time to wait for the video after submission'),
       return_preview: z.boolean().optional().describe('附带一张 ≤512px 的视频截图，默认 false / include a small still'),
     },
     outputSchema: {
       status: z.enum(['done', 'running']),
+      provider: z.enum(PROVIDERS).optional(),
       message: z.string().optional(),
       savedFiles: z.array(z.string()),
       markdown: z.string(),
@@ -275,7 +279,7 @@ const videoTool = server.registerTool(
   async ({ return_preview, ...args }, extra) => {
     try {
       const deadline = Date.now() + VIDEO_CALL_MS;
-      const call = await videos.call(JSON.stringify(args), (onProgress) => generate({}, {
+      const call = await videos.call(JSON.stringify(args), (onProgress) => generate({ provider: args.provider }, {
         kind: 'video',
         prompt: args.prompt,
         outputDir: args.output_dir,
@@ -293,14 +297,14 @@ const videoTool = server.registerTool(
         };
         return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }], structuredContent: payload };
       }
-      const { savedFiles, markdown, durationMs, notes, videos: made = [] } = call.result;
-      const payload = { status: 'done' as const, savedFiles, markdown, durationMs, ...(notes ? { notes } : {}), videos: made };
+      const { actualProvider, savedFiles, markdown, durationMs, notes, videos: made = [] } = call.result;
+      const payload = { status: 'done' as const, provider: actualProvider, savedFiles, markdown, durationMs, ...(notes ? { notes } : {}), videos: made };
       return {
         content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }, ...(return_preview ? await preview(savedFiles[0], deadline) : [])],
         structuredContent: payload,
       };
     } catch (e) {
-      return failed('generate_web_video', e, 'muse');
+      return failed('generate_web_video', e, args.provider === 'auto' ? undefined : args.provider);
     }
   },
 );
@@ -372,7 +376,7 @@ server.registerTool(
     title: '操作生图工作室 (change the image studio)',
     description:
       '在用户本机的「生图工作室」里执行操作，主要供工作室页面使用。对话中请用 generate_web_image 和 generate_web_video。' +
-      '工作台的 generate 接受 count (1–4)、mode (网页模型名称)、reasoning (low/medium/high，ChatGPT 另有 instant/max)；kind="video" 时生成视频，provider 可选 "auto"|"muse"，可加 durationSec (4–30)。' +
+      '工作台的 generate 接受 count (1–4)、mode (网页模型名称)、reasoning (low/medium/high，ChatGPT 另有 instant/max)；kind="video" 时生成视频，provider 可选 "auto"|"muse"|"gemini"，可加 durationSec (4–30，只有 Muse 能指定)。' +
       '仅在用户明确要求退出指定渠道时，使用 op="logout" 和 params {provider: "chatgpt"|"gemini"|"muse"} 退出该渠道专用浏览器中的账号，其他渠道不受影响。' +
       '常用：op="update_images" params {ids, favorite?, addTags?, tags?, name?}；op="delete_images" params {ids, keepFiles?}（文件移到回收站，先征得用户同意）；' +
       'op="save_prompt" params {text, title?, kind?: "video"}；op="save_settings" params {preferredProvider?, allowFallback?, promptPolish?, outputDir?}；op="open" params {target: "studio"|"folder"|"image"|"player", id?}；op="update" 把本程序更新到新版本（只在用户要求更新时使用，完成后提醒用户重启客户端）。\n' +

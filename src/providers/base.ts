@@ -9,7 +9,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { BrowserContext, Locator, Page } from 'playwright-core';
+import type { BrowserContext, ElementHandle, Locator, Page } from 'playwright-core';
 import { APP_HOME, createLogger, type Logger } from '../utils/logger.js';
 import { ImageSaver, validateImage } from '../utils/image.js';
 import { VideoSaver } from '../utils/video.js';
@@ -17,9 +17,10 @@ import { anyVisible, firstVisible, sleep } from './locators.js';
 import { ModelPicker } from './picker.js';
 import { InvalidInputError } from '../utils/input.js';
 import { NetworkImageCapture } from './capture.js';
+import { giveFiles } from '../browser/cdp.js';
 import { armDownload } from '../browser/downloads.js';
 import { QuotaWatcher, type QuotaHit } from './quota.js';
-import { selectorsFor, type ProviderConfig } from './config.js';
+import { configFor, selectorsFor, type ProviderConfig } from './config.js';
 import {
   ProviderError, type GenerateOptions, type GenerateResult, type LoginState, type MediaKind, type ProviderErrorCode, type ProviderName, type RunHooks,
 } from './types.js';
@@ -30,6 +31,7 @@ import {
 
 export { anyVisible, firstVisible, sleep } from './locators.js';
 
+/** A generated picture. For a video too: its size is not known before it plays. */
 export interface ImageCandidate {
   src: string;
   width: number;
@@ -47,11 +49,21 @@ export interface GenerationWait {
   allowNetworkFallback: boolean;
 }
 
+/** Where a page keeps a file until takeFile() has read it, and the file input that is to be filled. */
+export type Held = { wibFile?: Blob; wibInput?: unknown };
+/** The page hands a file over in pieces of this size. */
+const PIECE = 3 * 1024 * 1024;
+/** From this size on, all files together, Playwright refuses to send them to a browser that it has only connected to. */
+const PLAYWRIGHT_REFUSES = 50 * 1024 * 1024;
+
 /** Compare each selector to its own baseline. A broad selector with many idle matches
  * must not hide a new spinner or preview reported by a different selector. */
 function visibleCounts(page: Page, selectors: string[] = []): Promise<number[]> {
   return Promise.all(selectors.map((sel) => page.locator(sel).filter({ visible: true }).count().catch(() => 0)));
 }
+
+const areLarge = (files: string[]): boolean =>
+  files.reduce((sum, f) => sum + (fs.statSync(f, { throwIfNoEntry: false })?.size ?? 0), 0) >= PLAYWRIGHT_REFUSES;
 
 function isImage(buf: Buffer | undefined | null): buf is Buffer {
   return !!buf && validateImage(buf).ok;
@@ -96,8 +108,10 @@ export abstract class BaseProvider {
     };
     const refs = opts.referenceImages ?? [];
     this.kind = opts.kind ?? 'image';
+    this.cfg = configFor(this.cfg, this.kind);
     const video = this.kind === 'video';
-    const capture = new NetworkImageCapture(page, this.cfg.networkImagePatterns ?? [], this.cfg.networkImageExclude ?? [], this.log);
+    // Only pictures are captured: next to a video they are its still, or a reference.
+    const capture = new NetworkImageCapture(page, video ? [] : this.cfg.networkImagePatterns ?? [], this.cfg.networkImageExclude ?? [], this.log);
     const quota = (this.quota = new QuotaWatcher(page, this.cfg, opts.prompt, this.log, this.kind));
     quota.start();
 
@@ -380,6 +394,13 @@ export abstract class BaseProvider {
 
   // ----- upload ----------------------------------------------------------------
 
+  private async putInto(page: Page, input: ElementHandle, files: string[]): Promise<void> {
+    // As an argument it reaches the page's own world. The one of a file chooser lives in another.
+    await page.evaluate((el) => { (window as Held).wibInput = el; }, input);
+    await giveFiles(page, 'wibInput', files);
+    await page.evaluate(() => { delete (window as Held).wibInput; });
+  }
+
   private async uploadViaChooser(page: Page, files: string[]): Promise<boolean> {
     if (!this.cfg.uploadSteps.length) return false;
     const chooserP = page.waitForEvent('filechooser', { timeout: 12_000 });
@@ -405,7 +426,8 @@ export abstract class BaseProvider {
     }
     try {
       const chooser = await chooserP;
-      await chooser.setFiles(files);
+      if (areLarge(files)) await this.putInto(page, chooser.element(), files);
+      else await chooser.setFiles(files);
       return true;
     } catch (e) {
       this.log.debug('filechooser did not open', e);
@@ -420,7 +442,8 @@ export abstract class BaseProvider {
       const loc = page.locator(sel).first();
       if ((await loc.count().catch(() => 0)) === 0) continue;
       try {
-        await loc.setInputFiles(files);
+        if (areLarge(files)) await this.putInto(page, (await loc.elementHandle())!, files);
+        else await loc.setInputFiles(files);
         this.log.debug(`setInputFiles via ${sel}`);
         return true;
       } catch (e) {
@@ -572,7 +595,7 @@ export abstract class BaseProvider {
             continue;
           }
           nodes.forEach((n) => {
-            const img = n as HTMLImageElement;
+            const img = n as HTMLImageElement | HTMLVideoElement;
             const src = img.currentSrc || img.src;
             if (!src || seen.has(src)) return;
             if (res.some((r) => r.test(src))) return;
@@ -587,18 +610,28 @@ export abstract class BaseProvider {
             )
               return;
             seen.add(src);
-            out.push({ src, width: img.naturalWidth, height: img.naturalHeight, complete: img.complete, index: idx++ });
+            out.push('videoWidth' in img
+              ? { src, width: img.videoWidth, height: img.videoHeight, complete: true, index: idx++ }
+              : { src, width: img.naturalWidth, height: img.naturalHeight, complete: img.complete, index: idx++ });
           });
         }
         return out;
       },
-      { selectors: this.cfg.generatedImage, exclude: this.cfg.excludeAncestors ?? [], srcExclude: this.cfg.imageSrcExclude ?? [] },
+      {
+        selectors: (this.kind === 'video' ? this.cfg.generatedVideo : this.cfg.generatedImage) ?? [],
+        exclude: this.cfg.excludeAncestors ?? [], srcExclude: this.cfg.imageSrcExclude ?? [],
+      },
     );
   }
 
-  /** Is this candidate a finished, full image (not a thumbnail / avatar / blurred preview)? */
+  /** Is this candidate a finished, full image (not a thumbnail / avatar / blurred preview)? A player with a file is finished. */
   protected isFinalImage(img: ImageCandidate): boolean {
-    return img.complete && img.width >= this.minImageSide && img.height >= this.minImageSide;
+    return this.kind === 'video' || (img.complete && img.width >= this.minImageSide && img.height >= this.minImageSide);
+  }
+
+  /** "images", or "a video": for the messages. */
+  protected get results(): string {
+    return this.kind === 'video' ? 'a video' : 'images';
   }
 
   protected async lastResponseText(page: Page): Promise<string> {
@@ -622,9 +655,12 @@ export abstract class BaseProvider {
     const doneBefore = await this.doneCount(page);
     wait.capture.start();
     await this.submit(page, input);
-    wait.progress('Prompt submitted, waiting for images');
+    wait.progress(`Prompt submitted, waiting for ${this.results}`);
     return this.waitForImages(page, baseline, wait, doneBefore);
   }
+
+  /** Called again and again until something has been made. */
+  protected async whileWaiting(_page: Page, _elapsedMs: number): Promise<void> {}
 
   protected async waitForImages(page: Page, baseline: Set<string>, wait: GenerationWait, doneBefore = 0): Promise<ImageCandidate[]> {
     const { timeoutMs, progress, capture, allowNetworkFallback } = wait;
@@ -647,6 +683,7 @@ export abstract class BaseProvider {
     };
 
     while (Date.now() < deadline) {
+      await this.whileWaiting(page, Date.now() - started);
       const busy = await anyVisible(page, this.cfg.busyIndicators);
       sawBusy ||= busy;
       const fresh = await currentImages();
@@ -699,7 +736,7 @@ export abstract class BaseProvider {
           const hit = this.cfg.errorTexts.find((t) => text.toLowerCase().includes(t.toLowerCase()));
           if (hit) throw new ProviderError('REFUSED', `${this.name} declined or failed: ${text.slice(0, 600)}`);
           if (idleFor > 45_000 && text.trim() && (!allowNetworkFallback || !capture.size || elapsed >= 60_000)) {
-            throw new ProviderError('NO_IMAGES', `${this.name} replied without images: ${text.slice(0, 600)}`);
+            throw new ProviderError('NO_IMAGES', `${this.name} replied without ${this.results}: ${text.slice(0, 600)}`);
           }
         }
       } else {
@@ -723,7 +760,7 @@ export abstract class BaseProvider {
       this.log.warn('timeout reached, returning network-captured images');
       return found;
     }
-    throw new ProviderError('TIMEOUT', `${this.name}: no image produced within ${timeoutMs}ms`);
+    throw new ProviderError('TIMEOUT', `${this.name}: no ${this.kind} produced within ${timeoutMs}ms`);
   }
 
   // ----- download ------------------------------------------------------------------
@@ -856,23 +893,7 @@ export abstract class BaseProvider {
       }
     }
 
-    const get = async (u: string): Promise<Buffer | null> => {
-      if (!/^https?:/.test(u)) return null;
-      try {
-        const res = await context.request.get(u, { timeout: 60_000, headers: { Referer: page.url() } });
-        try {
-          return res.ok() ? await res.body() : null;
-        } finally {
-          // The shared context may survive many tasks. Playwright retains these bodies
-          // in memory until the response (or the entire context) is disposed.
-          await res.dispose().catch(() => undefined);
-        }
-      } catch (e) {
-        this.log.debug(`request.get failed for ${u.slice(0, 120)}`, e);
-        return null;
-      }
-    };
-
+    const get = (u: string) => this.fetchFile(context, page, u);
     const full = this.rewriteFullSize(img.src);
     if (full && full !== img.src) {
       const b = await get(full);
@@ -923,6 +944,40 @@ export abstract class BaseProvider {
       return loc.screenshot({ type: 'png' });
     }
     throw new ProviderError('DOWNLOAD_FAILED', `${this.name}: could not download ${img.src.slice(0, 120)}`);
+  }
+
+  /** With the cookies of the browser. null when the site does not give it out. */
+  protected async fetchFile(context: BrowserContext, page: Page, url: string, timeout = 60_000): Promise<Buffer | null> {
+    if (!/^https?:/.test(url)) return null;
+    try {
+      const res = await context.request.get(url, { timeout, headers: { Referer: page.url() } });
+      try {
+        return res.ok() ? await res.body() : null;
+      } finally {
+        // The shared context may survive many tasks. Playwright retains these bodies
+        // in memory until the response (or the entire context) is disposed.
+        await res.dispose().catch(() => undefined);
+      }
+    } catch (e) {
+      this.log.debug(`request.get failed for ${url.slice(0, 120)}`, e);
+      return null;
+    }
+  }
+
+  /** The file that the page holds (Held), however large it is. */
+  protected async takeFile(page: Page, size: number): Promise<Buffer> {
+    const pieces: Buffer[] = [];
+    for (let from = 0; from < size; from += PIECE) {
+      const piece = await page.evaluate(async ([from, to]) => {
+        const bytes = new Uint8Array(await (window as Held).wibFile!.slice(from, to).arrayBuffer());
+        let s = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        return btoa(s);
+      }, [from, Math.min(size, from + PIECE)]);
+      pieces.push(Buffer.from(piece, 'base64'));
+    }
+    await page.evaluate(() => delete (window as Held).wibFile);
+    return Buffer.concat(pieces);
   }
 
   // ----- diagnostics ---------------------------------------------------------------

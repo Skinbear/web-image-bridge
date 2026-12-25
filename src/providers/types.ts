@@ -8,15 +8,33 @@ export type MediaKind = 'image' | 'video';
 export const ASPECT_RATIO = /^[1-9]\d?:[1-9]\d?$/;
 export const MAX_REFERENCES = 10;
 export const VIDEO_RATIOS = ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'] as const;
-/** Lengths that Muse makes, in seconds. */
+/** Lengths that can be asked for, in seconds. Not every platform lets one choose: VIDEO_LIMITS. */
 export const VIDEO_SECONDS = { min: 4, max: 30 } as const;
+
+/** What can be chosen for a video. The platform decides everything that is not here. */
+export interface VideoLimits {
+  ratios: readonly string[];
+  /** It is asked for in words, so shapes that are not in the list are passed on, too. */
+  otherRatios?: boolean;
+  /** Absent: the platform decides, whatever is asked for. */
+  seconds?: { min: number; max: number };
+  /** Reference files of one video. Absent: any, up to MAX_REFERENCES. */
+  references?: { pictures: number; clips: number };
+  /** A video that is made from a clip has the shape of that clip. */
+  clipKeepsRatio?: boolean;
+}
+export const VIDEO_LIMITS: Partial<Record<ProviderName, VideoLimits>> = {
+  muse: { ratios: VIDEO_RATIOS, otherRatios: true, seconds: VIDEO_SECONDS },
+  // The reference files are those of support.google.com/gemini/answer/16126339, the page itself takes more (2026-12-24).
+  gemini: { ratios: ['16:9', '9:16'], references: { pictures: 5, clips: 1 }, clipKeepsRatio: true },
+};
 
 export function isProviderName(value: string): value is ProviderName {
   return PROVIDERS.some((p) => p === value);
 }
 
 export interface GenerateOptions {
-  /** Default "image". Only Muse makes videos. */
+  /** Default "image". Who makes videos: MAKES in router.ts. */
   kind?: MediaKind;
   prompt: string;
   outputDir: string;
@@ -31,7 +49,7 @@ export interface GenerateOptions {
   reasoning?: string;
   /** Length of a video in seconds. The site decides when omitted. */
   durationSec?: number;
-  /** Default 240000ms, 900000ms for a video. */
+  /** Default 240000 ms, for a video 900000 ms (Gemini: 1200000 ms). */
   timeoutMs?: number;
 }
 

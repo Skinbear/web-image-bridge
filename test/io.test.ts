@@ -202,6 +202,7 @@ test('inspect covers nested controls and excludes regexes and strategy names', (
 
 test('custom selectors support a single provider and report invalid fields by path', () => {
   const defaults = selectorsFor('chatgpt');
+  const gemini = selectorsFor('gemini');
   try {
     const file = path.join(dir, 'custom.json');
     fs.writeFileSync(file, '\uFEFF' + JSON.stringify({ chatgpt: { ...defaults, timeouts: { ...defaults.timeouts, generateMs: 32100 } } }), 'utf-8');
@@ -209,6 +210,14 @@ test('custom selectors support a single provider and report invalid fields by pa
     assert.equal(selectorsFor('chatgpt').timeouts.generateMs, 32100);
     assert.throws(() => selectorsFor('gemini'), /gemini/);
     assert.equal(selectorsFor('muse').url, 'https://muse.ai/thread/new', 'a file from before Muse');
+    process.env.WIB_SELECTORS = path.join(dir, 'before-videos.json');
+    const { video, ...pictures } = gemini;
+    fs.writeFileSync(process.env.WIB_SELECTORS, JSON.stringify({ gemini: { ...pictures, url: 'https://own.example/' } }), 'utf-8');
+    assert.equal(selectorsFor('gemini').url, 'https://own.example/');
+    assert.deepEqual(selectorsFor('gemini').video, video, 'a file from before the videos of Gemini');
+    process.env.WIB_SELECTORS = path.join(dir, 'own-videos.json');
+    fs.writeFileSync(process.env.WIB_SELECTORS, JSON.stringify({ gemini: { ...gemini, video: { ...video, generatedVideo: ['video.own'] } } }), 'utf-8');
+    assert.deepEqual(selectorsFor('gemini').video?.generatedVideo, ['video.own']);
     for (const [key, patch, error] of [
       ['regex', { quotaExceededTexts: ['['] }, /chatgpt\.quotaExceededTexts\.0/],
       ['timing', { timeouts: { ...defaults.timeouts, pollMs: 0 } }, /chatgpt\.timeouts\.pollMs/],

@@ -661,13 +661,20 @@ test('service: access, uploads, images, parameters, long polling', async () => {
     const { on, enabled } = (await api<StudioState>('state', { muse: true })).body.channels.find((c) => c.id === 'muse')!;
     return [on.image, on.video, enabled];
   };
-  assert.deepEqual((await api<StudioState>('state')).body.channels.map((c) => c.on), [{ image: true }, { image: true }]);
+  assert.deepEqual((await api<StudioState>('state')).body.channels.map((c) => c.on), [{ image: true }, { image: true, video: true }]);
   assert.deepEqual(await muse(), [true, true, true]);
+  // Who has not signed in to Muse gets the videos from Gemini. The page hears which one it is.
+  const videoChannel = async () => (await api<StudioState>('state', { muse: true })).body.videoChannel;
+  assert.equal(await videoChannel(), 'gemini');
+  await api('save_settings', { enabledForVideo: { gemini: false } });
+  assert.equal(await videoChannel(), 'muse');
   await api('save_settings', { enabledForVideo: { muse: false } });
+  assert.equal(await videoChannel(), undefined);
   assert.deepEqual(await muse(), [true, false, true]);
   assert.match((await api('generate', { prompt: 'a', kind: 'video' })).body.error!.reason, /视频渠道都已停用/);
+  assert.match((await api('generate', { prompt: 'a', kind: 'video', provider: 'gemini' })).body.error!.reason, /Gemini 已在视频渠道里停用/);
   assert.match((await api('generate', { prompt: 'a', kind: 'video', provider: 'muse' })).body.error!.reason, /Muse 已在视频渠道里停用/);
-  await api('save_settings', { enabled: { muse: false }, enabledForVideo: { muse: true } });
+  await api('save_settings', { enabled: { muse: false }, enabledForVideo: { muse: true, gemini: true } });
   assert.deepEqual(await muse(), [false, true, false]);
   assert.match((await api('generate', { prompt: 'a', provider: 'muse' })).body.error!.reason, /Muse 已在生图渠道里停用/);
   await api('save_settings', { enabled: { muse: true } });
@@ -677,7 +684,10 @@ test('service: access, uploads, images, parameters, long polling', async () => {
     [{ prompt: 'a', kind: 'video', durationSec: 3 }, /durationSec/],
     [{ prompt: 'a', durationSec: 5 }, /只有视频/],
     [{ prompt: 'a', provider: 'muse', mode: 'thinking' }, /Muse 会自己选用模型/],
-    [{ prompt: 'a', kind: 'video', provider: 'gemini' }, /Gemini 不能生成视频/],
+    [{ prompt: 'a', kind: 'video', mode: 'thinking' }, /由渠道自己选用模型/],
+    [{ prompt: 'a', kind: 'video', provider: 'chatgpt' }, /ChatGPT 不能生成视频/],
+    [{ prompt: 'a', kind: 'video', provider: 'gemini', aspectRatio: '1:1' }, /Gemini 只能生成 16:9 或 9:16 的视频/],
+    [{ prompt: 'a', kind: 'video', aspectRatio: '21:9' }, /Gemini 只能生成/],
   ] as const) assert.match((await api('generate', request)).body.error!.reason, reason);
 
   // Upload, image access by key, state changes
@@ -718,7 +728,9 @@ test('service: access, uploads, images, parameters, long polling', async () => {
   assert.equal((await play('lines=1-2')).status, 200, 'an unknown unit is ignored');
   assert.match((await api('generate', { prompt: 'a', references: [clip.id] })).body.error!.reason, /图片不能用视频作参考/);
   assert.equal((await api<{ total: number }>('list_images', { filter: 'video' })).body.total, 1);
-  await api('delete_images', { ids: [clip.id], keepFiles: true });
+  const [second] = (await (await fetch(`${base}/upload?name=second.mp4`, { method: 'POST', headers: auth, body: mp4({ fill: 9 }) })).json()) as ImageView[];
+  assert.match((await api('generate', { kind: 'video', provider: 'gemini', prompt: 'a', references: [clip.id, second.id] })).body.error!.reason, /最多用 5 张参考图和 1 段参考视频/);
+  await api('delete_images', { ids: [clip.id, second.id], keepFiles: true });
   const bytes = Buffer.concat([Buffer.from('1a45dfa3', 'hex'), Buffer.from('....webm....')]);
   const [webm] = (await (await fetch(`${base}/upload?name=boat.webm`, { method: 'POST', headers: auth, body: bytes })).json()) as ImageView[];
   assert.match((await api('generate', { kind: 'video', prompt: 'a', references: [webm.id] })).body.error!.reason, /WebM/);

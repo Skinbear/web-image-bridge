@@ -1,4 +1,5 @@
-import { chromium, type Browser, type CDPSession } from 'playwright-core';
+import path from 'node:path';
+import { chromium, type Browser, type CDPSession, type Page } from 'playwright-core';
 
 /** Attach to a running browser that other tasks use, too: none of its settings are changed. */
 export function connect(url: string, timeout = 30_000): Promise<Browser> {
@@ -16,4 +17,12 @@ export async function withCdp<T>(opening: Promise<CDPSession>, fn: (session: CDP
   } finally {
     await session.detach().catch(() => undefined);
   }
+}
+
+/** The browser reads the files from the disk by itself. `input`: what the page calls the file input. */
+export async function giveFiles(page: Page, input: string, files: readonly string[]): Promise<void> {
+  await withCdp(page.context().newCDPSession(page), async (cdp) => {
+    const { result } = await cdp.send('Runtime.evaluate', { expression: input });
+    await cdp.send('DOM.setFileInputFiles', { files: files.map((f) => path.resolve(f)), objectId: result.objectId });
+  });
 }

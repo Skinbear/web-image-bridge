@@ -216,14 +216,15 @@ describe('Muse', () => {
   });
 
   it('is switched on or off for each kind', () => {
-    assert.deepEqual(providerOrder({}, 'video'), ['muse'], 'only who can make videos');
-    assert.deepEqual(providerOrder({ DEFAULT_PROVIDER_ORDER: 'gemini', DISABLED_PROVIDERS: 'muse' }, 'video'), ['muse']);
-    assert.deepEqual(providerOrder({ DISABLED_VIDEO_PROVIDERS: 'muse' }, 'video'), [], 'not swapped for one that is switched off');
-    assert.deepEqual(providerOrder({ DISABLED_VIDEO_PROVIDERS: 'muse' }), ['chatgpt', 'gemini', 'muse']);
+    assert.deepEqual(providerOrder({}, 'video'), ['muse', 'gemini'], 'only who can make videos');
+    assert.deepEqual(providerOrder({ DEFAULT_PROVIDER_ORDER: 'gemini', DISABLED_PROVIDERS: 'muse' }, 'video'), ['muse', 'gemini'], 'what is chosen for pictures does not count');
+    assert.deepEqual(providerOrder({ DISABLED_VIDEO_PROVIDERS: 'muse' }, 'video'), ['gemini']);
+    assert.deepEqual(providerOrder({ DISABLED_VIDEO_PROVIDERS: 'gemini, muse' }, 'video'), [], 'not swapped for one that is switched off');
+    assert.deepEqual(providerOrder({ DISABLED_VIDEO_PROVIDERS: 'gemini,muse' }), ['chatgpt', 'gemini', 'muse']);
     assert.deepEqual(providerOrder({ DISABLED_PROVIDERS: 'chatgpt,gemini,muse' }), []);
   });
 
-  it('makes every video, whatever is chosen or switched off for pictures', async () => {
+  it('makes the videos that name no channel, whatever is chosen or switched off for pictures', async () => {
     for (const [req, env] of [[{}, NO_MUSE], [{ provider: 'auto' }, SIGNED_IN], [{ provider: 'muse', allowFallback: true }, { DEFAULT_PROVIDER_ORDER: 'gemini' }]] as const) {
       const t = setup({ muse: 'ok' }, { muse: minutesAgo(5) }, env);
       const r = await t.go({ kind: 'video', ...req });
@@ -233,13 +234,24 @@ describe('Muse', () => {
     }
   });
 
+  it('leaves them to Gemini when it is off for videos, or when the user names Gemini', async () => {
+    for (const [req, env] of [[{}, { DISABLED_VIDEO_PROVIDERS: 'muse' }], [{ provider: 'gemini' }, SIGNED_IN]] as const) {
+      const t = setup({ gemini: 'ok' }, { gemini: minutesAgo(5) }, env);
+      const r = await t.go({ kind: 'video', ...req });
+      assert.deepEqual([t.calls, r.actualProvider, r.fallbackReason, r.notes], [['gemini'], 'gemini', undefined, undefined]);
+      assert.ok(t.quota.state.gemini, 'a video says nothing about the quota for pictures');
+    }
+  });
+
   it('a video that cannot be made is never tried elsewhere, and its limit is not held against pictures', async () => {
     for (const code of ['QUOTA_EXCEEDED', 'AUTH_REQUIRED', 'RESTART_REQUIRED', 'CAPTCHA_REQUIRED'] as const) {
-      const t = setup({ chatgpt: 'ok', gemini: 'ok', muse: code }, {}, SIGNED_IN);
-      const e = await t.goFail({ kind: 'video' });
-      assert.ok(e instanceof ProviderError && e.code === code);
-      assert.deepEqual(t.calls, ['muse']);
-      assert.deepEqual(t.quota.state, {});
+      for (const [provider, other] of [['muse', 'gemini'], ['gemini', 'muse']] as const) {
+        const t = setup({ chatgpt: 'ok', [other]: 'ok', [provider]: code }, {}, SIGNED_IN);
+        const e = await t.goFail({ kind: 'video', provider: provider === 'muse' ? 'auto' : provider, allowFallback: true });
+        assert.ok(e instanceof ProviderError && e.code === code);
+        assert.deepEqual(t.calls, [provider]);
+        assert.deepEqual(t.quota.state, {});
+      }
     }
   });
 });

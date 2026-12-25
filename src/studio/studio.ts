@@ -13,7 +13,7 @@ import { heldLocks, serialMode } from '../browser/queue.js';
 import { FileQuotaStore, QUOTA_STATE_FILE } from '../providers/quota-state.js';
 import { candidatesFor, MAKES, type RouteRequest } from '../providers/router.js';
 import { ASPECT_RATIO, MAX_REFERENCES, PROVIDER_LABEL, ProviderError, PROVIDERS, VIDEO_SECONDS } from '../providers/types.js';
-import { checkSwitchedOn, generate, listModels, makePreviews, quotaCooldowns, routingEnv } from '../runner.js';
+import { checkSwitchedOn, checkVideo, generate, listModels, makePreviews, quotaCooldowns, routingEnv } from '../runner.js';
 import { InvalidInputError, outputPath } from '../utils/input.js';
 import { defaultOutputDir, polishSetting, promptRule, readSettings, saveSettings, SETTINGS_FILE, TIMEOUT_MS, type Settings } from '../utils/settings.js';
 import { VERSION } from '../utils/version.js';
@@ -302,6 +302,7 @@ export class Studio {
       jobs,
       images: Object.fromEntries(shown.map((i) => [i.id, this.view(i)])),
       channels: this.channels.view().filter((c) => muse || c.id !== 'muse'),
+      videoChannel: firstChannel({ kind: 'video' }, this.browser.museProfile),
       settings: muse || settings.preferredProvider !== 'muse' ? settings : { ...settings, preferredProvider: 'auto' },
       prompts: [...this.prompts.read()].reverse(),
       browser: this.browser.label,
@@ -370,12 +371,20 @@ export class Studio {
       // A page can still submit a stale draft or retry a channel that has been switched off since.
       checkSwitchedOn(request);
       if (request.durationSec && !video) throw new InvalidInputError('只有视频可以指定时长。');
-      if ((video || provider === 'muse') && (request.mode || request.reasoning)) throw new InvalidInputError('Muse 会自己选用模型，没有模型和推理强度可选。');
+      if ((video || provider === 'muse') && (request.mode || request.reasoning)) {
+        throw new InvalidInputError(video ? '生成视频时由渠道自己选用模型，没有模型和推理强度可选。' : 'Muse 会自己选用模型，没有模型和推理强度可选。');
+      }
       if (request.reasoning && (!request.provider || request.provider === 'auto')) throw new InvalidInputError('请先选择推理强度对应的渠道。');
       if (request.provider === 'gemini' && (request.reasoning === 'instant' || request.reasoning === 'max')) {
         throw new InvalidInputError('Gemini 的推理强度可选低、中、高。');
       }
-      if (request.references?.length) request.references = this.references(request).map((item) => item.id);
+      const references = request.references?.length ? this.references(request) : [];
+      if (references.length) request.references = references.map((item) => item.id);
+      const channel = video && firstChannel(request, this.browser.museProfile);
+      if (channel) {
+        const clips = references.filter((item) => item.kind === 'video').length;
+        checkVideo(channel, { aspectRatio: request.aspectRatio, pictures: references.length - clips, clips });
+      }
       return this.jobs.submit(request);
     },
     cancel_job: async ({ id: job }) => {

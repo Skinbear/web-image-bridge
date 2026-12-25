@@ -58,6 +58,9 @@ export function Favorites() {
 }
 
 /** Who makes pictures and videos has a card in both groups: a switch in each, and the same login. */
+/** Asked for by the site itself, before it makes a video. */
+const FOR_VIDEOS: Partial<Record<Channel, string>> = { gemini: '按 Google 的说明，个人账号要有 Google AI 会员才能生成视频。' };
+
 function ChannelCard({ channel, kind, enabled, onEnabled }: { channel: ChannelView; kind: Kind; enabled: boolean; onEnabled: (v: boolean) => void }) {
   const { run, login, state, ask } = useReady();
   const { id, busy } = channel;
@@ -83,7 +86,7 @@ function ChannelCard({ channel, kind, enabled, onEnabled }: { channel: ChannelVi
         <label class="check"><input type="checkbox" role="switch" checked={enabled} disabled={!!state.settings.fixedBy[SWITCHES[kind]]} onChange={(e) => onEnabled(e.currentTarget.checked)} />启用</label>
       </div>
       <p class="note">{busy === 'login' ? '请在弹出的浏览器窗口里登录，完成后关掉那个窗口，这里会自动更新。'
-        : !channel.needsConnection ? `使用你在 ${site} 的网页账号，不需要 API Key。${shared}`
+        : !channel.needsConnection ? `使用你在 ${site} 的网页账号，不需要 API Key。${video ? FOR_VIDEOS[id] ?? '' : ''}${shared}`
           : video ? `登录 ${site} 后就能生成视频。${shared}` : `可选。登录 ${site} 后，图片多一个备用渠道。不登录不影响其他渠道。${shared}`}</p>
       {cooldown && <p class="note" data-warn>{cooldown}。{other && '这段时间会先用其他渠道。'}</p>}
       {channel.problem && <p class="note" data-bad>{channel.problem}</p>}

@@ -77,7 +77,7 @@ export interface SavedPrompt {
 export interface GenerateRequest {
   /** Default "image". `provider` has to be one that makes this kind and is switched on for it. */
   kind?: Kind;
-  /** Length of a video in seconds. Muse decides when omitted. */
+  /** Length of a video in seconds. The channel decides when omitted, and always where VIDEO_LIMITS has no `seconds`. */
   durationSec?: number;
   /** Goes to the web app as it is. */
   prompt: string;
@@ -206,6 +206,8 @@ export interface StudioState {
   /** Results and reference images of `jobs`, by id. */
   images: Record<string, ImageView>;
   channels: ChannelView[];
+  /** Makes the videos that name no channel. Services up to 0.10.1 do not say, there it is the first that is on. */
+  videoChannel?: Channel;
   settings: StudioSettings;
   prompts: SavedPrompt[];
   browser: string;

@@ -15,7 +15,7 @@
 
 ## 介绍
 
-你在网页上能用 ChatGPT、Gemini 或 Muse 生成图片，就能用它；有 Muse 账号，还能生成视频。web-image-bridge 在后台操作你电脑上已登录的浏览器，替你输入提示词、等待结果，再把文件存到本地。不用 API Key，用的就是你账号自带的额度。
+你在网页上能用 ChatGPT、Gemini 或 Muse 生成图片，就能用它；用 Muse 或 Gemini 还能生成视频。web-image-bridge 在后台操作你电脑上已登录的浏览器，替你输入提示词、等待结果，再把文件存到本地。不用 API Key，用的就是你账号自带的额度。
 
 ```mermaid
 flowchart LR
@@ -27,8 +27,9 @@ flowchart LR
     W --> U["Muse 网页"]
     G --> P[("图片")]
     M --> P
+    M --> V[("视频")]
     U --> P
-    U --> V[("视频")]
+    U --> V
 ```
 
 <table>
@@ -42,7 +43,7 @@ flowchart LR
 <td width="50%" valign="top">
 
 **一句话生成视频**<br>
-用文字生成，让图片动起来，或者接着改一段视频。由 Muse 生成，720p，带声音。
+用文字生成，让图片动起来，或者接着改一段视频。由 Muse 或 Gemini 生成，720p，带声音。
 
 </td>
 </tr>
@@ -99,7 +100,7 @@ cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Gi
 > 这行命令可以放心重复运行：已经装过就更新并修复，登录和文件都会保留。后来才装上 Claude 或 DeepSeek Harness，再运行一次就会接好。
 
 > [!NOTE]
-> 需要 Edge、Chrome 或 Brave 浏览器，以及一个能在网页上生图的 ChatGPT、Google 或 Muse 账号。生成视频需要 [Muse](https://muse.ai/) 账号，不做视频可以不登录它。
+> 需要 Edge、Chrome 或 Brave 浏览器，以及一个能在网页上生图的 ChatGPT、Google 或 Muse 账号。生成视频用 [Muse](https://muse.ai/) 或 Gemini，登录其中一个就行。按 [Google 的说明](https://support.google.com/gemini/answer/16126339)，个人账号要有 Google AI 会员才能在 Gemini 里做视频。
 
 <details>
 <summary><b>想装到别的位置</b></summary>
@@ -165,7 +166,7 @@ cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Gi
 </picture>
 </p>
 
-在**视频工作台**写提示词，选渠道、比例和时长。也可以加一张图让它动起来，或者加一段视频接着改。
+在**视频工作台**写提示词，选渠道、比例和时长（用 Gemini 时，时长由它决定）。也可以加一张图让它动起来，或者加一段视频接着改。
 
 <p align="center">
 <picture>
@@ -200,7 +201,7 @@ node dist\cli.js video -p "红色纸船漂在清晨的湖面上，镜头缓慢�
 
 | 菜单 | 什么时候用 |
 |---|---|
-| 登录账号 | 提示未登录、需要人机验证，或者想加上 Muse 做视频 |
+| 登录账号 | 提示未登录、需要人机验证，或者想多加一个渠道 |
 | 提示词润色 | 开启或关闭 |
 | 接入 AI 客户端 | 装了新的客户端，或者对话里、左侧栏里找不到这个工具 |
 | 检查登录状态 | 看各个平台能不能用，额度有没有用完 |

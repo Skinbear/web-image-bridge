@@ -1,11 +1,14 @@
 /** The form of a workbench. Pictures and videos have one each: what is written in one does not touch the other. */
 import { useCallback, useEffect, useState } from 'preact/hooks';
-import { ASPECT_RATIO, VIDEO_RATIOS } from '../providers/types.js';
+import { ASPECT_RATIO, VIDEO_LIMITS, VIDEO_RATIOS, VIDEO_SECONDS, type VideoLimits } from '../providers/types.js';
 import type { Channel, ChannelChoice, ChannelView, ImageView, Kind, Reasoning } from '../studio/types.js';
 import { canReference, CHANNELS, isActive, isUsable, LENGTHS, MAX_REFERENCES, siteName, UNIT, useDraft, useReady, type Draft } from './app.js';
 import { Button, channelStatus, Choice, FileButton, mediaFiles, memo, Submit, Switch, Thumb, useWorking } from './parts.js';
 
 const RATIOS = ['1:1', '4:3', '3:4', '3:2', '2:3', '16:9', '9:16'];
+/** As long as no channel is chosen that could make the video. */
+const ANY_VIDEO: VideoLimits = { ratios: VIDEO_RATIOS, seconds: VIDEO_SECONDS };
+const NO_RATIOS: readonly string[] = [];
 
 // Available immediately, even in an offline sidebar. Refresh reads the signed-in web picker.
 const MODELS: Record<Channel, string[]> = {
@@ -84,26 +87,27 @@ const ModelPicker = memo(function ModelPicker({ provider, mode, reasoning }: Pic
   );
 });
 
-const Ratio = memo(function Ratio({ value, video, onChange }: { value?: string; video?: boolean; onChange: (v?: string) => void }) {
+/** `ofVideo`: those that its channel makes. None: a clip among the reference files decides. */
+const Ratio = memo(function Ratio({ value, ofVideo, onChange }: { value?: string; ofVideo?: readonly string[]; onChange: (v?: string) => void }) {
   const [typing, setTyping] = useState(false);
   // Keep the input mounted through intermediate values like "1:1" on the way to "1:12".
-  const open = !video && (typing || (value !== undefined && !RATIOS.includes(value)));
+  const open = !ofVideo && (typing || (value !== undefined && !RATIOS.includes(value)));
   const bad = open && value !== undefined && !ASPECT_RATIO.test(value);
   return (
     <fieldset class="field">
       <legend>画面比例</legend>
-      <div class="ratios" data-video={video || undefined}>
+      <div class="ratios" data-video={(ofVideo && ofVideo.length > 2) || undefined}>
         <button type="button" aria-pressed={!value && !open} onClick={() => {
           setTyping(false);
           onChange(undefined);
-        }}>{video ? '默认' : '不限'}</button>
-        {(video ? VIDEO_RATIOS : RATIOS).map((r) => (
+        }}>{!ofVideo ? '不限' : ofVideo.length ? '默认' : '跟随参考视频'}</button>
+        {(ofVideo ?? RATIOS).map((r) => (
           <button type="button" key={r} aria-pressed={value === r} onClick={() => {
             setTyping(false);
             onChange(r);
           }}><i style={{ aspectRatio: r.replace(':', '/'), [Number(r.split(':')[0]) >= Number(r.split(':')[1]) ? 'width' : 'height']: '14px' }} />{r}</button>
         ))}
-        {video ? null : open
+        {ofVideo ? null : open
           ? <input class="ratio-input" aria-label="自定义比例" placeholder="21:9" value={value ?? ''} maxLength={5} aria-invalid={bad || undefined}
               autofocus={value === ''} onInput={(e) => onChange(e.currentTarget.value.replace('：', ':').trim())} />
           : <button type="button" onClick={() => { setTyping(true); onChange(''); }}>其他</button>}
@@ -113,14 +117,22 @@ const Ratio = memo(function Ratio({ value, video, onChange }: { value?: string; 
   );
 });
 
-const References = memo(function References({ kind, images }: { kind: Kind; images: ImageView[] }) {
+/** What a channel does not take. */
+function tooMany(images: ImageView[], most: VideoLimits['references']): boolean {
+  const clips = images.filter((i) => i.kind === 'video').length;
+  return !!most && (clips > most.clips || images.length - clips > most.pictures);
+}
+
+const References = memo(function References({ kind, images, most }: { kind: Kind; images: ImageView[]; most?: VideoLimits['references'] }) {
   const { host, dropReference, addReferences, upload, setPicking } = useReady();
   const video = kind === 'video';
   // Claude's page has no way to hand over a file of that size.
   const videos = video && host.kind !== 'claude';
+  const now = !images.length ? video ? '可不加；可用图片，也可用视频' : '可拖入或粘贴图片'
+    : most ? `最多 ${most.pictures} 张图片和 ${most.clips} 段视频` : `${images.length} / ${MAX_REFERENCES}`;
   return (
     <fieldset class="field">
-      <legend>{video ? '参考' : '参考图'} <small>{images.length ? `${images.length} / ${MAX_REFERENCES}` : video ? '可不加；可用图片，也可用视频' : '可拖入或粘贴图片'}</small></legend>
+      <legend>{video ? '参考' : '参考图'} <small data-bad={tooMany(images, most) || undefined}>{now}</small></legend>
       {images.length > 0 && (
         <ul class="references">
           {images.map((r) => (
@@ -172,13 +184,17 @@ export function Composer({ kind }: { kind: Kind }) {
   const unavailable = draft.provider !== 'auto' && !selected?.on[kind];
   /** The only one that "auto" can mean. */
   const only = usable.length === 1 ? usable[0] : enabled.length === 1 ? enabled[0] : undefined;
-  // The one whose turn it is, when that is certain. A video always comes from the first channel, a picture may go on with another one.
-  const channel = unavailable ? undefined : draft.provider !== 'auto' ? selected : video ? enabled[0] : only;
+  // The one whose turn it is, when that is certain. A picture may go on with another channel, a video never does: the service says which one makes it.
+  const auto = video ? enabled.find((c) => c.id === state.videoChannel) ?? enabled[0] : only;
+  const channel = unavailable ? undefined : draft.provider !== 'auto' ? selected : auto;
   /** It chooses the model by itself. */
   const plain = video || channel?.id === 'muse' ? channel : undefined;
   const allowFallback = usable.length > 1 && (draft.allowFallback ?? settings.allowFallback);
-  // The command line takes any ratio for a video. What Muse does not make cannot be chosen here.
-  const aspectRatio = video && !VIDEO_RATIOS.some((r) => r === draft.aspectRatio) ? undefined : draft.aspectRatio;
+  // What this channel cannot do is not offered and not sent. The draft keeps it for another one.
+  const limits = (channel && VIDEO_LIMITS[channel.id]) ?? ANY_VIDEO;
+  const ofVideo = !video ? undefined : limits.clipKeepsRatio && references.some((r) => r.kind === 'video') ? NO_RATIOS : limits.ratios;
+  const aspectRatio = ofVideo && !ofVideo.some((r) => r === draft.aspectRatio) ? undefined : draft.aspectRatio;
+  const durationSec = limits.seconds && draft.durationSec;
   const badRatio = aspectRatio !== undefined && !ASPECT_RATIO.test(aspectRatio);
   const lengths = !draft.durationSec || LENGTHS.includes(draft.durationSec) ? LENGTHS : [...LENGTHS, draft.durationSec].sort((a, b) => a - b);
   const missing = state.update?.step ? '请等待更新完成'
@@ -187,6 +203,7 @@ export function Composer({ kind }: { kind: Kind }) {
     : plain?.needsConnection ? `请先登录 ${plain.label}`
     : badRatio ? '请检查画面比例'
     : (video || withImages) && references.some((r) => !canReference(r)) ? '请移除失效的参考文件'
+    : video && tooMany(references, limits.references) ? '请减少参考文件'
     : !draft.prompt.trim() ? '先写提示词' : withImages && !references.length ? '先添加参考图' : '';
   const placeholder = video
     ? references.length ? '说明画面怎样动起来，或怎样续写、修改这段视频…' : '描述主体和动作、镜头怎样移动、风格和声音…'
@@ -197,7 +214,7 @@ export function Composer({ kind }: { kind: Kind }) {
     track(app.generate({
       prompt: draft.prompt.trim(),
       provider: draft.provider,
-      ...(video ? { kind, durationSec: draft.durationSec } : {
+      ...(video ? { kind, durationSec } : {
         allowFallback,
         mode: draft.provider === 'auto' ? undefined : draft.mode?.trim() || undefined,
         reasoning: draft.provider === 'auto' ? undefined : draft.reasoning,
@@ -234,11 +251,11 @@ export function Composer({ kind }: { kind: Kind }) {
               void generate();
             }} />
         </div>
-        {(withImages || video) && <References kind={kind} images={references} />}
+        {(withImages || video) && <References kind={kind} images={references} most={video ? limits.references : undefined} />}
         <div class="field">
           <label for="wib-provider">渠道</label>
           <select id="wib-provider" value={draft.provider} disabled={!enabled.length} onChange={(e) => setDraft({ provider: e.currentTarget.value as ChannelChoice, mode: undefined, reasoning: undefined })}>
-            <option value="auto">{enabled.length ? `自动选择（${only ? `仅用 ${only.label}` : '按渠道设置'}）` : '没有启用的渠道'}</option>
+            <option value="auto">{enabled.length ? `自动选择（${only ? `仅用 ${only.label}` : video ? `用 ${auto!.label}` : '按渠道设置'}）` : '没有启用的渠道'}</option>
             {unavailable && <option value={draft.provider} disabled>{selected?.label ?? '原渠道'}（已停用）</option>}
             {enabled.map((c) => {
               const s = channelStatus(c, kind);
@@ -254,13 +271,13 @@ export function Composer({ kind }: { kind: Kind }) {
         ) : unavailable ? <p class="note" data-warn role="status">该渠道已停用，请重新选择渠道。</p>
           : plain ? <ChannelNote channel={plain} video={video} />
             : <ModelPicker provider={draft.provider} mode={draft.mode} reasoning={draft.reasoning} />}
-        <Ratio value={aspectRatio} video={video} onChange={setRatio} />
+        <Ratio value={aspectRatio} ofVideo={ofVideo} onChange={setRatio} />
         {video && (
           <div class="field">
             <label for="wib-length">时长</label>
-            <select id="wib-length" value={draft.durationSec ?? ''} onChange={(e) => setDraft({ durationSec: Number(e.currentTarget.value) || undefined })}>
-              <option value="">默认（由{plain ? ` ${plain.label} ` : '渠道'}决定）</option>
-              {lengths.map((s) => <option key={s} value={s}>{s} 秒</option>)}
+            <select id="wib-length" disabled={!limits.seconds} value={durationSec ?? ''} onChange={(e) => setDraft({ durationSec: Number(e.currentTarget.value) || undefined })}>
+              <option value="">{limits.seconds ? '默认（' : ''}由{plain ? ` ${plain.label} ` : '渠道'}决定{limits.seconds ? '）' : '，不能指定'}</option>
+              {limits.seconds && lengths.map((s) => <option key={s} value={s}>{s} 秒</option>)}
             </select>
           </div>
         )}

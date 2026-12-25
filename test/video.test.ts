@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { describeError } from '../src/errors.js';
-import { ProviderError } from '../src/providers/types.js';
-import { normalizeOptions } from '../src/runner.js';
+import { MAKES } from '../src/providers/router.js';
+import { ProviderError, PROVIDERS, VIDEO_LIMITS } from '../src/providers/types.js';
+import { checkVideo, normalizeOptions } from '../src/runner.js';
 import { ImageSaver, videoMarkdown } from '../src/utils/image.js';
 import { InvalidInputError } from '../src/utils/input.js';
 import { LongCalls } from '../src/utils/long-calls.js';
@@ -70,21 +71,46 @@ test('input of a video: length, clips as references, and a waiting time of its o
   }
 });
 
-test('a failed video is explained as a video, with what Muse said', () => {
-  const failure = (code: ConstructorParameters<typeof ProviderError>[0], reply?: string) => {
-    const e = new ProviderError(code, `muse: ${code}`);
+test('what a channel cannot make is said at once, with the one that can', () => {
+  for (const p of PROVIDERS) assert.equal(p in VIDEO_LIMITS, MAKES[p].includes('video'), `the limits of ${p}`);
+  const refused = (what: Partial<Parameters<typeof checkVideo>[1]>, provider: Parameters<typeof checkVideo>[0] = 'gemini') => {
+    try {
+      checkVideo(provider, { pictures: 0, clips: 0, ...what });
+    } catch (e) {
+      assert.ok(e instanceof InvalidInputError);
+      const { reason, recovery } = describeError(e);
+      return [reason, ...recovery].join('\n');
+    }
+  };
+  for (const fine of [{}, { aspectRatio: '16:9' }, { aspectRatio: '9:16', pictures: 5, clips: 1 }]) assert.equal(refused(fine), undefined);
+  assert.match(refused({ aspectRatio: '1:1' })!, /^Gemini 只能生成 16:9 或 9:16 的视频[\s\S]*改用 Muse/);
+  assert.equal(refused({ aspectRatio: '1:1', clips: 1 }), undefined, 'the clip decides, whatever is asked for');
+  for (const many of [{ pictures: 6 }, { clips: 2 }]) assert.match(refused(many)!, /^Gemini 生成视频时，最多用 5 张参考图和 1 段参考视频[\s\S]*改用 Muse/);
+  assert.equal(refused({ aspectRatio: '3:2', pictures: 8, clips: 2 }, 'muse'), undefined, 'Muse is asked in words');
+});
+
+test('a failed video is explained as a video, with what the channel said', () => {
+  const failure = (code: ConstructorParameters<typeof ProviderError>[0], reply?: string, provider = 'muse') => {
+    const e = new ProviderError(code, `${provider}: ${code}`);
     e.kind = 'video';
     e.reply = reply;
     const { reason, recovery } = describeError(e);
     return [reason, ...recovery].join('\n');
   };
-  assert.match(failure('AUTH_REQUIRED'), /视频只能由 Muse 生成[\s\S]*login -P muse/);
-  assert.match(failure('QUOTA_EXCEEDED'), /没有可以切换的平台/);
+  assert.match(failure('AUTH_REQUIRED'), /login -P muse[\s\S]*视频不会自动换渠道，也可以指定用 Gemini 生成/);
+  assert.match(failure('AUTH_REQUIRED', undefined, 'gemini'), /login -P gemini[\s\S]*视频不会自动换渠道，也可以指定用 Muse 生成/);
+  for (const provider of ['muse', 'gemini']) {
+    assert.match(failure('QUOTA_EXCEEDED', undefined, provider), /视频不会自动换渠道/);
+    assert.doesNotMatch(failure('QUOTA_EXCEEDED', undefined, provider), /allow_fallback/, 'a switch that does nothing for videos');
+  }
+  assert.match(failure('PAGE_NOT_READY', undefined, 'gemini'), /没有出现生成视频的功能[\s\S]*提示词还没有发送[\s\S]*Google AI 会员[\s\S]*inspect -P gemini --video/);
+  assert.match(failure('REFUSED', '我是一个文本 AI，这超出了我的能力范围。', 'gemini'), /它的回复：「我是一个文本 AI[\s\S]*过一会儿再试[\s\S]*用视频当参考/);
+  assert.doesNotMatch(failure('REFUSED', '我不能做这个。'), /过一会儿再试/, 'Muse means what it says');
   assert.match(failure('NO_IMAGES', '想要什么风格？'), /没有找到视频。它的回复：「想要什么风格？」/);
   assert.match(failure('REFUSED', '我不能做这个。'), /没有按这条提示词生成视频。它的回复：「我不能做这个。」/);
-  assert.match(failure('TIMEOUT'), /生成视频超时[\s\S]*900000/);
-  for (const code of ['UPLOAD_FAILED', 'PROMPT_NOT_FOUND', 'DOWNLOAD_FAILED', 'SUBMIT_FAILED'] as const) {
-    assert.doesNotMatch(failure(code), /图片|参考图| gen -P/, code);
+  assert.match(failure('TIMEOUT'), /生成视频超时[\s\S]*1800000/);
+  for (const code of ['UPLOAD_FAILED', 'PROMPT_NOT_FOUND', 'PAGE_NOT_READY', 'DOWNLOAD_FAILED', 'SUBMIT_FAILED'] as const) {
+    for (const provider of ['muse', 'gemini']) assert.doesNotMatch(failure(code, undefined, provider), /图片|参考图| gen -P/, code);
   }
 });
 

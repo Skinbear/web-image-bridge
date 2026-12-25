@@ -8,6 +8,8 @@
       "submitMs": 10000,
       "uploadMs": 90000,
       "generateMs": 240000,
+      "videoMs": 1200000,
+      "chatAddressMs": 300000,
       "stableMs": 4000,
       "pollMs": 1000,
       "busyStaleMs": 30000
@@ -50,15 +52,16 @@
     "quotaExceededTexts": [
       "达到[^。\\n]{0,24}(上限|限额|限制)",
       "(图像|图片|生图)[^。\\n]{0,4}(生成|创建|制作)?[^。\\n]{0,4}(次数|数量|额度|配额)?的?(上限|限额)",
+      "视频(生成|创建|制作)?的?(次数|数量|额度|配额)?的?(上限|限额)",
       "(额度|次数|配额|用量)[^。\\n]{0,10}(用完|用尽|用光|耗尽|不足|已满)",
       "(用完|用尽|用光|耗尽|超出|超过)[^。\\n]{0,16}(额度|次数|配额|限额|上限)",
       "(上限|限额|配额|额度)[^。\\n]{0,24}(重置|恢复)",
-      "(无法|不能|没法)(再)?(为[您你])?(再)?(生成|创建|制作)更多(图片|图像)",
-      "(今天|今日)[^。\\n]{0,10}(无法|不能)(再)?(生成|创建|制作)(图片|图像)",
+      "(无法|不能|没法)(再)?(为[您你])?(再)?(生成|创建|制作)更多(图片|图像|视频)",
+      "(今天|今日)[^。\\n]{0,10}(无法|不能)(再)?(生成|创建|制作)(图片|图像|视频)",
       "(reached|hit|exceeded|used up|used all( of)?)\\s+(the|your|our)?[^.\\n]{0,60}\\b(limit|maximum|quota)\\b",
       "limit (will )?resets?\\b",
-      "\\b(run|ran|are) out of [^.\\n]{0,20}(images?|generations?|credits?)\\b",
-      "(can't|cannot|can not|unable to) (generate|create|make) (any )?more images",
+      "\\b(run|ran|are) out of [^.\\n]{0,20}(images?|videos?|generations?|credits?)\\b",
+      "(can't|cannot|can not|unable to) (generate|create|make) (any )?more (images|videos)",
       "daily limit[^.\\n]{0,30}(reached|reset|exceeded|tomorrow)"
     ],
     "quotaWeakTexts": [
@@ -81,7 +84,7 @@
       "次数",
       "频繁",
       "过多",
-      "更多(图片|图像)"
+      "更多(图片|图像|视频)"
     ],
     "quotaIgnoreTexts": [
       "(接近|即将|快要|临近)[^。\\n]{0,10}(达到|上限|限额)",
@@ -306,7 +309,87 @@
         "[role='option']:has-text('{ratio}')"
       ]
     },
-    "aspectRatioPromptTemplate": "\n\n画面比例 / Aspect ratio: {ratio}."
+    "aspectRatioPromptTemplate": "\n\n画面比例 / Aspect ratio: {ratio}.",
+    "video": {
+      "$comment": "Calibrated 2026-12-24 (zh-CN and en UI). The page for videos: only what differs from the page for pictures above. pageReady is the video tool in the prompt box; without it Gemini would answer with words.",
+      "url": "https://gemini.google.com/videos",
+      "pageReady": [
+        "[data-test-id='deselect-drawer-item-gem-button']",
+        "input-area-v2 button[aria-label*='取消选择“视频”']",
+        "input-area-v2 button[aria-label*='Deselect Videos' i]"
+      ],
+      "introduction": [
+        "[data-test-id='discovery-card-cta']"
+      ],
+      "aspectRatioControl": {
+        "openButton": [
+          "input-companion-chip button[aria-label^='宽高比']",
+          "input-companion-chip button[aria-label^='Aspect ratio' i]"
+        ],
+        "option": [
+          "[role='menuitemradio'][aria-label*='({ratio})']",
+          "[role='menuitemradio'][aria-label*='{ratio}']",
+          "[role='menuitemradio']:has-text('{ratio}')"
+        ]
+      },
+      "uploadSteps": [
+        [
+          "input-area-v2 button[aria-label='上传和工具']",
+          "input-area-v2 button[aria-label='Upload & tools' i]",
+          "input-area-v2 button[aria-label='添加文件']",
+          "input-area-v2 button[aria-label*='Add files' i]"
+        ],
+        [
+          "[role='menuitem'][aria-label*='上传文件']",
+          "[role='menuitem'][aria-label*='Upload file' i]",
+          "[role='menuitem']:has-text('上传文件')",
+          "[role='menuitem']:has-text('Upload file')"
+        ]
+      ],
+      "busyIndicators": [
+        "button[aria-label*='停止']",
+        "button[aria-label*='Stop' i]",
+        "button.send-button.stop",
+        "mat-icon[fonticon='stop']",
+        "model-response thinking-overlay",
+        "thinking-dots-animation"
+      ],
+      "responseContainer": [
+        "model-response message-content",
+        "model-response"
+      ],
+      "conversationLinks": [
+        "[data-test-id='conversation'] a[href*='/app/']",
+        "conversations-list a[href*='/app/']"
+      ],
+      "userMessage": [
+        "user-query"
+      ],
+      "generatedVideo": [
+        "model-response generated-video video",
+        "model-response video-player video",
+        "model-response video"
+      ],
+      "errorTexts": [
+        "语言模型",
+        "文本 AI",
+        "超出了我的能力",
+        "帮不上忙",
+        "language model",
+        "text-based AI",
+        "outside of my capabilities",
+        "I can't create",
+        "I can't generate",
+        "can't help with that",
+        "我无法",
+        "无法生成",
+        "我没法",
+        "我做不到",
+        "Something went wrong",
+        "出了点问题",
+        "出了点错"
+      ]
+    }
   },
   "chatgpt": {
     "url": "https://chatgpt.com/images/",

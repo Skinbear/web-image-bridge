@@ -112,9 +112,11 @@ try {
 
   const video = tools.find((t) => t.name === 'generate_web_video');
   const vp = video?.inputSchema?.properties ?? {};
-  const wanted = ['prompt', 'reference_files', 'aspect_ratio', 'duration_seconds', 'output_dir', 'filename', 'timeout_ms', 'return_preview'];
+  const wanted = ['provider', 'prompt', 'reference_files', 'aspect_ratio', 'duration_seconds', 'output_dir', 'filename', 'timeout_ms', 'return_preview'];
   check('generate_web_video has exactly the expected parameters', Object.keys(vp).length === wanted.length && wanted.every((k) => k in vp), Object.keys(vp).join(', '));
   check('generate_web_video requires only prompt', JSON.stringify(video?.inputSchema?.required ?? []) === JSON.stringify(['prompt']));
+  check('generate_web_video provider enum = auto | muse | gemini, default auto', JSON.stringify(vp.provider?.enum) === JSON.stringify(['auto', 'muse', 'gemini']) && vp.provider?.default === 'auto');
+  check('generate_web_video says who made it', 'provider' in (video?.outputSchema?.properties ?? {}));
   check('duration_seconds bounded 4..30', vp.duration_seconds?.minimum === 4 && vp.duration_seconds?.maximum === 30);
   check('generate_web_video can answer "running" and says how to go on', JSON.stringify(video?.outputSchema?.properties?.status?.enum) === JSON.stringify(['done', 'running']) && /完全相同的参数再调用一次/.test(video?.description ?? ''));
   check('generate_web_video states how to write the prompt', /提示词润色：已(开启|关闭)。/.test(video?.description ?? ''));
@@ -154,6 +156,7 @@ try {
       [9, 'aspect_ratio', { prompt: 'x', aspect_ratio: '3:2' }, 'generate_web_video'],
       [10, 'duration_seconds', { prompt: 'x', duration_seconds: 31 }, 'generate_web_video'],
       [11, 'reference_files', { prompt: 'x', reference_files: [notMedia] }, 'generate_web_video'],
+      [12, 'provider', { prompt: 'x', provider: 'chatgpt' }, 'generate_web_video'],
     ]) {
       const reply = await request(id, 'tools/call', { name, arguments: args });
       const message = reply.error?.message ?? reply.result?.content?.[0]?.text ?? '';

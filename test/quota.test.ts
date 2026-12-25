@@ -43,6 +43,14 @@ describe('quota wording (config/selectors.json)', () => {
     it(`chatgpt: ${text}`, () => assert.ok(isQuota('chatgpt', text)));
   for (const text of ["I can't generate more images for you today", '我今天无法为你生成更多图片了，请明天再试', '你的配额已用完', '配额将于明天恢复'])
     it(`gemini: ${text}`, () => assert.ok(isQuota('gemini', text)));
+  // Its words for videos have not been seen yet (2026-12-24). These follow the ones for pictures.
+  for (const text of [
+    "I can't generate more videos for you today, but come back tomorrow and I'll help you more.",
+    "You've reached your video generation limit. Try again tomorrow.",
+    '你已达到视频生成上限，请明天再试',
+    '我今天无法为你生成更多视频了',
+  ])
+    it(`gemini, videos: ${text}`, () => assert.ok(isQuota('gemini', text)));
 
   for (const text of [
     'Something went wrong. Please try again later.',
@@ -51,6 +59,9 @@ describe('quota wording (config/selectors.json)', () => {
     "You've reached the GPT-6 limit. Responses will use another model until it resets.",
     '你即将达到上限',
     '描述你的图片',
+    '描述你的视频',
+    '你的视频已准备就绪！',
+    '我是一个语言模型，在这方面帮不上忙。',
   ])
     it(`not quota: ${text}`, () => {
       assert.ok(!isQuota('chatgpt', text));

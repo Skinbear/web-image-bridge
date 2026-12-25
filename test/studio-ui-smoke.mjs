@@ -19,8 +19,14 @@ async function exercise(page) {
     rev: '1', libraryRev: '1', images: {}, jobs: [], prompts: [], imageCount: 0, browser: 'Chromium',
     channels: ['ChatGPT', 'Gemini', 'Muse'].map((label) => ({
       id: label.toLowerCase(), label, site: 'https://example.invalid', enabled: true, on: { image: true },
-      ...(label === 'Muse' ? { on: { image: true, video: true }, login: 'logged_out', needsConnection: true } : { login: 'logged_in' }),
+      ...(label !== 'ChatGPT' && { on: { image: true, video: true } }),
+      ...(label === 'Muse' ? { login: 'logged_out', needsConnection: true } : { login: 'logged_in' }),
     })),
+    /** As the service says it: Muse once somebody has signed in to it. */
+    get videoChannel() {
+      const on = this.channels.filter((c) => c.on.video);
+      return (on.find((c) => c.id === 'muse' && !c.needsConnection) ?? on.find((c) => c.id !== 'muse') ?? on[0])?.id;
+    },
     settings: { preferredProvider: 'auto', allowFallback: true, promptPolish: true, timeoutMs: null, outputDir: 'Pictures', fixedBy: {} },
   };
   function call(tool, { op, params }) {
@@ -49,7 +55,7 @@ async function exercise(page) {
         const { count, ...request } = params;
         const jobs = Array.from({ length: count }, (_, i) => ({
           id: state.rev + '-' + i, batchId: count > 1 ? state.rev : undefined, createdAt: Date.now(), request,
-          status: 'running', provider: request.kind === 'video' ? 'muse' : request.provider, stage: 'drawing', images: [],
+          status: 'running', provider: request.kind === 'video' && request.provider === 'auto' ? state.videoChannel : request.provider, stage: 'drawing', images: [],
         }));
         state.jobs.unshift(...jobs.slice().reverse());
         return jobs;
@@ -209,7 +215,8 @@ async function exercise(page) {
   // The setting is for chats: the workbench sends the user's own words.
   assert.equal(await page.getByRole('switch', { name: /润色/ }).count(), 0);
   await button('设置').click();
-  const logout = page.locator('.channel').filter({ hasText: 'Gemini' }).getByRole('button', { name: '退出登录' });
+  const geminiCard = page.locator('.channel').filter({ hasText: 'Gemini' }).first();
+  const logout = geminiCard.getByRole('button', { name: '退出登录' });
   await logout.click();
   const dialog = page.getByRole('dialog', { name: /退出 Gemini/ });
   await dialog.waitFor();
@@ -220,7 +227,6 @@ async function exercise(page) {
   await dialog.getByRole('button', { name: '退出登录' }).click();
   await logout.waitFor({ state: 'detached' });
   assert.deepEqual(writes.at(-1), { op: 'logout', params: { provider: 'gemini' } });
-  const geminiCard = page.locator('.channel').filter({ hasText: 'Gemini' });
   await geminiCard.getByText('未登录').waitFor();
   await geminiCard.getByRole('button', { name: '登录', exact: true }).waitFor();
   // Every card has the same words and buttons, whether somebody is signed in or not.
@@ -299,7 +305,7 @@ async function exercise(page) {
 
   // A different panel disables the channel of this draft and of the failed job.
   const before = writes.length;
-  state.channels.find((c) => c.id === 'gemini').on = { image: false };
+  gemini.on = { image: false, video: true };
   four.request.references = [one.id, three.id];
   state.images[one.id].name = 'first.png';
   state.images[three.id].name = 'second.png';
@@ -332,7 +338,7 @@ async function exercise(page) {
   assert.equal(retry.params.mode, undefined);
   assert.equal(retry.params.reasoning, undefined);
 
-  // Videos have a workbench of their own. They come from Muse, which asks for a login first.
+  // Videos have a workbench of their own. Gemini makes them for whoever has not signed in to Muse.
   assert.equal(await page.locator('.channels-now').getByText('Muse').count(), 0, 'who does not use Muse is not told about it at the top');
   await provider.selectOption('muse');
   await page.getByText('Muse 还没有登录，请先登录 example.invalid 的账号。').waitFor();
@@ -345,14 +351,80 @@ async function exercise(page) {
   const pictures = { prompt: await page.locator('#wib-prompt').inputValue(), entries: await history.count() };
   assert.ok(pictures.prompt && pictures.entries > 1);
   await button('视频工作台').click();
-  await form.getByText('Muse 还没有登录，请先登录 example.invalid 的账号。').waitFor();
+  await form.getByText('Gemini 还没有登录，请先登录 example.invalid 的账号。').waitFor();
+  const canvas = page.locator('.canvas');
   const choices = () => provider.locator('option').allInnerTexts();
-  assert.deepEqual(await choices(), ['自动选择（仅用 Muse）', 'Muse（未登录）'], 'only channels that make videos');
-  assert.equal(await button('请先登录 Muse').isDisabled(), true);
+  const ratios = () => form.locator('.ratios button').allInnerTexts();
+  const length = page.locator('#wib-length');
+  assert.deepEqual(await choices(), ['自动选择（仅用 Gemini）', 'Gemini（未登录）', 'Muse（未登录）'], 'only channels that make videos');
   assert.deepEqual([await page.locator('#wib-prompt').inputValue(), await references.count(), await history.count()], ['', 0, 0], 'nothing of the pictures is here');
   assert.equal(await page.locator('.model-picker, .ground, .thirds').count(), 0, 'nor their choices and tools');
   assert.equal(await button('1 段').getAttribute('aria-pressed'), 'true');
-  await page.locator('.canvas').getByText('先登录 Muse').waitFor();
+  await canvas.getByText('先登录一个渠道').waitFor();
+  await shot('video-login-any');
+  await button('登录 Gemini', form).click();
+  await page.getByText('还没有生成过视频').waitFor();
+  // What Gemini decides by itself is not offered and not sent. The form keeps it for another channel.
+  assert.deepEqual([await ratios(), await length.isDisabled(), await length.locator('option').allInnerTexts()], [['默认', '16:9', '9:16'], true, ['由 Gemini 决定，不能指定']]);
+  await provider.selectOption('muse');
+  assert.equal(await button('请先登录 Muse').isDisabled(), true);
+  assert.deepEqual(await ratios(), ['默认', '16:9', '9:16', '1:1', '4:3', '3:4', '21:9']);
+  await button('1:1').click();
+  await length.selectOption('6');
+  await provider.selectOption('auto');
+  assert.equal(await button('默认').getAttribute('aria-pressed'), 'true');
+  await page.locator('#wib-prompt').fill('纸船');
+  await button('开始生成').click();
+  await button('取消任务').waitFor();
+  assert.deepEqual(JSON.parse(JSON.stringify(writes.at(-1))), { op: 'generate', params: { kind: 'video', provider: 'auto', prompt: '纸船', references: [], count: 1 } });
+  for (const width of [400, 700]) {
+    await page.setViewportSize({ width, height: 840 });
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme });
+      assert.ok(await page.locator('.composer .fields').evaluate((el) => el.scrollWidth <= el.clientWidth), `${width}`);
+      await length.scrollIntoViewIfNeeded();
+      await shot(`video-gemini-${width}-${colorScheme}`);
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await page.emulateMedia({ colorScheme: 'light' });
+  // Its login has run out. Muse is not signed in to, either, but nobody has asked for it.
+  Object.assign(state.jobs[0], { status: 'failed', error: { code: 'AUTH_REQUIRED', reason: 'gemini 未登录或登录已过期', recovery: [] } });
+  gemini.login = 'logged_out';
+  state.rev = String(+state.rev + 1);
+  await canvas.getByText('gemini 未登录或登录已过期').waitFor();
+  assert.deepEqual(await canvas.getByRole('button', { name: /^登录/ }).allInnerTexts(), ['登录 Gemini']);
+  await shot('video-gemini-login');
+  await button('登录 Gemini', canvas).click();
+  await button('登录 Gemini', canvas).waitFor({ state: 'detached' });
+  state.jobs.shift();
+  state.rev = String(+state.rev + 1);
+  await page.getByText('还没有生成过视频').waitFor();
+  await provider.selectOption('muse');
+  assert.deepEqual([await button('1:1').getAttribute('aria-pressed'), await length.inputValue()], ['true', '6']);
+  await button('默认').click();
+  await length.selectOption('');
+  await provider.selectOption('auto');
+  await page.locator('#wib-prompt').fill('');
+
+  // Without Gemini only Muse is left, which asks for a login first.
+  await button('设置').click();
+  const group = (name) => page.getByRole('list', { name, exact: true });
+  const cards = (name) => group(name).locator('.channel strong').allInnerTexts();
+  assert.deepEqual([await cards('生图渠道'), await cards('视频渠道')], [['ChatGPT', 'Gemini', 'Muse'], ['Gemini', 'Muse']]);
+  await group('视频渠道').getByText('个人账号要有 Google AI 会员才能生成视频').waitFor();
+  assert.equal(await group('生图渠道').getByText('Google AI 会员').count(), 0);
+  const card = (name, channel = 'Muse') => group(name).locator('.channel').filter({ hasText: channel });
+  const turn = (name, channel) => card(name, channel).getByRole('switch', { name: '启用' });
+  await turn('视频渠道', 'Gemini').uncheck();
+  await button('保存设置').click();
+  await card('视频渠道', 'Gemini').getByText('已停用').waitFor();
+  assert.deepEqual(writes.at(-1), { op: 'save_settings', params: { enabledForVideo: { gemini: false } } });
+  await button('视频工作台').click();
+  await form.getByText('Muse 还没有登录，请先登录 example.invalid 的账号。').waitFor();
+  assert.deepEqual(await choices(), ['自动选择（仅用 Muse）', 'Muse（未登录）']);
+  assert.equal(await button('请先登录 Muse').isDisabled(), true);
+  await canvas.getByText('先登录 Muse').waitFor();
   await shot('video-login');
   await button('登录 Muse', form).click();
   await page.getByText('还没有生成过视频').waitFor();
@@ -361,10 +433,6 @@ async function exercise(page) {
 
   // Muse is in both groups of the settings, with a switch in each.
   await button('设置').click();
-  const group = (name) => page.getByRole('list', { name, exact: true });
-  const cards = (name) => group(name).locator('.channel strong').allInnerTexts();
-  assert.deepEqual([await cards('生图渠道'), await cards('视频渠道')], [['ChatGPT', 'Gemini', 'Muse'], ['Muse']]);
-  const turn = (name) => group(name).locator('.channel').filter({ hasText: 'Muse' }).getByRole('switch', { name: '启用' });
   for (const width of [400, 700, 1280]) {
     await page.setViewportSize({ width, height: 1100 });
     for (const colorScheme of ['light', 'dark']) {
@@ -379,11 +447,11 @@ async function exercise(page) {
   await turn('视频渠道').uncheck();
   assert.equal(await turn('生图渠道').isChecked(), true);
   await button('保存设置').click();
-  await group('视频渠道').getByText('已停用').waitFor();
+  await card('视频渠道').getByText('已停用').waitFor();
   assert.deepEqual(writes.at(-1), { op: 'save_settings', params: { enabledForVideo: { muse: false } } });
-  await group('生图渠道').locator('.channel').filter({ hasText: 'Muse' }).getByText('已登录').waitFor();
+  await card('生图渠道').getByText('已登录').waitFor();
   await button('视频工作台').click();
-  await page.locator('.canvas').getByText('没有启用的视频渠道').waitFor();
+  await canvas.getByText('没有启用的视频渠道').waitFor();
   assert.equal(await provider.isDisabled(), true);
   assert.equal(await button('请先启用视频渠道').isDisabled(), true);
   await shot('video-off');
@@ -483,6 +551,25 @@ async function exercise(page) {
   assert.equal(writes.length, calls);
   await button('续写或修改这个视频').click();
   assert.equal(await references.count(), 1, 'the clip alone, not the picture it was made from');
+  // Gemini is back. It gives the video the shape of the clip, and takes only one.
+  gemini.on = { ...gemini.on, video: true };
+  finish(state.jobs[0]);
+  state.jobs.unshift({
+    id: 'many', createdAt: Date.now(), status: 'failed', provider: 'gemini', images: [], error: { code: 'TIMEOUT', reason: '等待 gemini 生成视频超时', recovery: [] },
+    request: { kind: 'video', provider: 'gemini', prompt: '接着往前漂', references: [clip.id, state.jobs[0].id] },
+  });
+  await provider.locator('option', { hasText: 'Gemini' }).waitFor({ state: 'attached' });
+  assert.deepEqual(await choices(), ['自动选择（用 Muse）', 'Gemini', 'Muse'], 'the service says who makes it');
+  await provider.selectOption('gemini');
+  assert.deepEqual(await ratios(), ['跟随参考视频']);
+  assert.equal(await button('开始生成').isEnabled(), true);
+  await history.first().getByRole('button').click();
+  await button('修改后再试').click();
+  await form.getByText('最多 5 张图片和 1 段视频').waitFor();
+  assert.deepEqual([await references.count(), await button('请减少参考文件').isDisabled()], [2, true]);
+  await shot('video-gemini-clips');
+  await references.first().getByRole('button').click();
+  assert.equal(await button('开始生成').isEnabled(), true);
   // Back to pictures: everything is as it was left, on the canvas too.
   await button('图片工作台').click();
   assert.equal(await page.locator('#wib-prompt').inputValue(), pictures.prompt);

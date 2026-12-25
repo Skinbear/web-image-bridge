@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { InvalidInputError } from '../utils/input.js';
 import { readJson } from '../utils/json.js';
-import type { ProviderName } from './types.js';
+import type { MediaKind, ProviderName } from './types.js';
 
 export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -20,6 +20,7 @@ const pattern = z.string().min(1).refine((v) => {
 const patterns = z.array(pattern).optional();
 const ms = z.number().int().positive().max(2_147_483_647);
 const menu = z.object({ openButton: strings, option: strings });
+const site = z.url({ protocol: /^https?$/ });
 
 // Only these fields are ordinary selectors. Keep the inspection report in sync with the schema.
 const selectors = {
@@ -27,8 +28,10 @@ const selectors = {
   loggedOutIndicators: strings.default([]),
   loggedOutStrongIndicators: strings.optional(),
   captchaIndicators: strings.optional(),
-  /** Present as soon as the page reacts to what is typed or attached. */
+  /** Present as soon as the page reacts to what is typed or attached, and has what the task needs. */
   pageReady: strings.optional(),
+  /** Covers the page some time after it has loaded, usually only once. Escape closes it. */
+  introduction: strings.optional(),
   promptInput: strings.min(1),
   sendButton: strings.default([]),
   busyIndicators: strings.default([]),
@@ -40,6 +43,8 @@ const selectors = {
   uploadPendingIndicators: strings.default([]),
   uploadBlockers: strings.optional(),
   responseContainer: strings.default([]),
+  /** What the user has said in a chat. */
+  userMessage: strings.optional(),
   conversationLinks: strings.optional(),
   generatedImage: strings,
   generatedVideo: strings.optional(),
@@ -57,9 +62,20 @@ const selectors = {
   reasoningSlider: strings.optional(),
   reasoningValue: strings.optional(),
 };
+/**
+ * The page for videos, where a site has one of its own: only what differs from the page for pictures. Nothing here
+ * may have a default, which would replace what both pages share.
+ */
+const videoPage = z.object({
+  ...Object.fromEntries(Object.keys(selectors).map((key) => [key, strings.optional()])) as Record<keyof typeof selectors, z.ZodOptional<typeof strings>>,
+  url: site.optional(),
+  uploadSteps: z.array(strings).optional(),
+  errorTexts: strings.optional(),
+  aspectRatioControl: menu.optional(),
+});
 const config = z.object({
   ...selectors,
-  url: z.url({ protocol: /^https?$/ }),
+  url: site,
   timeouts: z.object({
     navigationMs: ms,
     promptReadyMs: ms,
@@ -68,6 +84,8 @@ const config = z.object({
     uploadMs: ms.default(90_000),
     generateMs: ms.default(240_000),
     videoMs: ms.default(900_000),
+    /** The page of a new chat knows its address by then, or has lost touch with the site. */
+    chatAddressMs: ms.default(300_000),
     stableMs: z.number().int().nonnegative(),
     pollMs: ms,
     busyStaleMs: ms.optional(),
@@ -109,14 +127,26 @@ const config = z.object({
     duration: z.string(),
     aspectRatio: z.string(),
   }).optional(),
+  video: videoPage.optional(),
 });
 export type ProviderConfig = z.infer<typeof config>;
+
+/** The configuration of the page that makes this kind. */
+export const configFor = (cfg: ProviderConfig, kind: MediaKind): ProviderConfig => (kind === 'video' && cfg.video ? { ...cfg, ...cfg.video } : cfg);
+
+const BUNDLED = path.join(PROJECT_ROOT, 'config', 'selectors.json');
+
+/** A file of the user's own may be older than a platform (Muse) or than the page for videos of one (Gemini). Ours serves for those. */
+function withNewer(name: ProviderName, entry: unknown): unknown {
+  const ours = (readJson(BUNDLED) as Partial<Record<ProviderName, { video?: unknown }>>)[name];
+  if (!entry) return name === 'muse' ? ours : entry;
+  return typeof entry === 'object' && ours?.video ? { video: ours.video, ...entry } : entry;
+}
 
 let cached: { file: string; raw: Record<string, unknown>; parsed: Partial<Record<ProviderName, ProviderConfig>> } | undefined;
 
 export function selectorsFor(name: ProviderName): ProviderConfig {
-  const bundled = path.join(PROJECT_ROOT, 'config', 'selectors.json');
-  const file = process.env.WIB_SELECTORS || bundled;
+  const file = process.env.WIB_SELECTORS || BUNDLED;
   if (cached?.file !== file) {
     try {
       const raw = readJson(file);
@@ -128,9 +158,7 @@ export function selectorsFor(name: ProviderName): ProviderConfig {
   }
   const existing = cached.parsed[name];
   if (existing) return existing;
-  // A file of the user's own from before 0.7.0 has no Muse.
-  const entry = cached.raw[name] ?? (name === 'muse' ? (readJson(bundled) as Record<string, unknown>).muse : undefined);
-  const parsed = config.safeParse(entry);
+  const parsed = config.safeParse(file === BUNDLED ? cached.raw[name] : withNewer(name, cached.raw[name]));
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     const field = [name, ...issue.path].join('.');

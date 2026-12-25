@@ -20,17 +20,13 @@ import { armDownload } from '../browser/downloads.js';
 import { validateImage } from '../utils/image.js';
 import { InvalidInputError } from '../utils/input.js';
 import { validateVideo } from '../utils/video.js';
-import { anyVisible, BaseProvider, firstVisible, sleep, type GenerationWait, type ImageCandidate } from './base.js';
+import { anyVisible, BaseProvider, firstVisible, sleep, type GenerationWait, type Held, type ImageCandidate } from './base.js';
 import { ProviderError, type GenerateOptions, type MediaKind, type RunHooks } from './types.js';
 
-/** The page hands a file over in pieces of this size. */
-const PIECE = 3 * 1024 * 1024;
 const DOWNLOAD_MS: Record<MediaKind, number> = { image: 90_000, video: 300_000 };
 
 /** Where the page shows the user's own chats and tasks. */
 const PRIVATE = '[data-message-item], [data-hatch-status-panel-card], [data-testid="hatch-side-chats-panel-shell"]';
-
-type Held = { wibFile?: Blob };
 
 export class MuseProvider extends BaseProvider {
   constructor() {
@@ -103,7 +99,7 @@ export class MuseProvider extends BaseProvider {
 
   protected override async submitAndWait(page: Page, input: Locator, wait: GenerationWait): Promise<ImageCandidate[]> {
     await this.submit(page, input);
-    wait.progress(`Prompt submitted, waiting for ${this.kind === 'video' ? 'the video' : 'images'}`);
+    wait.progress(`Prompt submitted, waiting for ${this.results}`);
 
     const { pollMs, stableMs, idleMs, busyStaleMs = 8000 } = this.cfg.timeouts;
     const started = Date.now();
@@ -164,7 +160,7 @@ export class MuseProvider extends BaseProvider {
   /** Muse has finished with an answer that has no file. */
   private onlyWords(text: string): ProviderError {
     const refused = this.cfg.errorTexts.some((t) => text.toLowerCase().includes(t.toLowerCase()));
-    const error = new ProviderError(refused ? 'REFUSED' : 'NO_IMAGES', `${this.name} replied without ${this.kind === 'video' ? 'a video' : 'images'}: ${text}`);
+    const error = new ProviderError(refused ? 'REFUSED' : 'NO_IMAGES', `${this.name} replied without ${this.results}: ${text}`);
     error.reply = text;
     return error;
   }
@@ -240,20 +236,5 @@ export class MuseProvider extends BaseProvider {
       await sleep(500);
     }
     return null;
-  }
-
-  private async takeFile(page: Page, size: number): Promise<Buffer> {
-    const pieces: Buffer[] = [];
-    for (let from = 0; from < size; from += PIECE) {
-      const piece = await page.evaluate(async ([from, to]) => {
-        const bytes = new Uint8Array(await (window as Held).wibFile!.slice(from, to).arrayBuffer());
-        let s = '';
-        for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-        return btoa(s);
-      }, [from, Math.min(size, from + PIECE)]);
-      pieces.push(Buffer.from(piece, 'base64'));
-    }
-    await page.evaluate(() => delete (window as Held).wibFile);
-    return Buffer.concat(pieces);
   }
 }

@@ -248,8 +248,8 @@ function Failure({ kind, job }: { kind: Kind; job: Job }) {
   const { error } = job;
   const { provider = 'auto' } = job.request;
   const enabled = app.state.channels.some((c) => c.on[kind] && (provider === 'auto' || c.id === provider));
-  // Only pictures may go on with another channel, and those do without Muse until the user has signed in to it.
-  const asked = (c: ChannelView) => (kind === 'video' ? c.on.video : provider === 'muse' ? c.id === 'muse' : isUsable(c, kind));
+  // A video has one channel. Only pictures may go on with another one, and those do without Muse until the user has signed in to it.
+  const asked = (c: ChannelView) => (kind === 'video' ? c.on.video && [c.id, 'auto'].includes(job.provider ?? provider) : provider === 'muse' ? c.id === 'muse' : isUsable(c, kind));
   const signIn = /AUTH|CAPTCHA|UNAVAILABLE/.test(error?.code ?? '') ? app.state.channels.filter((c) => asked(c) && ['logged_out', 'captcha_required'].includes(c.login)) : [];
   return (
     <div class="card job" data-bad={job.status === 'failed' || undefined}>
