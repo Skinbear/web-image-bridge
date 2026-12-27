@@ -202,7 +202,11 @@ function Generation({ kind, jobs, thirds }: { kind: Kind; jobs: Job[]; thirds: b
   const [room, setRoom] = useState({ w: 0, h: 0 });
   useLayoutEffect(() => {
     const box = grid.current!;
-    const measure = () => setRoom({ w: box.clientWidth, h: box.clientHeight });
+    const measure = () => {
+      // clientWidth rounds to the nearest pixel. A fractional panel can wrap the last tile.
+      const { width, height } = box.getBoundingClientRect();
+      setRoom({ w: Math.floor(width), h: Math.floor(height) });
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(box);
@@ -345,6 +349,39 @@ export function Canvas({ kind, image, job, index, overview, canGoBack }: {
   );
 }
 
+/** A small landscape print on the empty canvas, also available to offline sidebars. */
+function Artboard({ video }: { video: boolean }) {
+  return (
+    <svg class="artboard" viewBox="0 0 246 158" aria-hidden="true">
+      <defs>
+        <linearGradient id="sky" x1="0" y1="0" x2=".25" y2="1">
+          <stop stop-color="var(--sky)" /><stop offset=".55" stop-color="var(--dusk)" /><stop offset="1" stop-color="var(--peach)" />
+        </linearGradient>
+        <clipPath id="print"><rect x="54" y="29" width="138" height="98" rx="8" /></clipPath>
+      </defs>
+      <g class="prints">
+        <rect x="41" y="22" width="145" height="113" rx="13" fill="var(--dusk)" transform="rotate(-13 114 79)" />
+        <rect x="70" y="23" width="138" height="108" rx="13" fill="var(--peach)" transform="rotate(13 139 77)" />
+        <rect x="47" y="22" width="152" height="112" rx="14" fill="var(--paper)" />
+        <g clip-path="url(#print)">
+          <path fill="url(#sky)" d="M54 29h138v98H54z" />
+          <circle cx="146" cy="66" r="16" fill="var(--sun)" />
+          <path fill="var(--dusk)" d="M54 90 80 70l18 9 12-4 36 15 37-23 10 4v58H54Z" />
+          <path fill="var(--sky)" d="M54 78q15-10 39 3t43 10q35-4 56-17v56H54Z" />
+          <path fill="var(--peach)" d="M54 95h138v35H54z" />
+          <path fill="var(--sun)" d="M126 97h36l-22 2 18 2-38 1 20-3Zm5 8h27l-25 2Zm-8 6h17l-8 1Z" />
+          <path fill="var(--ridge)" d="M54 76q25 6 41 17l25 3-41 7 37 4 15 9-35 12H54Zm139 7-23 12 15 7-32 13-7 14h47Z" />
+          <path fill="var(--night)" d="M55 100q44 5 61 21l21 9H53Zm140-3q-13 10-30 12l-39 21h69Z" />
+          <path stroke="var(--night)" stroke-linecap="round" fill="none" stroke-width="1.8" d="M87 56q4-1 7 3 2-5 6-5m6-7q3 0 5 3 1-4 4-4" />
+          {video && <g><circle cx="123" cy="78" r="21" fill="var(--night)" opacity=".8" /><path fill="var(--sun)" d="M118 68v20l15-10Z" /></g>}
+        </g>
+      </g>
+      <path fill="var(--accent)" d="M22 38q0-10-10-11 10 0 10-11 1 11 11 11-10 1-11 11m194 100q-1-8-9-9 8 0 9-9 1 9 9 9-8 1-9 9" />
+      <path fill="var(--dusk)" d="M222 45q0-13-13-14 13 0 13-14 1 14 14 14-13 1-14 14" />
+    </svg>
+  );
+}
+
 /** Nothing made here yet. */
 function Welcome({ kind }: { kind: Kind }) {
   const { state, login, run, go, setPicking } = useReady();
@@ -364,7 +401,7 @@ function Welcome({ kind }: { kind: Kind }) {
   }
   if (ready) {
     return (
-      <Empty icon={icon} title={`还没有生成过${NOUN[kind]}`}>
+      <Empty icon={icon} illustration={<Artboard video={video} />} title={video ? '创作第一段视频' : '创作第一张图片'}>
         <p>{video ? '描述镜头和动作，或拖入图片让它动起来。' : '描述想要的画面，或拖入图片作为参考。'}</p>
         <div class="row">
           <Button icon="edit" look="primary" onClick={(event) => {
@@ -377,7 +414,7 @@ function Welcome({ kind }: { kind: Kind }) {
     );
   }
   return (
-    <Empty icon={icon} title={`先登录${only ? ` ${only.label}` : '一个渠道'}`}>
+    <Empty icon={icon} illustration={<Artboard video={video} />} title={`先登录${only ? ` ${only.label}` : '一个渠道'}`}>
       <p>{NOUN[kind]}由你自己的{only ? ` ${siteName(only)} ` : ''}网页账号生成。登录一次就会记住。</p>
       <div class="row">
         {channels.map((c) => <Button key={c.id} icon="login" busy={c.busy === 'login'} disabled={!!c.busy} onClick={() => login(c.id)}>登录 {c.label}</Button>)}

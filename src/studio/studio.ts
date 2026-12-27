@@ -12,7 +12,7 @@ import { resolveBrowser } from '../browser/session.js';
 import { heldLocks, serialMode } from '../browser/queue.js';
 import { FileQuotaStore, QUOTA_STATE_FILE } from '../providers/quota-state.js';
 import { candidatesFor, MAKES, videoChoices, type RouteRequest } from '../providers/router.js';
-import { ASPECT_RATIO, MAX_REFERENCES, PROVIDER_LABEL, ProviderError, PROVIDERS, VIDEO_SECONDS } from '../providers/types.js';
+import { ASPECT_RATIO, hasModelPicker, MAX_REFERENCES, MODEL_PROVIDERS, PROVIDER_LABEL, ProviderError, PROVIDERS, VIDEO_SECONDS } from '../providers/types.js';
 import { checkSwitchedOn, checkVideo, generate, listModels, makePreviews, quotaCooldowns, routingEnv } from '../runner.js';
 import { InvalidInputError, outputPath } from '../utils/input.js';
 import { defaultOutputDir, polishSetting, promptRule, readSettings, saveSettings, SETTINGS_FILE, TIMEOUT_MS, type Settings } from '../utils/settings.js';
@@ -86,6 +86,7 @@ const PARAMS: { [K in OpName]: z.ZodType<Ops[K][0]> } = {
   }),
   delete_prompts: z.object({ ids }),
   save_settings: z.object({
+    imageModels: z.partialRecord(z.enum(MODEL_PROVIDERS), z.string().trim().min(1).max(40).nullable()).optional(),
     preferredProvider: choice.optional(),
     preferredVideoProvider: z.enum(videoChoices()).optional(),
     allowFallback: z.boolean().optional(),
@@ -276,6 +277,7 @@ export class Studio {
     return {
       preferredProvider: saved.preferredProvider ?? 'auto',
       preferredVideoProvider: saved.preferredVideoProvider ?? 'auto',
+      imageModels: saved.imageModels ?? {},
       allowFallback: saved.allowFallback ?? true,
       promptPolish,
       promptRule: promptRule(promptPolish),
@@ -356,7 +358,7 @@ export class Studio {
       return this.channels.view();
     },
     list_models: async ({ provider }) => {
-      if (provider === 'muse') return []; // It chooses by itself.
+      if (!hasModelPicker(provider)) return [];
       if (this.channels.changingSession(provider)) throw new InvalidInputError('请等登录或退出完成后再刷新模型。');
       const reading = this.modelReads.get(provider);
       if (reading) return reading;
@@ -374,8 +376,9 @@ export class Studio {
       // A page can still submit a stale draft or retry a channel that has been switched off since.
       checkSwitchedOn(request);
       if (request.durationSec && !video) throw new InvalidInputError('只有视频可以指定时长。');
-      if ((video || provider === 'muse') && (request.mode || request.reasoning)) {
-        throw new InvalidInputError(video ? '生成视频时由渠道自己选用模型，没有模型和推理强度可选。' : 'Muse 会自己选用模型，没有模型和推理强度可选。');
+      if (video && (request.mode || request.reasoning)) throw new InvalidInputError('生成视频时由渠道自己选用模型，没有模型和推理强度可选。');
+      if (provider && provider !== 'auto' && !hasModelPicker(provider) && (request.mode || request.reasoning)) {
+        throw new InvalidInputError(`${PROVIDER_LABEL[provider]} 会自己选用模型，没有模型和推理强度可选。`);
       }
       if (request.reasoning && (!request.provider || request.provider === 'auto')) throw new InvalidInputError('请先选择推理强度对应的渠道。');
       if (request.provider === 'gemini' && (request.reasoning === 'instant' || request.reasoning === 'max')) {
@@ -444,7 +447,7 @@ export class Studio {
       this.changed();
       return null;
     },
-    save_settings: async ({ enabled, enabledForVideo, preferredProvider, preferredVideoProvider, outputDir, timeoutMs, ...rest }) => {
+    save_settings: async ({ enabled, enabledForVideo, imageModels, preferredProvider, preferredVideoProvider, outputDir, timeoutMs, ...rest }) => {
       const patch: Settings = { ...rest };
       if (preferredProvider) patch.preferredProvider = preferredProvider === 'auto' ? undefined : preferredProvider;
       if (preferredVideoProvider) patch.preferredVideoProvider = preferredVideoProvider === 'auto' ? undefined : preferredVideoProvider;
@@ -458,6 +461,15 @@ export class Studio {
         return disabled.length ? disabled : undefined;
       };
       await saveSettings((saved) => {
+        if (imageModels) {
+          const next = { ...saved.imageModels };
+          for (const id of MODEL_PROVIDERS) {
+            const model = imageModels[id];
+            if (model === null) delete next[id];
+            else if (model !== undefined) next[id] = model;
+          }
+          patch.imageModels = Object.keys(next).length ? next : undefined;
+        }
         if (enabledForVideo) patch.disabledVideoProviders = switched(saved.disabledVideoProviders, enabledForVideo);
         if (enabled) patch.disabledProviders = switched(saved.disabledProviders, enabled);
         // A default channel goes with its switch.

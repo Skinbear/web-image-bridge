@@ -15,6 +15,8 @@ description: 用用户自己登录的 ChatGPT / Gemini / Muse 网页版生成或
 | Claude Desktop | `generate_web_image` | `generate_web_video` | `check_web_image_auth` |
 | DeepSeek Harness | `mcp__web-image-bridge__generate_web_image` | `mcp__web-image-bridge__generate_web_video` | `mcp__web-image-bridge__check_web_image_auth` |
 
+在 ChatGPT 桌面版的 Codex 本地会话、Antigravity、Kimi Code 和 Claude Code 中，查找 `web-image-bridge` 服务提供的同名工具。客户端可能会添加前缀，请按实际工具列表里的名称调用。
+
 另外两个工具 `query_web_image_studio`（只读）和 `update_web_image_studio` 主要给「生图工作室」页面用，对话里怎么用见第 7 节。视频见第 5 节。
 
 `generate_web_image` 参数：
@@ -28,7 +30,7 @@ description: 用用户自己登录的 ChatGPT / Gemini / Muse 网页版生成或
 | `filename` | | 有意义的文件名，不含后缀，多图自动加 `_2`、`_3` |
 | `reference_images` | | 最多 10 张参考图的**本地绝对路径**，文件头须能识别为图片。只在用户要求改图或参考某张图时才传 |
 | `aspect_ratio` | | `1:1`、`16:9`、`9:16`、`4:3`、`3:4` 等 |
-| `mode` | | ChatGPT 或 Gemini 网页菜单里的模型名称。ChatGPT 也接受 `instant` / `thinking`。Muse 没有可选的模型 |
+| `mode` | | 用户点名模型时，传 ChatGPT 或 Gemini 网页菜单里的模型名称。ChatGPT 也接受 `instant` / `thinking`。省略时使用该渠道的默认模型。Muse 没有可选的模型 |
 | `timeout_ms` | | 单个平台等待出图的时间，默认 240000，可设 30000～900000 毫秒。排队、上传和下载另计 |
 | `return_preview` | | `true` 时附带 ≤512px 缩略图（几十 KB）；默认只返回路径 |
 
@@ -149,7 +151,7 @@ description: 用用户自己登录的 ChatGPT / Gemini / Muse 网页版生成或
 | `NO_IMAGES` / `DOWNLOAD_FAILED` | 先检查输出目录和网页对话记录，避免重复生成。Muse 用一句反问代替了结果时，把问题转告用户，把答案写进提示词再试。保存失败时可从对话记录手动下载。 |
 | `BROWSER_BUSY` | 关闭登录窗口或等待其他任务、浏览器关停完成后再试。主动执行 `stop` 会中断其他任务。 |
 | `BROWSER_NOT_FOUND` | 检查 Edge、Chrome 或 Brave 的安装位置和 `BROWSER_PATH`。 |
-| `INVALID_INPUT` | 修正参数（路径必须是存在的绝对路径）后重试。提示渠道**已停用**时不要重试，也不要替用户启用：告诉用户到工作室的「设置 → 生图渠道 / 视频渠道」里启用。生图时可以问用户要不要换一个已启用的渠道。 |
+| `INVALID_INPUT` | 修正参数（路径必须是存在的绝对路径）后重试。提示渠道**已停用**时不要重试，也不要替用户启用。告诉用户到工作室的「设置 → 渠道管理」里打开对应的图片或视频开关并保存。生图时可以问用户要不要换一个已启用的渠道。 |
 | `INTERNAL_ERROR` | 重试一次；仍失败就把恢复方法里的 `status --check` 命令转告用户。 |
 
 客户端提示调用超时时，生成通常仍在后台完成并保存到输出目录；先检查目录，避免重复生成。
@@ -166,6 +168,7 @@ description: 用用户自己登录的 ChatGPT / Gemini / Muse 网页版生成或
 | 「把这几张收藏」「打上标签」 | `update_web_image_studio`：`op: "update_images"`，`params: {"ids": ["…"], "favorite": true}` 或 `{"ids": ["…"], "addTags": ["海报"]}` |
 | 「有没有新版本」「更新生图工具」 | 先用 `query_web_image_studio`：`op: "check_update"`。有新版本且用户要更新时，用 `update_web_image_studio`：`op: "update"`，再用 `op: "state"` 看 `update` 里的进度（`step` 进行中、`done` 完成、`failed` 失败原因）。完成后提醒用户重启客户端 |
 | 「以后默认用 Gemini」「以后视频都用 Gemini」「关掉润色」 | `update_web_image_studio`：`op: "save_settings"`，`params: {"preferredProvider": "gemini"}`（图片）、`{"preferredVideoProvider": "gemini"}`（视频，可用 `muse`、`gemini`）或 `{"promptPolish": false}`。两个默认渠道都可以用 `"auto"` 恢复自动 |
+| 「以后用 Gemini 生图时默认用这个模型」 | 先用 `list_models` 核对名称。仅在用户要求更改默认值时调用 `update_web_image_studio`，传 `op: "save_settings"` 和 `params: {"imageModels":{"gemini":"模型名称"}}`。设为 `null` 恢复跟随网页。只支持 `chatgpt` 和 `gemini` |
 | 「查看 Gemini 可用模型」 | 调用 `query_web_image_studio`，传 `op: "list_models"` 和 `params: {"provider": "gemini"}`。Muse 没有可选的模型 |
 | 「退出工作室的 ChatGPT 登录」 | 仅在明确要求退出指定渠道时调用 `update_web_image_studio`，传 `op: "logout"` 和 `params: {"provider": "chatgpt"}`。只退出这个渠道，其他渠道保持登录 |
 | 「把生图工作室放到侧栏」「更新侧栏里的生图工作室」 | Claude 桌面版：按下面的步骤做。DeepSeek Harness：请用户在安装菜单里选「接入 AI 客户端」 |

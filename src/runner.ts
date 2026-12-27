@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Page } from 'playwright-core';
 import {
-  ASPECT_RATIO, PROVIDER_LABEL, ProviderError, VIDEO_LIMITS, VIDEO_SECONDS, type GenerateOptions, type MediaKind, type ProviderName, type RunHooks,
+  ASPECT_RATIO, hasModelPicker, PROVIDER_LABEL, ProviderError, VIDEO_LIMITS, VIDEO_SECONDS, type GenerateOptions, type MediaKind, type ProviderName, type RunHooks,
 } from './providers/types.js';
 import { selectorsFor } from './providers/config.js';
 import { createProvider } from './providers/index.js';
@@ -198,13 +198,23 @@ export function checkSwitchedOn({ kind = 'image', provider = 'auto' }: RouteRequ
   }
   if (provider === 'auto' ? on.length : on.includes(provider)) return;
   throw new InvalidInputError(`${provider === 'auto' ? `${group}都已停用` : `${PROVIDER_LABEL[provider]} 已在${group}里停用`}，启用后才能使用。`, [
-    `在生图工作室的「设置 → ${group}」里启用${provider === 'auto' ? '一个' : '它'}${on.length ? '，或者换一个已启用的渠道' : '，再重新生成'}。`,
+    `在生图工作室的「设置 → 渠道管理」里打开${kind === 'video' ? '视频' : '图片'}开关并保存${on.length ? '，或者换一个已启用的渠道' : '，再重新生成'}。`,
   ]);
 }
 
 export interface GeneratedResult extends RoutedResult {
   /** Shows the images in a chat when pasted as it is. A video becomes a link. */
   markdown: string;
+}
+
+/** A request overrides only its first site. Each fallback has its own default and reasoning controls. */
+export function modelForAttempt(provider: ProviderName, first: ProviderName, input: GenerationInput, saved: Settings) {
+  if (input.kind === 'video' || !hasModelPicker(provider)) return { mode: undefined, reasoning: undefined };
+  const override = first === provider ? input.mode : undefined;
+  return {
+    mode: (override ?? saved.imageModels?.[provider]) || undefined,
+    reasoning: first === provider ? input.reasoning || undefined : undefined,
+  };
 }
 
 /** Route the request over the platforms (router.ts), each in its own browser, and add the results to the library. */
@@ -219,12 +229,15 @@ export async function generate(
   const video = opts.kind === 'video';
   checkSwitchedOn({ ...request, kind: opts.kind }, routeEnv(process.env, saved));
   const route: RouteRequest = { ...request, kind: opts.kind, allowFallback: request.allowFallback ?? saved.allowFallback };
+  let first = route.provider && route.provider !== 'auto' ? route.provider : undefined;
   const { signal } = hooks;
   const result = await routeGenerate(route, {
     quota: new FileQuotaStore(),
     env: routingEnv(saved),
     onProgress: hooks.onProgress,
     run: async (provider) => {
+      first ??= provider;
+      const model = modelForAttempt(provider, first, input, saved);
       const place = video ? videosOf(provider) : provider;
       const { options: fitting, notes } = video ? fitVideo(provider, opts) : { options: opts, notes: [] };
       const made = await runGeneration(
@@ -234,9 +247,7 @@ export async function generate(
           // A login, another job or an entire batch may have held this lock while settings changed.
           checkSwitchedOn({ provider, kind: opts.kind });
           hooks.onProvider?.(provider);
-          // The requested model and reasoning controls belong to the selected site.
-          const options = route.provider && route.provider !== 'auto' && route.provider !== provider
-            ? { ...fitting, mode: undefined, reasoning: undefined } : fitting;
+          const options = { ...fitting, ...model };
           // Leaving withProviderPage closes the page, which ends whatever a cancelled provider still waits for.
           const task = withProviderPage(provider, lockKeyFor(place), run, (page, session) =>
             cancellable(() => createProvider(provider).generate(session.context, page, options, hooks), signal))
@@ -478,7 +489,7 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
   const enabled = providerOrder(env);
   const signedIn = enabled.filter((p) => status[p] === 'logged_in');
   let pictures = parts.join('；') + '。';
-  if (!enabled.length) pictures += '生图渠道都已停用，请在生图工作室的「设置 → 生图渠道」里启用后再生图。';
+  if (!enabled.length) pictures += '生图渠道都已停用，请在生图工作室的「设置 → 渠道管理」里打开图片开关并保存。';
   else if (signedIn.length) pictures += `已启用并登录的生图渠道有 ${signedIn.map((p) => PROVIDER_LABEL[p]).join('、')}。`;
   else if (!providers.some((p) => enabled.includes(p))) pictures += '本次检查的渠道已停用生图，请检查其他已启用的渠道。';
   else if (enabled.some((p) => fix[p])) pictures += '请在终端运行对应的修复命令，如需登录或验证，请手动完成后关闭窗口。';

@@ -185,10 +185,10 @@ export const Thumb = memo(function Thumb({ image, contain }: { image?: ImageView
   );
 });
 
-export function Empty({ icon, title, children }: { icon: IconName; title: string; children?: ComponentChildren }) {
+export function Empty({ icon, title, children, illustration }: { icon: IconName; title: string; children?: ComponentChildren; illustration?: ComponentChildren }) {
   return (
     <div class="empty">
-      <Icon name={icon} size={32} />
+      {illustration ?? <Icon name={icon} size={32} />}
       <strong>{title}</strong>
       {children}
     </div>

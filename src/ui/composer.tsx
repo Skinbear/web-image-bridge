@@ -1,91 +1,14 @@
 /** The form of a workbench. Pictures and videos have one each: what is written in one does not touch the other. */
-import { useCallback, useEffect, useState } from 'preact/hooks';
-import { ASPECT_RATIO, VIDEO_LIMITS, VIDEO_RATIOS, VIDEO_SECONDS, type VideoLimits } from '../providers/types.js';
-import type { Channel, ChannelChoice, ChannelView, ImageView, Kind, Reasoning } from '../studio/types.js';
-import { canReference, CHANNELS, isActive, isUsable, LENGTHS, MAX_REFERENCES, siteName, UNIT, useDraft, useReady, type Draft } from './app.js';
+import { useCallback, useState } from 'preact/hooks';
+import { ASPECT_RATIO, hasModelPicker, VIDEO_LIMITS, VIDEO_RATIOS, VIDEO_SECONDS, type VideoLimits } from '../providers/types.js';
+import type { ChannelChoice, ChannelView, ImageView, Kind } from '../studio/types.js';
+import { canReference, CHANNELS, isUsable, LENGTHS, MAX_REFERENCES, siteName, UNIT, useDraft, useReady, type Draft } from './app.js';
+import { automaticModel, ModelPicker } from './models.js';
 import { Button, channelStatus, Choice, FileButton, mediaFiles, memo, Submit, Switch, Thumb, useWorking } from './parts.js';
-
 const RATIOS = ['1:1', '4:3', '3:4', '3:2', '2:3', '16:9', '9:16'];
 /** As long as no channel is chosen that could make the video. */
 const ANY_VIDEO: VideoLimits = { ratios: VIDEO_RATIOS, seconds: VIDEO_SECONDS };
 const NO_RATIOS: readonly string[] = [];
-
-// Available immediately, even in an offline sidebar. Refresh reads the signed-in web picker.
-const MODELS: Record<Channel, string[]> = {
-  chatgpt: ['GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna'],
-  gemini: ['自动', '氦', 'Neon'],
-  muse: [], // It chooses by itself.
-};
-const LEVELS: Record<Channel, [Reasoning, string][]> = {
-  chatgpt: [['instant', '1 · 即时'], ['low', '2 · 较低'], ['medium', '3 · 中等'], ['high', '4 · 较高'], ['max', '5 · 最高']],
-  gemini: [['low', '低'], ['medium', '中'], ['high', '高']],
-  muse: [],
-};
-
-const ModelPicker = memo(function ModelPicker({ provider, mode, reasoning }: Pick<Draft, 'provider' | 'mode' | 'reasoning'>) {
-  const { state, setDraft, run, toast } = useReady();
-  const [models, setModels] = useState(MODELS);
-  const [loading, setLoading] = useState<Channel>();
-  const [refreshed, setRefreshed] = useState<Channel>();
-  useEffect(() => {
-    if (!refreshed) return;
-    const timer = setTimeout(() => setRefreshed(undefined), 2000);
-    return () => clearTimeout(timer);
-  }, [refreshed]);
-  const auto = provider === 'auto';
-  const disabled = auto || (provider === 'gemini' && /^(自动|auto)$/i.test(mode ?? ''));
-  const choices = auto ? [] : models[provider];
-  // The list is read in the browser of this channel, after the pictures that are being made there.
-  const busy = state.channels.some((c) => c.id === provider && c.busy)
-    || state.jobs.some((j) => isActive(j) && [provider, 'auto', undefined].includes(j.provider ?? j.request.provider));
-  async function refresh() {
-    if (auto || loading || busy) return;
-    setLoading(provider);
-    setRefreshed(undefined);
-    const names = await run('list_models', { provider });
-    setLoading(undefined);
-    if (!names) return;
-    if (!names.length) return toast({ text: '网页的模型菜单里没有可选的模型，请稍后再刷新。', bad: true });
-    setModels((old) => ({ ...old, [provider]: names }));
-    setRefreshed(provider);
-  }
-  return (
-    <div class="model-picker">
-      <div class="field">
-        <div class="field-head">
-          <label for="wib-mode">模型</label>
-          {!auto && <Button icon={refreshed === provider ? 'check' : 'again'} look="plain"
-            class={refreshed === provider ? 'refreshed' : ''} busy={loading === provider}
-            label={busy ? '请在任务结束后刷新模型' : refreshed === provider ? '模型列表已更新' : '从网页刷新模型'}
-            disabled={!!loading || busy} onClick={refresh} />}
-        </div>
-        <select id="wib-mode" value={auto ? '' : mode ?? ''} onChange={(e) => {
-          const select = e.currentTarget;
-          const channel = select.selectedOptions[0]?.dataset.channel as Channel | undefined;
-          setDraft('image', { provider: channel ?? provider, mode: select.value || undefined, reasoning: undefined });
-        }}>
-          <option value="">{auto ? '随渠道选择' : '跟随网页'}</option>
-          {auto ? state.channels.filter((c) => c.on.image && models[c.id].length).map((c) => (
-            <optgroup label={c.label} key={c.id}>
-              {models[c.id].map((m) => <option key={m} value={m} data-channel={c.id}>{m}</option>)}
-            </optgroup>
-          )) : <>
-            {mode && !choices.includes(mode) && <option value={mode}>{mode}（上次选择）</option>}
-            {choices.map((m) => <option key={m} value={m}>{m}</option>)}
-          </>}
-        </select>
-      </div>
-      <div class="field">
-        <label for="wib-reasoning">推理强度</label>
-        <select id="wib-reasoning" disabled={disabled} value={disabled ? '' : reasoning ?? ''}
-          onChange={(e) => setDraft('image', { reasoning: e.currentTarget.value as Reasoning || undefined })}>
-          <option value="">{disabled ? '自动' : '跟随网页'}</option>
-          {!disabled && LEVELS[provider].map(([value, title]) => <option key={value} value={value}>{title}</option>)}
-        </select>
-      </div>
-    </div>
-  );
-});
 
 /** `ofVideo`: those that its channel makes. None: a clip among the reference files decides. */
 const Ratio = memo(function Ratio({ value, ofVideo, onChange }: { value?: string; ofVideo?: readonly string[]; onChange: (v?: string) => void }) {
@@ -151,13 +74,10 @@ const References = memo(function References({ kind, images, most }: { kind: Kind
   );
 });
 
-/** For a channel without a choice of models. A missing login is said before a request fails for the lack of it. */
-function ChannelNote({ channel, video }: { channel: ChannelView; video: boolean }) {
+/** A missing login is said before a request fails for the lack of it. */
+function ChannelLogin({ channel }: { channel: ChannelView }) {
   const { login } = useReady();
   const { id, label } = channel;
-  if (channel.login !== 'logged_out') {
-    return <p class="note">{video ? '视频一般要等几分钟，可以先做别的。' : `${label} 会自己选用模型。`}</p>;
-  }
   return (
     <div class="channel-login">
       <p class="note" data-warn>{label} 还没有登录，请先登录 {siteName(channel)} 的账号。</p>
@@ -188,7 +108,9 @@ export function Composer({ kind }: { kind: Kind }) {
   const auto = video ? enabled.find((c) => c.id === state.videoChannel) ?? enabled[0] : only;
   const channel = unavailable ? undefined : draft.provider !== 'auto' ? selected : auto;
   /** It chooses the model by itself. */
-  const plain = video || channel?.id === 'muse' ? channel : undefined;
+  const plain = channel && (video || !hasModelPicker(channel.id)) ? channel : undefined;
+  const mode = !video && !plain && draft.provider !== 'auto' ? draft.mode ?? settings.imageModels?.[draft.provider] : undefined;
+  const reasoning = plain || draft.provider === 'auto' || automaticModel(draft.provider, mode) ? undefined : draft.reasoning;
   const allowFallback = usable.length > 1 && (draft.allowFallback ?? settings.allowFallback);
   // What this channel cannot do is not offered and not sent. The draft keeps it for another one.
   const limits = (channel && VIDEO_LIMITS[channel.id]) ?? ANY_VIDEO;
@@ -207,7 +129,7 @@ export function Composer({ kind }: { kind: Kind }) {
     : !draft.prompt.trim() ? '先写提示词' : withImages && !references.length ? '先添加参考图' : '';
   const placeholder = video
     ? references.length ? '说明画面怎样动起来，或怎样续写、修改这段视频…' : '描述主体和动作、镜头怎样移动、风格和声音…'
-    : withImages ? '说明要怎样改这张图，例如换背景、改风格、加入某个物体…' : '描述主体、构图、风格、光线，以及要出现的文字…';
+    : withImages ? '说明要怎样改这张图，例如换背景、改风格、加入某个物体…' : '描述画面主体、构图、风格和光线…';
 
   function generate() {
     if (missing || sending) return;
@@ -216,8 +138,7 @@ export function Composer({ kind }: { kind: Kind }) {
       provider: draft.provider,
       ...(video ? { kind, durationSec } : {
         allowFallback,
-        mode: draft.provider === 'auto' ? undefined : draft.mode?.trim() || undefined,
-        reasoning: draft.provider === 'auto' ? undefined : draft.reasoning,
+        mode, reasoning,
       }),
       aspectRatio,
       references: video || withImages ? references.map((r) => r.id) : [],
@@ -243,7 +164,7 @@ export function Composer({ kind }: { kind: Kind }) {
             <Button icon="star" look="plain" disabled={badRatio || !draft.prompt.trim()} onClick={() => app.run('save_prompt', { kind, text: draft.prompt.trim(), aspectRatio }, '提示词已收藏')}>收藏</Button>
             <Button look="plain" disabled={!draft.prompt && !references.length} onClick={() => setDraft({ prompt: '', references: [] })}>清空</Button>
           </div>
-          <textarea id="wib-prompt" rows={5} maxLength={8000} value={draft.prompt} placeholder={placeholder}
+          <textarea id="wib-prompt" rows={4} maxLength={8000} value={draft.prompt} placeholder={placeholder}
             onInput={(e) => setDraft({ prompt: e.currentTarget.value })}
             onKeyDown={(e) => {
               if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey) || e.isComposing) return;
@@ -253,8 +174,11 @@ export function Composer({ kind }: { kind: Kind }) {
         </div>
         {(withImages || video) && <References kind={kind} images={references} most={video ? limits.references : undefined} />}
         <div class="field">
-          <label for="wib-provider">渠道</label>
-          <select id="wib-provider" value={draft.provider} disabled={!enabled.length} onChange={(e) => setDraft({ provider: e.currentTarget.value as ChannelChoice, mode: undefined, reasoning: undefined })}>
+          <div class="field-head">
+            <label for="wib-provider">渠道</label>
+            <Button icon="settings" look="plain" onClick={() => app.go('settings')}>管理渠道</Button>
+          </div>
+          <select id="wib-provider" value={draft.provider} disabled={!enabled.length} onChange={(e) => app.chooseChannel(kind, e.currentTarget.value as ChannelChoice)}>
             <option value="auto">{enabled.length ? `自动选择（${only ? `仅用 ${only.label}` : video ? `用 ${auto!.label}` : '按渠道设置'}）` : '没有启用的渠道'}</option>
             {unavailable && <option value={draft.provider} disabled>{selected?.label ?? '原渠道'}（已停用）</option>}
             {enabled.map((c) => {
@@ -269,8 +193,9 @@ export function Composer({ kind }: { kind: Kind }) {
             <Button icon="settings" onClick={() => app.go('settings')}>去设置</Button>
           </div>
         ) : unavailable ? <p class="note" data-warn role="status">该渠道已停用，请重新选择渠道。</p>
-          : plain ? <ChannelNote channel={plain} video={video} />
-            : <ModelPicker provider={draft.provider} mode={draft.mode} reasoning={draft.reasoning} />}
+          : channel?.login === 'logged_out' && <ChannelLogin channel={channel} />}
+        {!video && !unavailable && !plain && enabled.some((c) => hasModelPicker(c.id)) &&
+          <ModelPicker provider={draft.provider} mode={mode} reasoning={reasoning} />}
         <Ratio value={aspectRatio} ofVideo={ofVideo} onChange={setRatio} />
         {video && (
           <div class="field">

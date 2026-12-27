@@ -682,3 +682,60 @@ test('setup: a git installation looks at the branch that it follows', (t) => {
   assert.equal(done.status, 0, done.stdout + done.stderr);
   assert.equal(notes(home).run.version, '0.6.0');
 });
+
+test('setup: one-click install detects ChatGPT, Antigravity and Kimi Code, then repairs and removes just our entries', (t) => {
+  const { home, root, run, mockBuild } = fixture(t, true);
+  mockBuild('ok');
+  const toml = path.join(home, '.codex', 'config.toml');
+  const agy = path.join(home, '.gemini', 'config', 'mcp_config.json');
+  const kimi = path.join(home, '.kimi-code', 'mcp.json');
+  const server = path.join(root, 'dist', 'mcp-server.js');
+  const skills = [toml, agy, kimi].map((f) => path.join(path.dirname(f), 'skills', 'web-image-bridge', 'SKILL.md'));
+  const before = { mcpServers: { unrelated: { command: 'test' } }, theme: 'dark' };
+  const read = (file) => fs.readFileSync(file, 'utf-8');
+  seed(toml, '');
+  seed(agy, JSON.stringify(before));
+  seed(kimi, JSON.stringify(before));
+  for (const result of [run('install', '--login', 'none', '--no-shortcut'), run('connect', '--connect', 'chatgpt,codex,antigravity,kimi-code,kimi')]) {
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    for (const name of ['ChatGPT', 'Antigravity', 'Kimi Code']) assert.equal(result.stdout.split('已接入 ' + name).length, 2);
+  }
+  for (const file of skills) assert.equal(read(file), read(path.join(root, 'templates', 'SKILL.md')));
+  assert.equal(read(toml).split('[mcp_servers.web-image-bridge]').length, 2);
+  assert.ok(read(toml).includes('args = [' + JSON.stringify(server) + ']'));
+  assert.match(read(toml), /tool_timeout_sec = 600/);
+  assert.equal(read(toml + '.wib-backup'), '');
+  for (const [file, timeout] of [[agy, { timeoutSeconds: 600 }], [kimi, { toolTimeoutMs: 600000 }]]) {
+    const entry = JSON.parse(read(file)).mcpServers['web-image-bridge'];
+    assert.deepEqual(entry, { command: process.execPath, args: [server], ...timeout });
+    assert.equal(read(file + '.wib-backup'), JSON.stringify(before));
+  }
+  const removed = run('uninstall', '--yes');
+  assert.equal(removed.status, 0, removed.stdout + removed.stderr);
+  assert.equal(read(toml), '');
+  for (const f of [agy, kimi]) assert.deepEqual(JSON.parse(read(f)), before);
+  for (const f of [toml, agy, kimi, ...skills]) assert.equal(fs.existsSync(f + '.wib-backup'), false);
+  for (const f of skills) assert.equal(fs.existsSync(f), false);
+});
+
+test('setup: custom homes, legacy Antigravity and invalid Kimi configs stay isolated', (t) => {
+  const { home, env, run } = fixture(t);
+  env.KIMI_CODE_HOME = path.join(home, 'personal kimi');
+  env.CODEX_HOME = path.join(home, 'personal codex');
+  const agy = path.join(home, '.gemini', 'antigravity', 'mcp_config.json');
+  const kimi = path.join(env.KIMI_CODE_HOME, 'mcp.json');
+  seed(agy, '{}');
+  seed(kimi, '{invalid');
+  fs.mkdirSync(env.CODEX_HOME);
+  const result = run('connect', '--connect', 'kimi-code,chatgpt,antigravity');
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /Kimi Code 失败/);
+  assert.match(result.stdout, /已接入 ChatGPT/);
+  assert.match(result.stdout, /已接入 Antigravity/);
+  assert.equal(fs.readFileSync(kimi, 'utf-8'), '{invalid');
+  assert.equal(fs.existsSync(path.join(home, '.kimi-code')), false);
+  assert.equal(fs.existsSync(path.join(home, '.codex')), false);
+  assert.equal(fs.existsSync(path.join(env.CODEX_HOME, 'config.toml')), true);
+  assert.equal(fs.existsSync(path.join(home, '.gemini', 'config')), false);
+  assert.ok(JSON.parse(fs.readFileSync(agy, 'utf-8')).mcpServers['web-image-bridge']);
+});

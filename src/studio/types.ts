@@ -1,5 +1,5 @@
 /** Data and operations shared by the studio service and its pages. No Node runtime dependencies. */
-import type { LoginState, MediaKind, ProviderName } from '../providers/types.js';
+import type { ImageModels, LoginState, MediaKind, ProviderName } from '../providers/types.js';
 
 export type Channel = ProviderName;
 export type ChannelChoice = 'auto' | Channel;
@@ -84,6 +84,7 @@ export interface GenerateRequest {
   provider?: ChannelChoice;
   allowFallback?: boolean;
   aspectRatio?: string;
+  /** Omit for the channel default. An empty string explicitly follows the web picker. */
   mode?: string;
   reasoning?: Reasoning;
   /** Without effect: pages up to 0.5.3 send it. */
@@ -150,6 +151,8 @@ export interface ChannelView {
 }
 
 export interface StudioSettings {
+  /** Absent on older services. */
+  imageModels?: ImageModels;
   /** For pictures. */
   preferredProvider: ChannelChoice;
   /** For videos. Services up to 0.11.0 do not have it. */
@@ -168,6 +171,8 @@ export interface StudioSettings {
 }
 
 export interface SettingsPatch {
+  /** Only changed channels. null restores the website's selection. */
+  imageModels?: Partial<Record<Channel, string | null>>;
   preferredProvider?: ChannelChoice;
   preferredVideoProvider?: ChannelChoice;
   allowFallback?: boolean;

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -58,8 +59,57 @@ test('backup failure leaves the config intact and no temporary files behind', ()
   assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith('.tmp')), []);
 });
 
+test('ChatGPT: managed TOML, paths with spaces, a moved installation and damaged markers', () => {
+  const f = file('config.toml');
+  c.codexConnect(f, process.execPath, 'old.js');
+  assert.ok(c.codexConnected(f));
+  const initial = read(f);
+  const moved = path.join(dir, 'test folder', 'server.js');
+  c.codexConnect(f, process.execPath, moved);
+  assert.equal(read(f + '.wib-backup'), initial);
+  assert.ok(read(f).includes(JSON.stringify(moved)));
+  for (const bad of [initial.replace('600', '601'), initial.replace('# <<<', '# lost'), initial + initial]) {
+    fs.writeFileSync(f, bad, 'utf-8');
+    assert.throws(() => c.codexConnect(f, 'node', 's'), /没有改动/);
+    assert.throws(() => c.codexDisconnect(f), /没有改动/);
+    assert.equal(read(f), bad);
+  }
+  const rewritten = initial.replace(/^#.*\n/gm, '').replace('mcp_servers.web-image-bridge', 'mcp_servers."web-image-bridge"');
+  fs.writeFileSync(f, rewritten, 'utf-8');
+  assert.throws(() => c.codexDisconnect(f), /没有安装标记/);
+  assert.equal(read(f), rewritten);
+  assert.equal(read(f + '.wib-backup'), initial);
+});
+
+test('ChatGPT: real Codex reads the isolated registration, preserves other settings and refuses collisions', (t) => {
+  const home = fs.mkdtempSync(path.join(dir, 'local codex '));
+  const f = path.join(home, 'config.toml');
+  const env = { ...process.env, CODEX_HOME: home, HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, WIB_DESKTOP: home };
+  const cli = (command) => spawnSync(command, { cwd: home, env, shell: true, windowsHide: true, encoding: 'utf-8', timeout: 15000 });
+  if (cli('codex --version').status !== 0) return t.skip('no Codex CLI');
+  const original = '# keep\r\n[mcp_servers.other]\r\ncommand = "node"\r\n';
+  const server = path.join(home, 'test app', 'mcp-server.js');
+  fs.writeFileSync(f, original, 'utf-8');
+  c.codexConnect(f, process.execPath, server);
+  c.codexConnect(f, process.execPath, server);
+  assert.equal(read(f + '.wib-backup'), original);
+  const result = cli('codex mcp get web-image-bridge --json');
+  assert.equal(result.status, 0, result.stderr);
+  const config = JSON.parse(result.stdout.replace(/^\uFEFF/, ''));
+  assert.deepEqual(config.transport.args, [server]);
+  assert.equal(config.tool_timeout_sec, 600);
+  assert.ok(c.codexDisconnect(f));
+  assert.equal(read(f), original);
+  for (const text of ['bad = [', '[mcp_servers.web-image-bridge]\nurl = "https://example.invalid"\n']) {
+    fs.writeFileSync(f, text, 'utf-8');
+    assert.throws(() => c.codexConnect(f, process.execPath, server), /没有改动/);
+    assert.equal(read(f), text);
+  }
+});
+
 test('a config we cannot understand is never changed', () => {
-  const badEntries = [null, 0, 'manual', [], {}, { command: 'x', args: 1 }, { command: 'x', type: 'http' }, { command: 'x', url: 'manual' }]
+  const badEntries = [null, 0, 'manual', [], {}, { command: 'x', args: 1 }, { command: 'x', type: 'http' }, { command: 'x', url: 'manual' },
+    { command: 'x', serverUrl: 'manual' }, { command: 'x', transport: 'sse' }]
     .map((v) => JSON.stringify({ mcpServers: { [c.SERVER_NAME]: v } }));
   for (const text of ['{ broken', '[]', '{"mcpServers": []}', ...badEntries]) {
     const f = file('bad.json', text);

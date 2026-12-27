@@ -28,6 +28,8 @@ export interface Draft {
   aspectRatio?: string;
   mode?: string;
   reasoning?: GenerateRequest['reasoning'];
+  /** Temporary overrides for the other channels of this picture draft. */
+  choices?: Partial<Record<Channel, Pick<Draft, 'mode' | 'reasoning'>>>;
   /** Of a video. */
   durationSec?: number;
   references: ImageView[];
@@ -204,6 +206,7 @@ export function useStudio(host: Host) {
   lastTab = tab;
   const [values] = useState(() => ({
     drafts: { image: changing(readDraft('image')), video: changing(readDraft('video')) },
+    models: changing<Partial<Record<Channel, string[]>>>({}),
     toasts: changing<Toast[]>([]),
     question: changing<Question | null>(null),
   }));
@@ -261,6 +264,10 @@ export function useStudio(host: Host) {
     async function run<K extends OpName>(op: K, params: Ops[K][0], done?: string): Promise<Ops[K][1] | undefined> {
       try {
         const result = await host.call(op, params);
+        if ((op === 'login' || op === 'logout') && 'provider' in params && params.provider && params.provider !== 'auto') {
+          const provider = params.provider;
+          values.models.set((old) => ({ ...old, [provider]: undefined }));
+        }
         if (done) toast(done);
         wake();
         return result;
@@ -276,6 +283,15 @@ export function useStudio(host: Host) {
       } }));
     });
     const setDraft = (kind: Kind, patch: Partial<Draft>) => values.drafts[kind].set((d) => ({ ...d, ...patch }));
+    function chooseChannel(kind: Kind, provider: ChannelChoice, mode?: string) {
+      if (kind === 'video') return setDraft(kind, { provider });
+      values.drafts.image.set((d) => {
+        const choices = { ...d.choices };
+        if (d.provider !== 'auto') choices[d.provider] = { mode: d.mode, reasoning: d.reasoning };
+        const saved = provider !== 'auto' && !mode ? choices[provider] : undefined;
+        return { ...d, provider, choices, mode: mode ?? saved?.mode, reasoning: saved?.reasoning };
+      });
+    }
     const show = (kind: Kind, next: Shown) => setShown((all) => ({ ...all, [kind]: next }));
     const eachShown = (change: (s: Shown) => Shown) => setShown((all) => ({ image: change(all.image), video: change(all.video) }));
     function setReferences(kind: Kind, images: ImageView[]) {
@@ -305,7 +321,7 @@ export function useStudio(host: Host) {
       return results.flatMap((r) => (r.status === 'fulfilled' ? r.value : []));
     }
     return {
-      toast, closeToast, fail, run, ask, setDraft, addReferences, upload, show,
+      toast, closeToast, fail, run, ask, setDraft, chooseChannel, addReferences, upload, show,
       setPicking,
       dropReference: (kind: Kind, id: string) => values.drafts[kind].set((d) => ({ ...d, references: d.references.filter((r) => r.id !== id) })),
       go: setTab,

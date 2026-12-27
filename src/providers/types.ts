@@ -4,6 +4,11 @@ export const PROVIDERS = ['gemini', 'chatgpt', 'muse'] as const;
 export type ProviderName = typeof PROVIDERS[number];
 export const PROVIDER_LABEL: Record<ProviderName, string> = { chatgpt: 'ChatGPT', gemini: 'Gemini', muse: 'Muse' };
 
+/** Only these picture channels expose a web picker. Names come from the account's menu. */
+export const MODEL_PROVIDERS = ['chatgpt', 'gemini'] as const satisfies readonly ProviderName[];
+export const hasModelPicker = (p: ProviderName) => MODEL_PROVIDERS.some((id) => id === p);
+export type ImageModels = Partial<Record<ProviderName, string>>;
+
 export type MediaKind = 'image' | 'video';
 export const ASPECT_RATIO = /^[1-9]\d?:[1-9]\d?$/;
 export const MAX_REFERENCES = 10;

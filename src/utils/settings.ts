@@ -4,7 +4,7 @@
  */
 import os from 'node:os';
 import path from 'node:path';
-import { isProviderName, PROVIDERS, type MediaKind, type ProviderName } from '../providers/types.js';
+import { isProviderName, MODEL_PROVIDERS, PROVIDERS, type ImageModels, type MediaKind, type ProviderName } from '../providers/types.js';
 import { withFileLock } from './file-lock.js';
 import { InvalidInputError } from './input.js';
 import { readJson, writeJsonAtomic } from './json.js';
@@ -15,6 +15,8 @@ export interface Settings {
   preferredProvider?: ProviderName;
   /** Platform for the videos that name none. */
   preferredVideoProvider?: ProviderName;
+  /** Absent for a channel that follows its web page. */
+  imageModels?: ImageModels;
   /** In a chat the assistant expands short prompts before it calls the tool (promptRule). undefined = never chosen. */
   promptPolish?: boolean;
   /** Platforms that make no pictures, not even as the backup or when they are named. */
@@ -41,7 +43,13 @@ function knownSettings(v: Record<string, unknown>): Settings {
   const disabledProviders = listed(v.disabledProviders);
   const disabledVideoProviders = listed(v.disabledVideoProviders);
   const { timeoutMs } = v;
+  const imageModels: ImageModels = {};
+  for (const id of MODEL_PROVIDERS) {
+    const mode = (v.imageModels as Record<string, unknown> | undefined)?.[id];
+    if (typeof mode === 'string' && mode.trim() && mode.trim().length <= 40) imageModels[id] = mode.trim();
+  }
   return {
+    ...(Object.keys(imageModels).length ? { imageModels } : {}),
     ...(isPlatform(v.preferredProvider) ? { preferredProvider: v.preferredProvider } : {}),
     ...(isPlatform(v.preferredVideoProvider) ? { preferredVideoProvider: v.preferredVideoProvider } : {}),
     ...(typeof v.promptPolish === 'boolean' ? { promptPolish: v.promptPolish } : {}),

@@ -288,7 +288,10 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
     for (const [provider, count] of [['gemini', 4], ['chatgpt', 2]]) {
       const models = await studio('query', 'list_models', { provider });
       assert.deepEqual(models, provider === 'gemini' ? ['自动', 'Neon'] : ['Test Plus', 'Test']);
-      const jobs = await studio('update', 'generate', { prompt: 'parallel fixture', provider, count, allowFallback: false, mode: models[1], reasoning: 'high' });
+      const saved = await studio('update', 'save_settings', { imageModels: { [provider]: models[1] } });
+      assert.equal(saved.imageModels[provider], models[1]);
+      // The service should apply each saved model even if the client sends only a reasoning level.
+      const jobs = await studio('update', 'generate', { prompt: 'parallel fixture', provider, count, allowFallback: false, reasoning: 'high' });
       const batchId = jobs[0].batchId;
       assert.ok(batchId);
       const refused = await client.callTool({ name: 'update_web_image_studio', arguments: { op: 'logout', params: { provider } } });
@@ -325,6 +328,8 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
     const invalid = await finished({ mode: 'Locked', prompt: 'wrong model' });
     assert.equal(invalid.error?.code, 'INVALID_INPUT', 'an unavailable request must stop before submitting a prompt');
     assert.doesNotMatch(invalid.error.reason, /debug artifacts/);
+    const reset = await studio('update', 'save_settings', { imageModels: { gemini: null, chatgpt: null } });
+    assert.deepEqual(reset.imageModels, {});
 
     // A page that loads slowly is not a missing model: open it again, and say so when that does not help.
     loading.push('no picker', 'first click lost');

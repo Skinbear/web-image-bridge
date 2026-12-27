@@ -11,6 +11,7 @@ import { describeError } from '../src/errors.js';
 import { selectorsFor } from '../src/providers/config.js';
 import type { RoutedResult, RouteRequest } from '../src/providers/router.js';
 import type { ProviderName, RunHooks } from '../src/providers/types.js';
+import { modelForAttempt } from '../src/runner.js';
 import { JobQueue, type JobDeps } from '../src/studio/jobs.js';
 import { Library, recordGenerated } from '../src/studio/library.js';
 import { Previews } from '../src/studio/previews.js';
@@ -577,6 +578,37 @@ test('updates: the setup script reports, the studio shows it', async () => {
   // The computer was switched off in the middle of it.
   fs.writeFileSync(file, JSON.stringify({ run: { pid: 2 ** 22 + 1, status: 'running', at: Date.now(), step: 'x' } }), 'utf-8');
   assert.match(updates.view().failed!, /中途停止/);
+});
+
+test('picture models are independent defaults, including auto routing and fallback', async () => {
+  const studio = new Studio(() => '', newDir());
+  try {
+    await Promise.all([
+      studio.call('save_settings', { imageModels: { chatgpt: ' Model C ' } }),
+      studio.call('save_settings', { imageModels: { gemini: 'Model G' } }),
+    ]);
+    const saved = readSettings();
+    assert.deepEqual(saved.imageModels, { chatgpt: 'Model C', gemini: 'Model G' });
+    assert.deepEqual(((await studio.call('state')) as StudioState).settings.imageModels, saved.imageModels);
+    const base = { prompt: 'fixture' };
+    const custom = { ...base, mode: 'One shot', reasoning: 'high' };
+    assert.equal(modelForAttempt('chatgpt', 'chatgpt', base, saved).mode, 'Model C');
+    assert.equal(modelForAttempt('chatgpt', 'chatgpt', custom, saved).mode, 'One shot');
+    assert.equal(modelForAttempt('gemini', 'gemini', { ...base, mode: '' }, saved).mode, undefined);
+    assert.deepEqual(modelForAttempt('gemini', 'chatgpt', custom, saved), { mode: 'Model G', reasoning: undefined });
+    assert.equal(modelForAttempt('muse', 'chatgpt', custom, saved).mode, undefined);
+    assert.equal(modelForAttempt('gemini', 'gemini', { ...base, kind: 'video' }, saved).mode, undefined);
+    await studio.call('save_settings', { imageModels: { chatgpt: null } });
+    for (const imageModels of [{ muse: 'No' }, { unknown: 'No' }, { gemini: ' ' }, { gemini: 'a'.repeat(41) }]) {
+      await assert.rejects(studio.call('save_settings', { imageModels }));
+    }
+    assert.deepEqual(readSettings().imageModels, { gemini: 'Model G' });
+    await studio.call('save_settings', { imageModels: { gemini: null } });
+    assert.equal(readSettings().imageModels, undefined);
+  } finally {
+    studio.stop();
+    await saveSettings({ imageModels: undefined });
+  }
 });
 
 test('simultaneous studio changes merge switches against the latest settings', async () => {

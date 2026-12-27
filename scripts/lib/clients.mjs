@@ -2,6 +2,8 @@
  * Mount / unmount the MCP server in AI clients. Only our own entry is ever touched, the file is
  * backed up first, and a file we do not understand is left alone (an Error tells the user why).
  */
+import { spawnSync } from 'node:child_process';
+import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -69,7 +71,8 @@ function parseConfig(file, text) {
   const plain = (v) => v && typeof v === 'object' && !Array.isArray(v);
   const entry = cfg?.mcpServers?.[SERVER_NAME];
   const local = plain(entry) && typeof entry.command === 'string' && (entry.args === undefined || Array.isArray(entry.args)) &&
-    entry.url === undefined && (entry.type === undefined || entry.type === 'stdio');
+    entry.url === undefined && entry.serverUrl === undefined && entry.httpUrl === undefined && entry.sseUrl === undefined &&
+    (entry.transport === undefined || entry.transport === 'stdio') && (entry.type === undefined || entry.type === 'stdio');
   if (!plain(cfg) || (cfg.mcpServers !== undefined && !plain(cfg.mcpServers)) || (entry !== undefined && !local)) {
     throw new Error(`${file} 的结构和预期不同，没有改动它`);
   }
@@ -86,14 +89,15 @@ export function jsonConnected(file) {
   }
 }
 
-export function jsonConnect(file, node, server, { existingOnly = false } = {}) {
+export function jsonConnect(file, node, server, { existingOnly = false, defaults = {} } = {}) {
   const text = readText(file);
   const cfg = parseConfig(file, text);
   const current = cfg.mcpServers?.[SERVER_NAME];
   if (!current && existingOnly) return false;
-  if (current?.command === node && Array.isArray(current.args) && current.args.length === 1 && current.args[0] === server) return true;
+  if (current?.command === node && Array.isArray(current.args) && current.args.length === 1 &&
+      current.args[0] === server && Object.keys(defaults).every((k) => Object.hasOwn(current, k))) return true;
   // Keep settings (env ...) the user added to our entry.
-  const entry = { ...current, ...jsonEntry(node, server) };
+  const entry = { ...defaults, ...current, ...jsonEntry(node, server) };
   writeText(file, text, JSON.stringify({ ...cfg, mcpServers: { ...cfg.mcpServers, [SERVER_NAME]: entry } }, null, 2) + '\n');
   return true;
 }
@@ -196,6 +200,104 @@ export function dshDisconnect(file) {
   const eol = old.includes('\r\n') ? '\r\n' : '\n';
   // An empty YAML document is null. The harness expects an array even after the last removal.
   writeText(file, old, patchLines(rest).length ? rest : withNewline(rest, eol) + '[]' + eol);
+  removeBackup(file);
+  return true;
+}
+
+// ----- ChatGPT desktop and Codex: TOML shared with the CLI and IDE -----
+
+/** Keep all other bytes, including comments and key order. Paths are TOML basic strings. */
+function codexBlock(node, server) {
+  return [
+    BEGIN, '[mcp_servers.web-image-bridge]', `command = ${JSON.stringify(node)}`,
+    `args = [${JSON.stringify(server)}]`, 'startup_timeout_sec = 30', 'tool_timeout_sec = 600', END, '',
+  ].join('\n');
+}
+
+function codexParts(file, text) {
+  const start = text.indexOf(BEGIN);
+  const end = text.indexOf(END);
+  if (start < 0 && end < 0) return null;
+  const block = text.slice(start, end + END.length).replaceAll('\r\n', '\n');
+  const after = text.slice(end + END.length);
+  const lines = block.split('\n');
+  try {
+    const node = JSON.parse(lines[2].slice('command = '.length));
+    const [server] = JSON.parse(lines[3].slice('args = '.length));
+    if (start >= 0 && start === text.lastIndexOf(BEGIN) && end === text.lastIndexOf(END) &&
+        (!start || text[start - 1] === '\n') && (!after || /^\r?\n/.test(after)) &&
+        typeof node === 'string' && typeof server === 'string' && block === codexBlock(node, server).trimEnd()) {
+      return { before: text.slice(0, start), after: after.replace(/^\r?\n/, ''), node, server };
+    }
+  } catch { /* Damaged markers or a manually edited entry. */ }
+  throw new Error(`${file} 里的 web-image-bridge 配置已被修改，没有改动它`);
+}
+
+export function codexConnected(file) {
+  try {
+    return !!codexParts(file, readText(file) ?? '');
+  } catch {
+    return false;
+  }
+}
+
+/** The desktop app ships a TOML parser in its CLI. Check a private copy before changing the real file.
+ * Never run 'mcp add/remove' on the user's config: those commands can rewrite unrelated tables.
+ */
+function checkCodex(file, text, node, server, program) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-toml-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'config.toml'), text, { encoding: 'utf-8', mode: 0o600 });
+    const args = ['mcp', 'get', SERVER_NAME, '--json'];
+    const opts = { cwd: dir, windowsHide: true, encoding: 'utf-8', timeout: 15000,
+      env: { ...process.env, CODEX_HOME: dir }, stdio: ['ignore', 'pipe', 'ignore'] };
+    // npm's Windows shim is a .cmd file. All shell arguments here are constants.
+    const result = program ? spawnSync(program, args, opts)
+      : spawnSync('codex mcp get web-image-bridge --json', { ...opts, shell: true });
+    if (result.status === 0) {
+      const entry = JSON.parse(result.stdout.replace(/^\uFEFF/, '')).transport;
+      if (entry?.type === 'stdio' && entry.command === node && entry.args?.length === 1 && entry.args[0] === server) return;
+    }
+    throw new Error();
+  } catch {
+    throw new Error(`无法用 Codex 验证 ${file}，没有改动它。请检查 TOML 和同名配置，并确认 ChatGPT 桌面版或 Codex CLI 可用。`);
+  } finally {
+    // Only the private directory returned by mkdtempSync; the CLI creates its own tmp subdirectory.
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+export function codexConnect(file, node, server, program) {
+  const old = readText(file);
+  const text = old ?? '';
+  const managed = codexParts(file, text);
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const before = managed?.before ?? withNewline(text, eol);
+  const after = managed?.after ?? '';
+  const next = before + codexBlock(node, server).replaceAll('\n', eol) + after;
+  if ((before + after).trim()) checkCodex(file, next, node, server, program);
+  writeText(file, old, next);
+}
+
+export function codexDisconnect(file, program) {
+  const text = readText(file);
+  const managed = codexParts(file, text ?? '');
+  if (!managed) {
+    // A client may have rewritten the TOML without our comments. Keep the backup in that case.
+    if (patchLines(text ?? '').some((line) => /(?:^\s*|\bmcp_servers['"]?\s*\.\s*)['"]?web-image-bridge['"]?\s*(?:\]|\.|=)/.test(line))) {
+      throw new Error(`${file} 里的 web-image-bridge 没有安装标记，请手动移除`);
+    }
+    return removeBackup(file);
+  }
+  const { before, after, node, server } = managed;
+  const rest = before + after;
+  if (rest.trim()) {
+    checkCodex(file, text, node, server, program);
+    // The app may have added fields underneath our table. Don't move them to someone else's.
+    const next = patchLines(after)[0];
+    if (next && !next.trimStart().startsWith('[')) throw new Error(`${file} 的 web-image-bridge 表有其他设置，请手动移除`);
+  }
+  writeText(file, text, rest);
   removeBackup(file);
   return true;
 }

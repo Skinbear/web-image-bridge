@@ -37,6 +37,8 @@ function Studio({ host }: { host: Host }) {
   const app = useStudio(host);
   const { state, tab, go } = app;
   const channels = state?.channels.filter((c) => KINDS.some((kind) => isUsable(c, kind))) ?? [];
+  const statuses = channels.map((c) => ({ label: c.label, ...channelStatus(c, c.on.image ? 'image' : 'video') }));
+  const ready = statuses.filter((s) => s.tone === 'ok').length;
   const Page = PAGES[tab];
   return (
     <HostContext.Provider value={host}><AppContext.Provider value={app}>
@@ -47,11 +49,11 @@ function Studio({ host }: { host: Host }) {
             {TABS.map(([t, label, icon]) => <button type="button" key={t} aria-label={label} aria-current={t === tab ? 'page' : undefined} onClick={() => go(t)}><Icon name={icon} />{label}</button>)}
           </nav>
           {state && (
-            <button type="button" class="channels-now" title="渠道状态" onClick={() => go('settings')}>
-              {channels.length ? channels.map((c) => {
-                const s = channelStatus(c, c.on.image ? 'image' : 'video');
-                return <span key={c.id} class="status" data-tone={s.tone} data-busy={!!c.busy || undefined}>{c.label}<small>{s.text}</small></span>;
-              }) : <span class="status" data-tone="idle">没有启用的渠道</span>}
+            <button type="button" class="channels-now" title={statuses.map((s) => `${s.label} · ${s.text}`).join('\n') || '渠道状态'} onClick={() => go('settings')}>
+              <span class="status" data-tone={!statuses.length ? 'idle' : ready === statuses.length ? 'ok' : 'warn'} data-busy={channels.some((c) => c.busy) || undefined}>
+                {statuses.length ? `可用渠道 ${ready} / ${statuses.length}` : '管理渠道'}
+              </span>
+              <Icon name="right" size={14} />
             </button>
           )}
         </header>

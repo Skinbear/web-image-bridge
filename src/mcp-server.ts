@@ -379,7 +379,7 @@ server.registerTool(
       '工作台的 generate 接受 count (1–4)、mode (网页模型名称)、reasoning (low/medium/high，ChatGPT 另有 instant/max)；kind="video" 时生成视频，provider 可选 "auto"|"muse"|"gemini"，可加 durationSec (4–30，只有 Muse 能指定)。' +
       '仅在用户明确要求退出指定渠道时，使用 op="logout" 和 params {provider: "chatgpt"|"gemini"|"muse"} 退出该渠道专用浏览器中的账号，其他渠道不受影响。' +
       '常用：op="update_images" params {ids, favorite?, addTags?, tags?, name?}；op="delete_images" params {ids, keepFiles?}（文件移到回收站，先征得用户同意）；' +
-      'op="save_prompt" params {text, title?, kind?: "video"}；op="save_settings" params {preferredProvider?, preferredVideoProvider?, allowFallback?, promptPolish?, outputDir?}（前两项是图片和视频的默认渠道，"auto" 恢复自动）；op="open" params {target: "studio"|"folder"|"image"|"player", id?}；op="update" 把本程序更新到新版本（只在用户要求更新时使用，完成后提醒用户重启客户端）。\n' +
+      'op="save_prompt" params {text, title?, kind?: "video"}；op="save_settings" params {preferredProvider?, preferredVideoProvider?, imageModels?, allowFallback?, promptPolish?, outputDir?}（前两项是图片和视频的默认渠道，"auto" 恢复自动。imageModels 按渠道设置生图模型，如 {gemini: "Neon"}，值为 null 时跟随网页）；op="open" params {target: "studio"|"folder"|"image"|"player", id?}；op="update" 把本程序更新到新版本（只在用户要求更新时使用，完成后提醒用户重启客户端）。\n' +
       "Change the user's local image studio. Use generate_web_image to draw in chat. Only sign out of a channel on explicit request.",
     inputSchema: { op: z.enum(WRITE_OPS), params },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },

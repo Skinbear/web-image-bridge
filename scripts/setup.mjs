@@ -3,7 +3,7 @@
  * 一键部署菜单 / setup menu. Uses Node built-ins only: it runs before `npm install`.
  *
  *   node scripts/setup.mjs                 menu
- *   node scripts/setup.mjs install [--login chatgpt|gemini|muse|all|none] [--polish on|off] [--connect claude,claude-code,dsh|none] [--no-shortcut]
+ *   node scripts/setup.mjs install [--login chatgpt|gemini|muse|all|none] [--polish on|off] [--connect claude,claude-code,dsh,chatgpt,antigravity,kimi-code|none] [--no-shortcut]
  *   node scripts/setup.mjs uninstall [--yes] [--keep-data]
  *   node scripts/setup.mjs studio | login | polish | connect | generate | video | status | check-update | update
  *
@@ -171,7 +171,7 @@ const cliJson = (args) => {
 const shell = (command, env = {}) => spawnSync(command, {
   cwd: ROOT, shell: true, windowsHide, stdio: ['ignore', 'inherit', 'inherit'], env: { ...process.env, ...env },
 }).status === 0;
-const hasCommand = (name) => spawnSync(WIN ? `where ${name}` : `command -v ${name}`, { shell: true, stdio: 'ignore' }).status === 0;
+const hasCommand = (name) => spawnSync(WIN ? `where ${name}` : `command -v ${name}`, { shell: true, windowsHide: true, stdio: 'ignore' }).status === 0;
 
 // ---------------------------------------------------------------------------
 // clients
@@ -268,7 +268,68 @@ function addDshPlugin() {
   return '左侧栏会出现「生图工作室」。';
 }
 
+// ChatGPT desktop includes Codex. The Windows Store build may not put the CLI on PATH.
+const localAppData = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
+const codexDir = process.env.CODEX_HOME || path.join(HOME, '.codex');
+const codexFile = path.join(codexDir, 'config.toml');
+const codexSkills = path.join(codexDir, 'skills');
+let bundled;
+function desktopCodex() {
+  if (bundled !== undefined) return bundled;
+  const app = apps.powershell('(Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation').out;
+  const exe = app && path.join(app, 'app', 'resources', 'codex.exe');
+  bundled = exe && fs.existsSync(exe) ? exe : null;
+  return bundled;
+}
+
+// Use current user-level paths. An older installation with only a legacy file keeps its existing target.
+const geminiDir = path.join(HOME, '.gemini');
+const agyDir = path.join(geminiDir, 'config');
+const oldAgy = path.join(geminiDir, 'antigravity');
+const agyConfig = !exists(agyDir, 'mcp_config.json') && exists(oldAgy, 'mcp_config.json') ? oldAgy : agyDir;
+const kimiDir = process.env.KIMI_CODE_HOME || path.join(HOME, '.kimi-code');
+const oldKimi = path.join(HOME, '.kimi');
+const kimiConfig = !process.env.KIMI_CODE_HOME && !exists(kimiDir) && exists(oldKimi, 'mcp.json') ? oldKimi : kimiDir;
+
+function jsonAgent(label, found, dir, name, defaults) {
+  const file = path.join(dir, name);
+  const skills = path.join(dir, 'skills');
+  return {
+    label, found, skills,
+    connected: () => clients.jsonConnected(file),
+    connect() {
+      clients.jsonConnect(file, process.execPath, SERVER, { defaults });
+      clients.installSkill(skills, SKILL);
+    },
+    disconnect() {
+      const removed = clients.jsonDisconnect(file);
+      return clients.removeSkill(skills) || removed;
+    },
+    after: `重新打开 ${label}`,
+  };
+}
+
 const CLIENTS = {
+  chatgpt: {
+    label: 'ChatGPT 桌面版 / Codex',
+    found: () => fs.existsSync(codexDir) || hasCommand('codex') || !!desktopCodex(),
+    skills: codexSkills,
+    connected: () => clients.codexConnected(codexFile),
+    connect() {
+      clients.codexConnect(codexFile, process.execPath, SERVER, desktopCodex());
+      clients.installSkill(codexSkills, SKILL);
+    },
+    disconnect() {
+      const removed = clients.codexDisconnect(codexFile, clients.codexConnected(codexFile) ? desktopCodex() : null);
+      return clients.removeSkill(codexSkills) || removed;
+    },
+    after: '重新打开 ChatGPT 桌面版或 Codex，并新建本地会话',
+  },
+  antigravity: jsonAgent('Antigravity', () => exists(agyDir) || exists(oldAgy) ||
+    exists(geminiDir, 'antigravity-cli') || exists(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe') ||
+    hasCommand('agy') || hasCommand('antigravity'), agyConfig, 'mcp_config.json', { timeoutSeconds: 600 }),
+  'kimi-code': jsonAgent('Kimi Code', () => exists(kimiConfig) || exists(localAppData, 'Programs', 'Kimi Code', 'Kimi Code.exe') ||
+    hasCommand('kimi'), kimiConfig, 'mcp.json', { toolTimeoutMs: 600000 }),
   claude: {
     label: 'Claude 桌面版',
     found: () => claudeFiles().length > 0,
@@ -290,6 +351,7 @@ const CLIENTS = {
   },
   'claude-code': {
     label: 'Claude Code（命令行）',
+    skills: CLAUDE_CODE_SKILLS,
     found: () => hasCommand('claude'),
     connected: () => clients.jsonConnected(CLAUDE_CODE_FILE),
     connect: () => {
@@ -314,6 +376,7 @@ const CLIENTS = {
   },
   dsh: {
     label: 'DeepSeek Harness',
+    skills: path.join(DSH_DIR, 'skills'),
     found: () => fs.existsSync(DSH_DIR) || !!findHarness(),
     connected: () => clients.dshConnected(DSH_FILE),
     noSidebar: () => dshProfiles().some((p) => pluginState(dshProfile(p), DSH_PLUGIN) !== 'ready'),
@@ -340,7 +403,8 @@ const CLIENTS = {
 
 function parseClients(value) {
   if (value === undefined) return undefined;
-  const ids = [...new Set(value.split(',').map((id) => id.trim()))];
+  const aliases = new Map([['codex', 'chatgpt'], ['kimi', 'kimi-code']]);
+  const ids = [...new Set(value.split(',').map((id) => aliases.get(id.trim()) ?? id.trim()))];
   if (ids.length === 1 && ids[0] === 'none') return [];
   if (ids.some((id) => !Object.hasOwn(CLIENTS, id))) {
     throw new Error(`--connect 只能是 ${Object.keys(CLIENTS).join('、')}（多个用逗号分隔）或 none`);
@@ -359,7 +423,7 @@ async function doConnect(ids, { ask = !ids } = {}) {
   ids ??= Object.keys(CLIENTS).filter((id) => CLIENTS[id].found());
   if (ask) step('接入 AI 客户端');
   if (!preset && !ids.length) {
-    warn('没有检测到 Claude 桌面版、Claude Code 或 DeepSeek Harness。不接入也可以直接用「生图工作室」。以后装了客户端，再运行一次安装就会接上。');
+    warn('没有检测到支持自动接入的 AI 客户端。不接入也可以直接用「生图工作室」。以后装了客户端，再运行一次安装就会接上。');
     if (ask) showManualConfig();
   }
   let complete = true;
@@ -587,7 +651,7 @@ async function doInstall(opt = {}) {
   }
   if (connected.length) await finishClients(connected);
   if (!loginOk || !complete || !settingsOk) return bad('程序已安装，部分步骤未完成。可以从菜单里单独重试，也可以再运行一次安装。');
-  say(`\n${green(bold('部署完成！'))} 在 Claude 等客户端里说「画一张……」，或双击桌面的「管理菜单」打开生图工作室。`);
+  say(`\n${green(bold('部署完成！'))} 在已接入的 Agent 里说「画一张……」，或双击桌面的「管理菜单」打开生图工作室。`);
   if (interactive && opt.login !== 'none') doStudio();
   return true;
 }
@@ -738,8 +802,8 @@ async function doUpdate(opt = {}) {
 
 /** The guide for the AI belongs to the version. Only where it was installed before. */
 function refreshSkills() {
-  for (const dir of [path.join(DSH_DIR, 'skills'), CLAUDE_CODE_SKILLS]) {
-    if (!exists(dir, clients.SERVER_NAME, 'SKILL.md')) continue;
+  for (const { skills: dir } of Object.values(CLIENTS)) {
+    if (!dir || !exists(dir, clients.SERVER_NAME, 'SKILL.md')) continue;
     try {
       clients.installSkill(dir, SKILL);
     } catch (e) {
@@ -894,7 +958,7 @@ async function menu() {
           ['video', '生成视频（Muse / Gemini）'],
           ['login', '登录账号（ChatGPT / Gemini / Muse）'],
           ['polish', '提示词润色 开 / 关'],
-          ['connect', '接入 AI 客户端（Claude / DeepSeek Harness 等）'],
+          ['connect', '接入 AI 客户端（ChatGPT / Antigravity / Kimi Code / Claude 等）'],
           ['status', '检查登录状态'],
           ['update', '更新到最新版'],
           ['install', '重新安装 / 修复'],

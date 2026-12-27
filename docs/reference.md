@@ -12,7 +12,7 @@
 | 视频工作台 | 选渠道，写提示词，也可以加图片或视频当参考，选比例、时长和数量。视频渠道有 Muse 和 Gemini。做好后直接播放，或者接着续写、修改 |
 | 素材库 | 所有生成和导入的图片、视频。可以搜索、打标签、收藏、批量管理，也可以直接拿来当参考 |
 | 收藏 | 查看收藏的图片和视频，编辑、复用收藏的提示词 |
-| 设置 | 登录或退出 ChatGPT / Gemini / Muse，分别启用生图渠道和视频渠道，选图片和视频各自的默认渠道，管理额度、自动切换、AI 对话润色、等待时间和保存位置，检查和安装新版本 |
+| 设置 | 在「渠道管理」里登录、开关图片和视频、选择各渠道的默认生图模型。在「生成设置」里选默认渠道、自动切换、AI 对话润色、等待时间和保存位置。也可以检查和安装新版本 |
 
 两个工作台各自保留提示词、参考文件和历史记录。在图片上点「用这张图生成视频」，就会带着它转到视频工作台。在提示词框里按 `Ctrl + Enter`（Mac 上按 `⌘ + Enter`）可开始生成。图片的自定义比例填两个 1～99 的整数，例如 `21:10`。
 
@@ -20,7 +20,11 @@
 
 多选参考文件时，工作台按点击顺序排列，方便在提示词里写「第一张」「第二张」。页面允许本地存储时，刷新后会恢复草稿并重新核对参考文件。原文件已移走或已从素材库移除时，请移除失效的参考或重新选择。
 
-选择具体渠道后，可分别设置**模型**和**推理强度**。点模型旁的刷新按钮可以读取当前账号的网页菜单。「跟随网页」会沿用当前网页选择。ChatGPT 的五档按网页滑块从左到右排列，Gemini 可选低、中、高。网页不支持所选项时，工作台会在提交前提示重选。自动切换渠道时，备用渠道沿用自己的网页设置。
+在**设置 → 渠道管理**里为 ChatGPT 和 Gemini 分别选一个默认生图模型，点击「保存设置」。点模型旁的刷新按钮可读取当前账号的网页菜单。「跟随网页」沿用网页当前选择。Muse 和视频渠道没有模型菜单。渠道超过 4 个时，可以按图片或视频筛选，在列表内滚动查看。
+
+工作室、AI 对话和命令行在没有指定模型时使用相应渠道的默认值。工作台里临时改选只影响当前草稿。自动换渠道时使用备用渠道自己的默认模型，推理强度跟随它的网页设置。
+
+选择具体生图渠道后，还可以设置**推理强度**。ChatGPT 的五档按网页滑块从左到右排列，Gemini 可选低、中、高。网页不支持所选项时，工作台会在提交前提示重选。
 
 **每个渠道使用自己的专用浏览器。** 登录资料分开保存，互相看不到：用 Google 账号登录 ChatGPT 不会登录 Gemini，两边也可以用不同的 Google 账号。一个渠道正在登录、退出或生成时，其他渠道照常使用。后台浏览器用到时才启动，空闲 5 分钟后自动关闭。空闲的 Edge 每个约占 180 MB 内存。
 
@@ -61,7 +65,7 @@
 - **图片和视频可以同时生成**，两样都用同一个渠道时也一样，互不等待。工作台同时最多做 4 张图片和 4 段视频。分开提交的视频会按顺序排队。
 - **视频不会自动换渠道。** 失败时会告诉你原因，要不要换另一个渠道重做由你决定。Gemini 的图片和视频共用账号的[用量额度](https://support.google.com/gemini/answer/16275805)，视频用得更多。
 - 想一直用同一个渠道做视频，在「设置」的「视频默认渠道」里选它，对工作台、AI 对话和命令行都有效。只想偶尔换一次，在工作台里选，或在命令行加 `-P gemini`。选了 Muse 但还没有登录它时，按「自动」处理。停用一个渠道后，它就不再是默认渠道。
-- Gemini 和 Muse 在「设置」的「生图渠道」和「视频渠道」里各有一个「启用」开关，登录共用。只想用来做视频，就在生图渠道里关掉它；不做视频，就在视频渠道里关掉它。
+- 在「设置 → 渠道管理」里，Gemini 和 Muse 各占一行，图片和视频共用登录。只想用某个渠道做视频，就关掉这一行的「图片」开关，保留「视频」并保存。
 - 每次生成都会在网页账号里留下一个单独的聊天。本工具不会删除你的聊天，不需要的可以在网页里自己删。
 - 渠道没有照做，比如拒绝或反问时，错误说明里会附上它的原话。Gemini 有时会回答「我是一个语言模型，帮不上忙」之类的话。内容没有问题时，过一会儿再试或换个说法，可能就会成功。在提示词里写时长不一定管用：实测要 4 秒，做出来是 10 秒。
 - 浏览器和 DeepSeek Harness 里的工作室可以直接播放视频。Claude 侧栏里只显示一张截图，点播放会用电脑上的播放器打开，也不能在那里上传视频。
@@ -82,7 +86,7 @@
 | 生成图片 / 生成视频 | 输入一句话直接生成。视频由 Muse 或 Gemini 生成 |
 | 登录账号 | 选择登录 ChatGPT、Gemini、Muse 或全部。选全部时，每个平台的窗口依次打开，直接关掉就是跳过。只选 ChatGPT 或 Gemini 时，以后画图优先用它 |
 | 提示词润色 | 开启或关闭，只对 AI 对话有效 |
-| 接入 AI 客户端 | 自动写入 Claude 桌面版、Claude Code、DeepSeek Harness 的配置（改动前会备份），并给 DeepSeek Harness 装上侧栏插件。插件被停用或安装目录移动过时会修好。客户端正在运行时，会问要不要现在重启 |
+| 接入 AI 客户端 | 检测 ChatGPT 桌面版（Codex）、Antigravity、Kimi Code、Claude 桌面版、Claude Code 和 DeepSeek Harness。接入前备份配置，同时安装或修复 DeepSeek Harness 侧栏插件。按提示重启客户端后生效 |
 | 检查登录状态 | 看各平台是否还登录着、有没有在额度冷却 |
 | 更新到最新版 | 下载最新代码并重新编译，保留登录和设置 |
 | 重新安装 / 修复 | 出问题时先试这个 |
@@ -92,11 +96,14 @@
 
 ```powershell
 .\install.bat install --login all --polish on --connect claude,dsh --no-shortcut
+.\install.bat connect --connect chatgpt,antigravity,kimi-code
 .\install.bat uninstall --yes
 .\install.bat uninstall --yes --keep-data
 ```
 
-`--login` 可选 `chatgpt`、`gemini`、`muse`、`all`、`none`。`--polish` 可选 `on`、`off`。`--connect` 可用逗号分隔 `claude`、`claude-code`、`dsh`，跳过接入时单独传 `none`。不写时会接入检测到的全部客户端，并开启润色。安装可以重复运行，已有的登录和设置不变。显式命令失败或指定客户端未找到时返回非零退出码。选了登录仍需手动操作浏览器。`uninstall` 默认全部清除，加 `--keep-data` 保留登录状态、设置和素材库记录，加 `--yes` 不再询问。
+- `--connect` 选择要接入的客户端，多个用逗号分隔。可选 `chatgpt`（也可写 `codex`）、`antigravity`、`kimi-code`（也可写 `kimi`）、`claude`、`claude-code`、`dsh`。一键安装时默认接入检测到的全部客户端，单独传 `none` 则跳过接入。
+- `--login` 选择网页生成账号，可选 `chatgpt`、`gemini`、`muse`、`all`、`none`。登录需要手动操作浏览器。`--polish` 可选 `on`、`off`，初次安装默认开启。
+- 可以重复安装，已有的登录和设置不变。显式命令失败或指定客户端未找到时返回非零退出码。`uninstall` 默认全部清除，加 `--keep-data` 保留登录状态、设置和素材库记录，加 `--yes` 不再询问。
 
 菜单直接改写已有配置文件前会在同目录保存 `.wib-backup`，配置相同时重复接入不会覆盖备份。卸载时会从当前配置中移除本工具，保留其他设置。断开成功后会清理对应的配置和 Skill 备份，移除空的 Skill 目录。配置无法解析时会保留原文件和备份并提示原因。
 
@@ -211,7 +218,15 @@ node dist\cli.js video -P gemini -p "让猫转过头来看镜头" -r D:\pics\cat
 
 ## 手动接入 MCP 客户端
 
-菜单会自动处理 Claude 桌面版、Claude Code 和 DeepSeek Harness。其他客户端（Cursor、Cherry Studio 等）把下面这段加进它的 MCP 配置，路径换成你的安装目录：
+安装菜单会为下列客户端写入本地 MCP 配置，并在对应目录的 `skills/web-image-bridge` 下安装使用说明。改完后重新打开客户端，新建会话。
+
+| 客户端 | 默认配置文件 | 说明 |
+|---|---|---|
+| [ChatGPT 桌面版 / Codex](https://developers.openai.com/codex/mcp/) | `~/.codex/config.toml` | 供支持 Codex 的本地会话使用。优先使用 `CODEX_HOME`。已有其他 TOML 配置时，安装程序会用桌面版附带的 Codex 或 PATH 中的 Codex CLI 校验临时副本。无法校验时保留原文件 |
+| [Antigravity](https://antigravity.google/docs/mcp/) | `~/.gemini/config/mcp_config.json` | 只有旧版配置时沿用 `~/.gemini/antigravity/mcp_config.json`。[Skill 目录说明](https://antigravity.google/docs/customization-discovery/) |
+| [Kimi Code](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/mcp) | `~/.kimi-code/mcp.json` | 优先使用 `KIMI_CODE_HOME`，只有旧版目录时沿用 `~/.kimi/mcp.json`。[Skill 目录说明](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/skills) |
+
+菜单也支持 Claude 桌面版、Claude Code 和 DeepSeek Harness。其他兼容 `mcpServers` 的客户端可以手动加入以下配置，把路径换成你的安装目录。
 
 ```json
 {
@@ -236,6 +251,8 @@ node dist\cli.js video -P gemini -p "让猫转过头来看镜头" -r D:\pics\cat
 | `check_web_image_auth` | `provider`：`chatgpt`、`gemini`、`muse`、`all` |
 | `query_web_image_studio` | 通过 `op`、`params` 读取工作室。用 `list_models` 和 `{provider}` 读取网页模型列表，`check_update` 检查新版本 |
 | `update_web_image_studio` | 通过 `op`、`params` 操作工作室。`generate` 支持 `count`、`mode` 和 `reasoning`，传 `kind: "video"` 时生成视频，可加 `durationSec`（只有 Muse 能指定时长）。`logout` 需要指定 `provider`，`update` 更新本程序 |
+
+保存单个渠道的默认生图模型时，用 `save_settings` 和 `params: {"imageModels":{"gemini":"Neon"}}`。模型名以 `list_models` 的结果为准。用 `{"imageModels":{"gemini":null}}` 恢复「跟随网页」，其他渠道保持原样。
 
 `generate_web_image` 接受最多 8000 个字符的非空提示词和最多 10 张参考图。路径请用绝对路径。`timeout_ms` 范围为 30000～900000。结果包含文件路径、实际使用的平台、耗时和图片尺寸。默认只返回 JSON，`return_preview: true` 时会尝试附带第一张图的 JPEG 缩略图。
 
@@ -303,7 +320,7 @@ node dist\cli.js video -P gemini -p "让猫转过头来看镜头" -r D:\pics\cat
 | 几张图几乎一样 | 换个说法，或写清楚想要的不同之处。同一段提示词、同一张参考图画出来本来就很像 |
 | DeepSeek Harness 左侧栏没有「生图工作室」 | 完全退出 DeepSeek Harness 再打开；仍没有时，再选一次「接入 AI 客户端」，它会检查并修好插件 |
 | 浏览器里的工作室显示「这个页面已经过期」 | 从菜单重新打开。页面地址只能用一次，不能收藏成书签 |
-| 安装时提示 `destination path '$HOME\web-image-bridge;' already exists` | 旧版的安装命令只能在 PowerShell 里用，在「命令提示符」里会建出一个名字不对的文件夹。换用现在 [README](../README.md#一键部署) 里的命令，两种终端都能用，它会清理那个文件夹 |
+| 安装时提示 `destination path '$HOME\web-image-bridge;' already exists` | 旧版命令在命令提示符中会创建名称错误的文件夹。改用 [README 中的一键安装命令](../README.md#一键安装)，可自动清理该文件夹。 |
 | 移动了安装文件夹 | 在新位置运行 `install.bat`，选「重新安装 / 修复」 |
 | 客户端提示工具超时 | 图片或视频通常仍会保存，先看输出目录再重试 |
 | 视频等了几分钟还没好 | 一般要 1～5 分钟，同时做几段会更久，Gemini 忙的时候可能要十几分钟。可以先做别的，做好后会出现在素材库里 |
