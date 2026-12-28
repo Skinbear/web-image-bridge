@@ -10,7 +10,7 @@ export class OpError extends Error {
 export const failure = (code: string, reason: string, recovery: string[] = []) => new OpError({ code, reason, recovery });
 
 export interface Host {
-  kind: 'web' | 'dsh' | 'claude';
+  kind: 'web' | 'dsh' | 'claude' | 'sidebar';
   /** Version of the page itself, where it is a copy that an update of the program does not reach. */
   pageVersion?: string;
   call<K extends OpName>(op: K, params: Ops[K][0]): Promise<Ops[K][1]>;

@@ -49,8 +49,8 @@ function tooMany(images: ImageView[], most: VideoLimits['references']): boolean 
 const References = memo(function References({ kind, images, most }: { kind: Kind; images: ImageView[]; most?: VideoLimits['references'] }) {
   const { host, dropReference, addReferences, upload, setPicking } = useReady();
   const video = kind === 'video';
-  // Claude's page has no way to hand over a file of that size.
-  const videos = video && host.kind !== 'claude';
+  // Only the HTTP hosts can transfer full video files.
+  const videos = video && !!host.video;
   const now = !images.length ? !video ? '可拖入或粘贴图片' : most?.clips === 0 ? '可不加；只能用图片' : '可不加；可用图片，也可用视频'
     : most ? `最多 ${most.pictures} 张图片${most.clips ? `和 ${most.clips} 段视频` : '，不能用视频'}` : `${images.length} / ${MAX_REFERENCES}`;
   return (

@@ -41,7 +41,7 @@ try {
   assert(!/^\uFEFF|(?<!\r)\n/.test(bat), 'install.bat must be UTF-8 without BOM and use CRLF');
 
   run(process.execPath, [path.join('scripts', 'build.mjs'), '--portable', '--outDir', dist]);
-  for (const entry of ['cli.js', 'mcp-server.js', ...['index.html', 'studio.js', 'claude.html'].map(f => path.join('ui', f))]) {
+  for (const entry of ['cli.js', 'mcp-server.js', 'sidebar-server.js', ...['index.html', 'studio.js', 'claude.html', 'sidebar.html'].map(f => path.join('ui', f))]) {
     assert(fs.statSync(path.join(dist, entry)).size > 0, 'Missing entry: ' + entry);
   }
   stampBundle(bundle);

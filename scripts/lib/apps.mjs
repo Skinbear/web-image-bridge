@@ -55,7 +55,7 @@ export const openLink = (url) => launch('rundll32.exe', ['url.dll,FileProtocolHa
 /** Ends what this installation still has running in the background, also where a client started it. */
 export const stopOwn = (dist) => powershell(
   "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $env:WIB_PID -and ('node.exe', 'DeepSeek Harness.exe') -contains $_.Name -and $_.CommandLine } | ForEach-Object { " +
-  "$line = $_.CommandLine.Replace('/', '\\'); foreach ($entry in 'mcp-server.js', 'cli.js', 'studio\\server.js', 'browser\\keeper.js') { " +
+  "$line = $_.CommandLine.Replace('/', '\\'); foreach ($entry in 'mcp-server.js', 'sidebar-server.js', 'cli.js', 'studio\\server.js', 'browser\\keeper.js') { " +
   "if ($line.IndexOf($env:WIB_DIST + '\\' + $entry, [StringComparison]::OrdinalIgnoreCase) -ge 0) { Stop-Process -Id $_.ProcessId -Force; break } } }",
   { WIB_PID: String(process.pid), WIB_DIST: dist },
 );

@@ -22,7 +22,7 @@ const Loading = ({ text }: { text: string }) => <div class="page"><div class="em
 function Trouble({ app }: { app: App }) {
   const { host, problem } = app;
   if (!problem) return <Loading text="正在启动工作室…" />;
-  if (problem.report.code === 'NOT_CONNECTED') {
+  if (host.kind === 'claude' && problem.report.code === 'NOT_CONNECTED') {
     return <Offline icon="login" title="Claude 还没有连上生图工作室" steps={[
       '在电脑上打开 web-image-bridge 文件夹，双击 install.bat，选择「接入 AI 客户端」，接入 Claude 桌面版。',
       '完全退出 Claude（右下角托盘图标 → 退出），再重新打开。',

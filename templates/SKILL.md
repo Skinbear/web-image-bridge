@@ -227,7 +227,7 @@ Flow（flow.google.com）和 Muse（muse.ai），把图片和视频保存到本�
 | 「以后用 Gemini 生图时默认用这个模型」 | 先用 `list_models` 核对名称。仅在用户要求更改默认值时调用 `update_web_image_studio`，传 `op: "save_settings"` 和 `params: {"imageModels":{"gemini":"模型名称"}}`。支持 `chatgpt`、`gemini` 和 `flow`。设为 `null` 时，前两者跟随网页，Flow 恢复 Nano Banana 3 |
 | 「查看 Gemini 可用模型」 | 调用 `query_web_image_studio`，传 `op: "list_models"` 和 `params: {"provider": "gemini"}`。Flow 返回支持的图片模型 ID，Muse 没有可选的模型 |
 | 「退出工作室的 ChatGPT 登录」 | 仅在明确要求退出指定渠道时调用 `update_web_image_studio`，传 `op: "logout"` 和 `params: {"provider": "chatgpt"}`。只退出这个渠道，其他渠道保持登录 |
-| 「把生图工作室放到侧栏」「更新侧栏里的生图工作室」 | Claude 桌面版：按下面的步骤做。DeepSeek Harness：请用户在安装菜单里选「接入 AI 客户端」 |
+| 「把生图工作室放到侧栏」「更新侧栏里的生图工作室」 | ChatGPT 桌面版、Antigravity App 和 DeepSeek Harness 在安装时自动接入。缺少入口时，运行「接入 AI 客户端」并重启。Claude 桌面版按下面的步骤固定。其他客户端可在浏览器打开工作室 |
 
 删除图片或视频（`delete_images`）会把文件移到回收站，必须先征得用户同意。
 

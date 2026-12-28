@@ -65,6 +65,10 @@ function fixture(t, loginOk = false) {
       if (args.slice(0, -1).join(' ') !== 'run --silent build -- --outDir') throw new Error('unexpected npm command');
       const stage = args.at(-1);
       fs.copyFileSync(path.join('dist', 'cli.js'), path.join(stage, 'cli.js'));
+      for (const item of ['sidebar-server.js', 'ui']) {
+        const file = path.join('dist', item);
+        if (fs.existsSync(file)) fs.cpSync(file, path.join(stage, item), { recursive: true });
+      }
       const mode = fs.readFileSync('build-mode', 'utf-8');
       if (mode === 'fail') process.exitCode = 1;
       if (mode === 'ok') fs.writeFileSync(path.join(stage, 'mcp-server.js'), 'new', 'utf-8');
@@ -726,9 +730,16 @@ test('setup: a git installation looks at the branch that it follows', (t) => {
   assert.equal(notes(home).run.version, '0.6.0');
 });
 
+function sidebarBuild(root) {
+  seed(path.join(root, 'dist', 'sidebar-server.js'), '// fixture');
+  seed(path.join(root, 'dist', 'ui', 'sidebar.html'), 'fixture');
+  seed(path.join(root, 'dsh-plugin', 'icon.png'), 'icon');
+}
+
 test('setup: one-click install detects ChatGPT, Antigravity and Kimi Code, then repairs and removes just our entries', (t) => {
   const { home, root, run, mockBuild } = fixture(t, true);
   mockBuild('ok');
+  sidebarBuild(root);
   const toml = path.join(home, '.codex', 'config.toml');
   const agy = path.join(home, '.gemini', 'config', 'mcp_config.json');
   const kimi = path.join(home, '.kimi-code', 'mcp.json');
@@ -744,6 +755,10 @@ test('setup: one-click install detects ChatGPT, Antigravity and Kimi Code, then 
     for (const name of ['ChatGPT', 'Antigravity', 'Kimi Code']) assert.equal(result.stdout.split('已接入 ' + name).length, 2);
   }
   for (const file of skills) assert.equal(read(file), read(path.join(root, 'templates', 'SKILL.md')));
+  // Only command-line configs are present. No empty sidebar plugins or marketplace.
+  for (const dir of [path.join(home, '.codex', 'web-image-bridge-local'), path.join(home, '.gemini', 'config', 'plugins'), path.join(home, '.kimi-code', 'plugins')]) {
+    assert.equal(fs.existsSync(dir), false);
+  }
   assert.equal(read(toml).split('[mcp_servers.web-image-bridge]').length, 2);
   assert.ok(read(toml).includes('args = [' + JSON.stringify(server) + ']'));
   assert.match(read(toml), /tool_timeout_sec = 600/);
@@ -759,6 +774,55 @@ test('setup: one-click install detects ChatGPT, Antigravity and Kimi Code, then 
   for (const f of [agy, kimi]) assert.deepEqual(JSON.parse(read(f)), before);
   for (const f of [toml, agy, kimi, ...skills]) assert.equal(fs.existsSync(f + '.wib-backup'), false);
   for (const f of skills) assert.equal(fs.existsSync(f), false);
+});
+
+test('setup: Antigravity App gets one sidebar on install and repair, CLI and IDE retain just chat', { skip: process.platform !== 'win32' }, (t) => {
+  const { home, root, run, env, mockBuild } = fixture(t, true);
+  mockBuild('ok');
+  sidebarBuild(root);
+  const app = path.join(env.LOCALAPPDATA, 'Programs', 'Antigravity');
+  const config = path.join(home, '.gemini', 'config');
+  const chat = path.join(config, 'mcp_config.json');
+  const plugins = path.join(config, 'plugins');
+  const plugin = path.join(plugins, 'web-image-bridge-studio');
+  const read = name => JSON.parse(fs.readFileSync(path.join(plugin, name), 'utf-8'));
+  seed(path.join(app, 'Antigravity.exe'), 'fixture');
+  seed(path.join(plugins, 'other', 'plugin.json'), '{}');
+  for (const args of [['install', '--login', 'none', '--no-shortcut'], ['connect', '--connect', 'antigravity']]) {
+    const added = run(...args);
+    assert.equal(added.status, 0, added.stdout + added.stderr);
+    assert.match(added.stdout, /会话侧栏的「\+」/);
+    assert.equal(read('plugin.json').displayName, '生图工作室');
+    assert.equal(fs.readFileSync(path.join(plugin, 'icon.png'), 'utf-8'), 'icon');
+    assert.deepEqual(read('mcp_config.json').mcpServers.studio.args, [path.join(root, 'dist', 'sidebar-server.js')]);
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(chat, 'utf-8')).mcpServers), ['web-image-bridge']);
+  }
+  const removed = run('uninstall', '--yes', '--keep-data');
+  assert.equal(removed.status, 0, removed.stdout + removed.stderr);
+  assert.deepEqual(fs.readdirSync(plugins), ['other']);
+  sidebarBuild(root);
+  seed(path.join(root, 'dist', 'mcp-server.js'), 'fixture');
+  seed(path.join(root, 'dist', 'cli.js'), 'fixture');
+  seed(path.join(app, 'resources', 'app', 'product.json'), '{}');
+  assert.equal(run('connect', '--connect', 'antigravity').status, 0);
+  assert.deepEqual(fs.readdirSync(plugins), ['other']);
+});
+
+test('setup: a modified Antigravity plugin is preserved without blocking chat', { skip: process.platform !== 'win32' }, (t) => {
+  const { home, root, env, run } = fixture(t);
+  sidebarBuild(root);
+  seed(path.join(env.LOCALAPPDATA, 'Programs', 'Antigravity', 'Antigravity.exe'), 'fixture');
+  const config = path.join(home, '.gemini', 'config');
+  const manifest = path.join(config, 'plugins', 'web-image-bridge-studio', 'plugin.json');
+  const connect = () => run('connect', '--connect', 'antigravity');
+  assert.equal(connect().status, 0);
+  fs.writeFileSync(manifest, '{"name":"custom"}', 'utf-8');
+  const repaired = connect();
+  assert.equal(repaired.status, 0);
+  assert.match(repaired.stdout + repaired.stderr, /侧栏已跳过/);
+  assert.ok(JSON.parse(fs.readFileSync(path.join(config, 'mcp_config.json'), 'utf-8')).mcpServers['web-image-bridge']);
+  run('uninstall', '--yes');
+  assert.equal(fs.readFileSync(manifest, 'utf-8'), '{"name":"custom"}');
 });
 
 test('setup: custom homes, legacy Antigravity and invalid Kimi configs stay isolated', (t) => {

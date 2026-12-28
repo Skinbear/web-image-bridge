@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import * as c from '../scripts/lib/clients.mjs';
+import { chatgptSidebarSupported, desktopSidebar } from '../scripts/lib/sidebars.mjs';
 import { polishSetting, promptRule, readSettings, routeEnv, saveSettings } from '../src/utils/settings.ts';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-clients-'));
@@ -63,11 +64,15 @@ test('ChatGPT: managed TOML, paths with spaces, a moved installation and damaged
   const f = file('config.toml');
   c.codexConnect(f, process.execPath, 'old.js');
   assert.ok(c.codexConnected(f));
+  // Through 0.12.1 the marker was a separate line, where Codex inserts new plugin tables.
+  fs.writeFileSync(f, read(f).replace('600 # <<<', '600\n# <<<'), 'utf-8');
+  assert.ok(c.codexConnected(f));
   const initial = read(f);
   const moved = path.join(dir, 'test folder', 'server.js');
   c.codexConnect(f, process.execPath, moved);
   assert.equal(read(f + '.wib-backup'), initial);
   assert.ok(read(f).includes(JSON.stringify(moved)));
+  assert.match(read(f), /600 # <<</);
   for (const bad of [initial.replace('600', '601'), initial.replace('# <<<', '# lost'), initial + initial]) {
     fs.writeFileSync(f, bad, 'utf-8');
     assert.throws(() => c.codexConnect(f, 'node', 's'), /没有改动/);
@@ -79,6 +84,55 @@ test('ChatGPT: managed TOML, paths with spaces, a moved installation and damaged
   assert.throws(() => c.codexDisconnect(f), /没有安装标记/);
   assert.equal(read(f), rewritten);
   assert.equal(read(f + '.wib-backup'), initial);
+});
+
+test('ChatGPT: skip CLI-only and older desktop versions without sidebar entrypoints', () => {
+  const desktop = (v) => path.join(dir, 'OpenAI.Codex_' + v + '.0_x64', 'app', 'resources', 'codex.exe');
+  assert.equal(chatgptSidebarSupported(null), false);
+  assert.equal(chatgptSidebarSupported(desktop('26.928.20709')), false);
+  assert.equal(chatgptSidebarSupported(desktop('26.928.20710')), true);
+  assert.equal(chatgptSidebarSupported(desktop('26.1218.6710')), true);
+});
+
+test('ChatGPT: real desktop plugin CLI installs and uninstalls alongside MCP in a disposable home', (t) => {
+  const home = fs.mkdtempSync(path.join(dir, 'desktop plugin '));
+  const codexHome = path.join(home, '.codex');
+  const codexFile = path.join(codexHome, 'config.toml');
+  const env = { ...process.env, CODEX_HOME: codexHome, AGENTS_HOME: path.join(home, '.agents'),
+    HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, WIB_DESKTOP: home };
+  const opts = { env, cwd: home, encoding: 'utf-8', windowsHide: true, timeout: 15000 };
+  const result = process.platform === 'win32' ? spawnSync('where.exe', ['codex.exe'], opts) : spawnSync('which', ['codex'], opts);
+  const program = result.stdout?.trim().split(/\r?\n/)[0];
+  if (!program || spawnSync(program, ['plugin', 'add', '--help'], opts).status !== 0) return t.skip('no desktop plugin CLI');
+  const original = '# unchanged\r\n[features]\r\nplugins = true\r\n';
+  fs.mkdirSync(codexHome);
+  fs.writeFileSync(codexFile, original, 'utf-8');
+  const root = path.join(home, 'app folder');
+  fs.mkdirSync(path.join(root, 'dsh-plugin'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'dsh-plugin', 'icon.png'), 'icon', 'utf-8');
+  const plugin = desktopSidebar('chatgpt', { program, root, codexFile, version: '1.0.0' });
+  const previous = process.env;
+  process.env = env;
+  try {
+    for (let i = 0; i < 2; i++) {
+      c.codexConnect(codexFile, process.execPath, path.join(root, 'dist', 'mcp-server.js'), program);
+      plugin.install();
+      assert.ok(c.codexConnected(codexFile));
+      assert.ok(read(codexFile).startsWith(original));
+      assert.equal(read(codexFile + '.wib-backup'), original);
+      const pkg = path.join(plugin.dir, 'plugins', 'web-image-bridge-studio');
+      const entry = JSON.parse(read(path.join(pkg, 'mcp.json'))).mcpServers['web-image-bridge-studio'];
+      assert.equal(entry.command, 'node');
+      assert.deepEqual(entry.args, [path.join(root, 'dist', 'sidebar-server.js'), '--chatgpt']);
+    }
+    assert.equal(plugin.remove(), true);
+    assert.equal(plugin.remove(), false);
+    assert.equal(fs.existsSync(plugin.dir), false);
+    assert.ok(c.codexDisconnect(codexFile, program));
+    assert.equal(read(codexFile), original);
+  } finally {
+    process.env = previous;
+  }
 });
 
 test('ChatGPT: real Codex reads the isolated registration, preserves other settings and refuses collisions', (t) => {

@@ -51,6 +51,8 @@ cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Gi
 
 安装程序会为检测到的客户端自动配置 MCP，支持 ChatGPT 桌面版（Codex 本地会话）、Antigravity、Kimi Code、Claude 桌面版、Claude Code 和 DeepSeek Harness。其他支持本地 MCP 的客户端可[手动接入](docs/reference.md#手动接入-mcp-客户端)。
 
+ChatGPT 桌面版、Antigravity App 和 DeepSeek Harness 会自动接入[生图工作室侧栏](docs/reference.md#生图工作室)。Claude 桌面版可按提示固定页面。没有侧栏的客户端仍可在对话中生成图片和视频。
+
 1. 选择生成平台。要体验图生视频，可选 Google Flow、Muse 或 Gemini。
 2. 在弹出的浏览器中登录，**完成后关闭登录窗口**。
 3. 重启客户端，新建对话，试试上面的[示例](#使用方法)。
@@ -82,8 +84,6 @@ cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Gi
 </picture>
 
 截图使用示例数据，模型和积分以实际页面为准。
-
-DeepSeek Harness 和 Claude 桌面版也支持[从侧栏打开工作室](docs/reference.md#生图工作室)。
 
 </details>
 

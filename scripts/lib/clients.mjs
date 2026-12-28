@@ -38,12 +38,12 @@ function readText(file) {
 }
 
 /** Repeated setup must not replace the original backup with our already-installed config. */
-function writeText(file, previous, text) {
+function writeText(file, previous, text, backup = true) {
   if (previous === text) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${randomUUID()}.tmp`;
   try {
-    if (previous !== null) {
+    if (previous !== null && backup) {
       regularFile(file);
       regularFile(backupOf(file));
       // Rename over an old backup to avoid following links or reusing permissive file modes.
@@ -52,6 +52,7 @@ function writeText(file, previous, text) {
       fs.renameSync(tmp, backupOf(file));
     }
     fs.writeFileSync(tmp, text, { encoding: 'utf-8', flag: 'wx', mode: 0o600 });
+    if (!backup && (!regularFile(file) || readText(file) !== previous)) throw new Error(`${file} 已被其他程序修改，请重试`);
     fs.renameSync(tmp, file);
   } finally {
     fs.rmSync(tmp, { force: true });
@@ -210,7 +211,8 @@ export function dshDisconnect(file) {
 function codexBlock(node, server) {
   return [
     BEGIN, '[mcp_servers.web-image-bridge]', `command = ${JSON.stringify(node)}`,
-    `args = [${JSON.stringify(server)}]`, 'startup_timeout_sec = 30', 'tool_timeout_sec = 600', END, '',
+    // The plugin CLI inserts new tables before trailing comments. Keep the closing marker on a value.
+    `args = [${JSON.stringify(server)}]`, 'startup_timeout_sec = 30', 'tool_timeout_sec = 600 ' + END, '',
   ].join('\n');
 }
 
@@ -226,7 +228,8 @@ function codexParts(file, text) {
     const [server] = JSON.parse(lines[3].slice('args = '.length));
     if (start >= 0 && start === text.lastIndexOf(BEGIN) && end === text.lastIndexOf(END) &&
         (!start || text[start - 1] === '\n') && (!after || /^\r?\n/.test(after)) &&
-        typeof node === 'string' && typeof server === 'string' && block === codexBlock(node, server).trimEnd()) {
+        typeof node === 'string' && typeof server === 'string' &&
+        block.replace('600\n' + END, '600 ' + END) === codexBlock(node, server).trimEnd()) {
       return { before: text.slice(0, start), after: after.replace(/^\r?\n/, ''), node, server };
     }
   } catch { /* Damaged markers or a manually edited entry. */ }
@@ -238,6 +241,19 @@ export function codexConnected(file) {
     return !!codexParts(file, readText(file) ?? '');
   } catch {
     return false;
+  }
+}
+
+/** The plugin CLI normalizes the whole TOML to LF. Keep the user's line endings and the pre-install backup. */
+export function withCodexPlugin(file, change) {
+  const before = regularFile(file) ? readText(file) : '';
+  try {
+    return change();
+  } finally {
+    if (before.includes('\r\n') && !/(?<!\r)\n/.test(before) && regularFile(file)) {
+      const after = readText(file);
+      writeText(file, after, after.replace(/\r?\n/g, '\r\n'), false);
+    }
   }
 }
 

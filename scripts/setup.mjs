@@ -20,6 +20,7 @@ import { parseArgs } from 'node:util';
 import * as apps from './lib/apps.mjs';
 import * as clients from './lib/clients.mjs';
 import { installPlugin, pluginState, removePlugin } from './lib/dsh-plugin.mjs';
+import { antigravityApp, chatgptSidebarSupported, desktopSidebar } from './lib/sidebars.mjs';
 import { hasPrebuiltBundle, sourceToRecycle } from './lib/source.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -276,6 +277,15 @@ const codexSkills = path.join(codexDir, 'skills');
 let bundled;
 function desktopCodex() {
   if (bundled !== undefined) return bundled;
+  if (process.platform === 'darwin') {
+    for (const dir of [path.join(path.sep, 'Applications'), path.join(HOME, 'Applications')]) {
+      for (const app of ['ChatGPT.app', 'Codex.app']) {
+        const exe = path.join(dir, app, 'Contents', 'Resources', 'codex');
+        if (fs.existsSync(exe)) return bundled = exe;
+      }
+    }
+    return bundled = null;
+  }
   const app = apps.powershell('(Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation').out;
   const exe = app && path.join(app, 'app', 'resources', 'codex.exe');
   bundled = exe && fs.existsSync(exe) ? exe : null;
@@ -290,6 +300,15 @@ const agyConfig = !exists(agyDir, 'mcp_config.json') && exists(oldAgy, 'mcp_conf
 const kimiDir = process.env.KIMI_CODE_HOME || path.join(HOME, '.kimi-code');
 const oldKimi = path.join(HOME, '.kimi');
 const kimiConfig = !process.env.KIMI_CODE_HOME && !exists(kimiDir) && exists(oldKimi, 'mcp.json') ? oldKimi : kimiDir;
+
+function sidebar(id, removing = false) {
+  if (id !== 'chatgpt' && id !== 'antigravity') return;
+  if (!removing && (!exists(DIST, 'sidebar-server.js') || !exists(DIST, 'ui', 'sidebar.html'))) return;
+  const program = id === 'chatgpt' && desktopCodex();
+  if (id === 'chatgpt' && (!program || (!removing && !chatgptSidebarSupported(program)))) return;
+  if (id === 'antigravity' && !removing && !antigravityApp(localAppData, HOME)) return;
+  return desktopSidebar(id, { root: ROOT, codexFile, agyDir, program, version: version() });
+}
 
 function jsonAgent(label, found, dir, name, defaults) {
   const file = path.join(dir, name);
@@ -315,6 +334,10 @@ const CLIENTS = {
     found: () => fs.existsSync(codexDir) || hasCommand('codex') || !!desktopCodex(),
     skills: codexSkills,
     connected: () => clients.codexConnected(codexFile),
+    noSidebar: () => {
+      const plugin = sidebar('chatgpt');
+      return plugin && !fs.existsSync(plugin.dir);
+    },
     connect() {
       clients.codexConnect(codexFile, process.execPath, SERVER, desktopCodex());
       clients.installSkill(codexSkills, SKILL);
@@ -325,9 +348,16 @@ const CLIENTS = {
     },
     after: '重新打开 ChatGPT 桌面版或 Codex，并新建本地会话',
   },
-  antigravity: jsonAgent('Antigravity', () => exists(agyDir) || exists(oldAgy) ||
-    exists(geminiDir, 'antigravity-cli') || exists(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe') ||
-    hasCommand('agy') || hasCommand('antigravity'), agyConfig, 'mcp_config.json', { timeoutSeconds: 600 }),
+  antigravity: {
+    ...jsonAgent('Antigravity', () => exists(agyDir) || exists(oldAgy) ||
+      exists(geminiDir, 'antigravity-cli') || exists(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe') ||
+      antigravityApp(localAppData, HOME) ||
+      hasCommand('agy') || hasCommand('antigravity'), agyConfig, 'mcp_config.json', { timeoutSeconds: 600 }),
+    noSidebar: () => {
+      const plugin = sidebar('antigravity');
+      return plugin && !fs.existsSync(plugin.dir);
+    },
+  },
   'kimi-code': jsonAgent('Kimi Code', () => exists(kimiConfig) || exists(localAppData, 'Programs', 'Kimi Code', 'Kimi Code.exe') ||
     hasCommand('kimi'), kimiConfig, 'mcp.json', { toolTimeoutMs: 600000 }),
   claude: {
@@ -441,6 +471,16 @@ async function doConnect(ids, { ask = !ids } = {}) {
       ok(`已接入 ${c.label}`);
       if (note) say(`  ${note}`);
       connected.push({ id, isNew });
+      // A CLI-only client or a disabled plugin manager must never block the chat tools.
+      try {
+        const plugin = sidebar(id);
+        if (plugin) {
+          plugin.install();
+          say(`  ${plugin.note}`);
+        }
+      } catch (e) {
+        warn(`${c.label} 的侧栏已跳过（${e.message}），对话工具仍可用。`);
+      }
     } catch (e) {
       complete = bad(`接入 ${c.label} 失败：${e.message}`);
     }
@@ -911,6 +951,11 @@ async function doUninstall(opt = {}) {
   let clean = true;
   const removed = [];
   for (const [id, c] of Object.entries(CLIENTS)) {
+    try {
+      if (sidebar(id, true)?.remove()) ok(`已移除 ${c.label} 的生图工作室侧栏`);
+    } catch (e) {
+      clean = bad(`${c.label} 侧栏没有移除（${e.message}）`);
+    }
     try {
       if (c.disconnect()) {
         ok(`已从 ${c.label} 移除`);

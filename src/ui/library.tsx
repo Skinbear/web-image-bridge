@@ -271,7 +271,7 @@ export function Library({ favorites }: { favorites?: boolean }) {
           <span class="gap" />
           <Button icon="check" pressed={several} onClick={() => (several ? leave() : (setSeveral(true), setOpen(null)))}>多选</Button>
           {!favorites && <Button icon="folder" onClick={scan} label="把输出文件夹里还没收录的图片和视频加进来">扫描文件夹</Button>}
-          {!favorites && <FileButton look="primary" videos={app.host.kind !== 'claude'} onFiles={add}>导入</FileButton>}
+          {!favorites && <FileButton look="primary" videos={!!app.host.video} onFiles={add}>导入</FileButton>}
         </div>
         {tags.length > 0 && (
           <div class="tags filter" role="group" aria-label="标签">

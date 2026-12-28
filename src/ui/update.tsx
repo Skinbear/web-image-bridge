@@ -14,7 +14,8 @@ try {
 }
 
 const RESTART: Record<Host['kind'], string> = {
-  web: '已接入的 Claude、DeepSeek Harness 重启后生效。',
+  web: '重启已接入的客户端后生效。',
+  sidebar: '完全退出并重新打开当前客户端，刷新工作室页面。',
   dsh: '重启 DeepSeek Harness 后全部生效，其他已接入的客户端也要重启。',
   claude: '完全退出 Claude（右下角托盘图标 → 退出）再打开后生效，其他已接入的客户端也要重启。',
 };
