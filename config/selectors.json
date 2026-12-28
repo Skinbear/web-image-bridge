@@ -819,5 +819,156 @@
       "duration": "时长：{seconds} 秒。",
       "aspectRatio": "画面比例：{ratio}。"
     }
+  },
+  "flow": {
+    "$comment": "Google Flow, calibrated on 2026-12-27 with a signed-in account (zh-CN). Seen on the live page: home, account panel, prompt box, options, prices, add menu, signed-out page. Taken from the scripts of the page: result cards and their menus, the rights dialog, error texts. aria-labels are translated. Custom elements (flow-*), the names of icons (the text of mat-icon) and texts like 16:9, 1K, 720p and x1 are not: prefer those. The names in flow.controls that begin with \"tile\" are looked up inside the page, so they take plain CSS only. flow.messages: case-insensitive regexes for what the site says, the first entry that matches wins.",
+    "url": "https://flow.google.com/",
+    "timeouts": {
+      "navigationMs": 60000,
+      "promptReadyMs": 45000,
+      "controlsMs": 15000,
+      "submitMs": 60000,
+      "uploadMs": 90000,
+      "generateMs": 240000,
+      "videoMs": 900000,
+      "stableMs": 1500,
+      "pollMs": 1500,
+      "pauseMs": 350
+    },
+    "loggedOutIndicators": ["flow-landing-page", "flow-landing-hero"],
+    "captchaUrlPatterns": ["google\\.[a-z.]+/sorry/"],
+    "captchaTitlePatterns": ["unusual traffic", "异常流量"],
+    "promptInput": ["flow-prompt-box flow-rich-text-editor [role='textbox'][contenteditable='true']", "flow-prompt-box .ProseMirror[contenteditable='true']"],
+    "sendButton": ["flow-generate-icon-button button.generate-icon-button", "flow-generate-icon-button button[type='submit']"],
+    "generatedImage": ["flow-image-tile img.image"],
+    "generatedVideo": ["flow-video-tile video", "flow-video-tile img.thumbnail"],
+    "imageSrcExclude": ["flow\\.google\\.com/asb/"],
+    "fullSizeUrlRewrite": [{ "pattern": "=[swh]\\d+[^/]*$", "replace": "=s0" }],
+    "flow": {
+      "controls": {
+        "signedIn": ["flow-header-user-icon"],
+        "projectsTab": ["[role='tablist'] button[role='tab']:has(mat-icon:text-is('grid_view'))"],
+        "projectCard": ["flow-project-card"],
+        "projectLink": ["a[href*='/project/']"],
+        "projectTitle": [".project-title-text"],
+        "newProject": ["button.projects-grid-new-project-button", "flow-projects-grid button:has(mat-icon:text-is('add'))"],
+        "account": ["flow-header-user-icon .header-user-button", "flow-header-user-icon [role='button']"],
+        "credits": [
+          "flow-account-panel .credits-row:has(mat-icon:text-is('movie_filter_auto')) .credits-count",
+          "flow-account-panel .credits-row:not(.ai-credits-row) .credits-count"
+        ],
+        "plan": ["flow-account-panel .account-badge"],
+        "projectName": ["flow-tile-view-header input.editable-text-input"],
+        "projectError": [".project-load-error-container"],
+        "promptBox": ["flow-prompt-box", "flow-agent-panel"],
+        "agentPanelClose": ["flow-agent-panel button:has(mat-icon:text-is('right_panel_close'))"],
+        "agentOn": ["flow-agent-mode-switch button[aria-pressed='true']"],
+        "optionsButton": ["button.settings-trigger-button"],
+        "options": ["flow-prompt-box-settings"],
+        "option": ["button[role='radio']", ".mat-button-toggle-button"],
+        "ratioMenu": ["button.aspect-ratio-menu-trigger", "flow-aspect-ratio-menu button"],
+        "ratio": [".aspect-ratio-menu-panel [role='menuitemradio']"],
+        "modelMenu": ["button:has(.model-select-trigger-content)", "button[aria-haspopup='menu']:not(.aspect-ratio-menu-trigger)"],
+        "model": [".flow-model-picker-panel [role='menuitem']"],
+        "length": ["mat-slider input[type='range']"],
+        "lengthValue": [".duration-slider-value"],
+        "price": ["flow-credit-cost-label"],
+        "warning": ["flow-credit-warning-button", "flow-high-demand-warning-button", "flow-prompt-warning-button"],
+        "add": ["button.add-menu-trigger"],
+        "frame": ["flow-ingredient-bar .frame-trigger"],
+        "frameButton": ["button.empty-chip", "button"],
+        "upload": ["button.sidebar-upload-btn"],
+        "asset": ["flow-add-menu-asset-list [role='option']"],
+        "assetSearch": ["flow-add-menu-popover-content input.search-input"],
+        "useAsset": ["flow-add-menu-detail-pane button.detail-add-to-prompt-btn"],
+        "chip": ["flow-image-ingredient-chip"],
+        "chipButton": ["button.chip-container", "button"],
+        "chipBusy": ["[aria-busy='true']"],
+        "chipRefused": [".chip-container-disabled"],
+        "rightsDialog": ["flow-upload-consent-dialog"],
+        "rightsAgree": [".agree-actions-group button", "mat-dialog-actions button"],
+        "backdrop": [".cdk-overlay-backdrop"],
+        "dialog": ["mat-dialog-container", "[role='dialog'][aria-modal='true']"],
+        "toast": ["flow-snackbar"],
+        "emptyProject": [".empty-project-message"],
+        "tile": ["flow-grid-tile-container", "flow-tile-container"],
+        "tileImage": ["flow-image-tile"],
+        "tileVideo": ["flow-video-tile"],
+        "tilePending": ["flow-pending-tile"],
+        "tilePrompt": [".subtitle"],
+        "tileError": ["flow-error-tile"],
+        "tileErrorText": [".error-tile-content", ".error-message"],
+        "tileErrorEnd": [".disclaimer-message", ".buttons-container button + button"],
+        "tileLabel": ["flow-tile-hover-footer .footer-title", "flow-tile-hover-footer button.footer-left"],
+        "tileMedia": ["img.image[data-media-id]", "img.thumbnail", "video[src]"],
+        "tileFile": ["video[src]", "img.image"],
+        "infoButton": ["flow-tile-hover-footer button.footer-left"],
+        "infoPanel": ["flow-info-panel"],
+        "infoPrompt": ["flow-expandable-prompt .prompt-text", "flow-expandable-prompt"],
+        "menuButton": [".hotbar-container button:has(mat-icon:text-is('more_vert'))", "button:has(mat-icon:text-is('more_vert'))"],
+        "menu": ["[role='menu']"],
+        "menuItem": ["[role='menuitem']"],
+        "itemLabel": [".toggle-text", ".label", ".aspect-ratio-menu-trigger-label", ".model-select-trigger-content"],
+        "itemCaption": [".caption"],
+        "downloadItem": ["[role='menuitem']:has(mat-icon:text-is('download'))"]
+      },
+      "options": {
+        "image": ["image"],
+        "video": ["videocam"],
+        "frames": ["crop_free"],
+        "ingredients": ["chrome_extension"],
+        "16:9": ["crop_16_9", "16:9"],
+        "9:16": ["crop_9_16", "9:16"]
+      },
+      "models": {
+        "nano-banana-3": ["Nano Banana 3"],
+        "nano-banana-2.1": ["Nano Banana 2.1"],
+        "nano-banana-2-lite": ["Nano Banana 2 Lite"],
+        "veo-3.1-lite": ["Veo 3.1 - Lite", "Veo 3.1 Lite"],
+        "omni-flash-1.2": ["Omni 1.2 Flash", "Omni Flash 1.2"]
+      },
+      "places": [
+        {"code": "AUTH_REQUIRED", "paths": ["/about"]},
+        {"code": "REGION_UNSUPPORTED", "paths": ["/unsupported-country"]},
+        {
+          "code": "FEATURE_UNAVAILABLE",
+          "paths": ["/unsupported-browser", "/unavailable", "/age-restricted", "/account-suspended", "/privacy", "/credits-terms"]
+        }
+      ],
+      "messages": [
+        {"code": "RECAPTCHA_UNUSUAL_ACTIVITY", "patterns": ["UNUSUAL_ACTIVITY", "unusual activity", "异常活动"]},
+        {
+          "code": "INSUFFICIENT_CREDITS",
+          "patterns": ["NOT_ENOUGH_CREDITS", "flow-g1-upsell-dialog", "点数不足", "(?:enough|insufficient) (?:\\w+ ){0,3}credits"]
+        },
+        {"code": "PEAK_HOURS_RESTRICTED", "patterns": ["高峰时段", "免费方案的视频生成功能受到限制", "peak (?:hours|times?)"]},
+        {
+          "code": "QUOTA_EXCEEDED",
+          "patterns": ["QUOTA_REACHED", "用量限额", "usage limit", "REQUESTS_THROTTLED", "请求过于频繁", "too quickly"]
+        },
+        {"code": "REGION_UNSUPPORTED", "patterns": ["REGION_DISALLOWED", "not available in your (?:country|region)"]},
+        {"code": "FEATURE_UNAVAILABLE", "patterns": ["MODEL_ACCESS_DENIED", "方案不包含此功能", "USER_MINOR", "USER_BANNED"]},
+        {
+          "code": "SUBMIT_FAILED",
+          "patterns": [
+            "HIGH_TRAFFIC",
+            "MODEL_OVERLOADED",
+            "DUE_TO_TRAFFIC",
+            "使用人数过多",
+            "CONCURRENT_LIMIT",
+            "生成任务过多",
+            "MAX_QUEUE_SIZE",
+            "queued generation limit",
+            "CREDIT_SERVICE_UNAVAILABLE",
+            "无法检查您的点数"
+          ]
+        },
+        {
+          "code": "REFUSED",
+          "patterns": ["UNSAFE_GENERATION", "违反了我们的政策", "violate our polic", "was blocked because", "第三方内容提供方", "third-party content", "AUDIO_FILTERED"]
+        }
+      ],
+      "notCharged": ["不计费", "未扣费", "(?:not|n't) be charged", "not charged"]
+    }
   }
 }

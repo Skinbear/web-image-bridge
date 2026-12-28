@@ -1,14 +1,19 @@
 /** The same per-account list in settings and on the picture workbench. No requests on mount. */
 import { useEffect, useState } from 'preact/hooks';
-import { hasModelPicker } from '../providers/types.js';
+import { FLOW_IMAGE_MODELS, FLOW_VIDEO_MODELS, flowVideoModel, hasModelPicker, type FlowImageModel, type FlowVideoModel } from '../providers/types.js';
 import type { Channel, ChannelChoice, Reasoning } from '../studio/types.js';
 import { isActive, useReady, type Draft } from './app.js';
 import { Button, memo } from './parts.js';
 
 // Available immediately in a sidebar. A successful refresh replaces these for this session.
-const MODELS: Partial<Record<Channel, string[]>> = {
+const MODELS: Partial<Record<Channel, readonly string[]>> = {
   chatgpt: ['GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna'],
   gemini: ['自动', '氦', 'Neon'],
+  flow: FLOW_IMAGE_MODELS,
+};
+const FLOW_LABEL: Record<FlowImageModel | FlowVideoModel, string> = {
+  'nano-banana-3': 'Nano Banana 3', 'nano-banana-2.1': 'Nano Banana 2.1', 'nano-banana-2-lite': 'Nano Banana 2 Lite',
+  'veo-3.1-lite': 'Veo 3.1 Lite', 'omni-flash-1.2': 'Omni Flash 1.2',
 };
 const LEVELS: Partial<Record<Channel, [Reasoning, string][]>> = {
   chatgpt: [['instant', '1 · 即时'], ['low', '2 · 较低'], ['medium', '3 · 中等'], ['high', '4 · 较高'], ['max', '5 · 最高']],
@@ -33,6 +38,7 @@ export function ModelSelect({ provider, mode, settings, onChange }: {
     return () => clearTimeout(timer);
   }, [refreshed]);
   const auto = provider === 'auto';
+  const flow = provider === 'flow';
   const channel = state.channels.find((c) => c.id === provider);
   const busy = channel?.busy || state.jobs.some((j) => isActive(j) && (state.serial ||
     (j.request.kind !== 'video' && [provider, 'auto', undefined].includes(j.provider ?? j.request.provider))));
@@ -50,26 +56,26 @@ export function ModelSelect({ provider, mode, settings, onChange }: {
   }
   const options = (id: Channel) => {
     const choices = lists[id] ?? MODELS[id] ?? [];
-    const saved = state.settings.imageModels?.[id];
+    const saved = state.settings.imageModels?.[id] ?? (id === 'flow' ? FLOW_IMAGE_MODELS[0] : undefined);
     const current = auto ? saved : mode;
     const names = [...new Set([...choices, saved, current])].filter((m): m is string => !!m);
     return names.map((m) => <option key={m} value={m} data-channel={id}>
-      {m}{!settings && m === saved ? '（默认）' : !choices.includes(m) ? '（上次选择）' : ''}
+      {id === 'flow' ? FLOW_LABEL[m as FlowImageModel] ?? m : m}{!settings && m === saved ? '（默认）' : !choices.includes(m) ? '（上次选择）' : ''}
     </option>);
   };
   return (
     <div class="model-control">
       <select id={settings ? `wib-model-${provider}` : 'wib-mode'} aria-label={name}
-        value={auto ? '' : mode ?? ''} onChange={(e) => {
+        value={auto ? '' : mode ?? (flow ? FLOW_IMAGE_MODELS[0] : '')} onChange={(e) => {
           const select = e.currentTarget;
           onChange(select.value, select.selectedOptions[0]?.dataset.channel as Channel | undefined);
         }}>
-        <option value="">{auto ? '使用各渠道默认模型' : '跟随网页'}</option>
+        {!flow && <option value="">{auto ? '使用各渠道默认模型' : '跟随网页'}</option>}
         {auto ? state.channels.filter((c) => c.on.image && hasModelPicker(c.id)).map((c) => (
           <optgroup label={c.label} key={c.id}>{options(c.id)}</optgroup>
         )) : options(provider)}
       </select>
-      {!auto && <Button key={provider} icon={done ? 'check' : 'again'} look="plain" class={done ? 'refreshed' : ''}
+      {!auto && !flow && <Button key={provider} icon={done ? 'check' : 'again'} look="plain" class={done ? 'refreshed' : ''}
         label={prefix + (busy ? '请在任务结束后刷新模型' : done ? '模型列表已更新' : '从网页刷新模型')}
         disabled={!!busy} onClick={refresh} />}
     </div>
@@ -79,7 +85,7 @@ export function ModelSelect({ provider, mode, settings, onChange }: {
 export const ModelPicker = memo(function ModelPicker({ provider, mode, reasoning }: Pick<Draft, 'provider' | 'mode' | 'reasoning'>) {
   const { state, setDraft, chooseChannel } = useReady();
   const auto = provider === 'auto';
-  const saved = auto ? undefined : state.settings.imageModels?.[provider];
+  const saved = auto ? undefined : state.settings.imageModels?.[provider] ?? (provider === 'flow' ? FLOW_IMAGE_MODELS[0] : undefined);
   const levels = auto || automaticModel(provider, mode) ? undefined : LEVELS[provider];
   return (
     <div class="model-picker" data-levels={!!levels || undefined}>
@@ -101,3 +107,17 @@ export const ModelPicker = memo(function ModelPicker({ provider, mode, reasoning
     </div>
   );
 });
+
+export function FlowVideoPicker({ value }: { value?: FlowVideoModel }) {
+  const { setDraft } = useReady();
+  return (
+    <div class="field">
+      <label for="wib-video-model">视频模型</label>
+      <select id="wib-video-model" value={value ?? ''}
+        onChange={(e) => setDraft('video', { flowVideoModel: flowVideoModel(e.currentTarget.value) })}>
+        <option value="">自动选择</option>
+        {FLOW_VIDEO_MODELS.map((id) => <option value={id} key={id}>{FLOW_LABEL[id]}</option>)}
+      </select>
+    </div>
+  );
+}

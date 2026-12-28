@@ -7,8 +7,9 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Browser, CDPSession, Page } from 'playwright-core';
+import type { Browser, BrowserContext, CDPSession, Page } from 'playwright-core';
 import { APP_HOME, createLogger } from '../utils/logger.js';
+import { pieceProblem } from '../utils/video.js';
 
 const log = createLogger('downloads');
 export const DOWNLOAD_DIR = path.join(APP_HOME, 'run', 'downloads');
@@ -57,6 +58,8 @@ async function useFolder(browser: Browser): Promise<() => Promise<void>> {
 export interface ArmedDownload {
   /** Resolves with the downloaded bytes, or null (canceled / timed out / unsupported). */
   result: Promise<Buffer | null>;
+  /** The site has started to send the file. */
+  begun: () => boolean;
   dispose: () => Promise<void>;
 }
 
@@ -117,12 +120,30 @@ export async function armDownload(page: Page, timeoutMs = 90_000): Promise<Armed
   });
   return {
     result,
+    begun: () => guid !== undefined,
     dispose: async () => {
       finish(null);
       await cdp.detach().catch(() => undefined);
       await release();
     },
   };
+}
+
+/**
+ * The whole file at an address, with the cookies of the browser, or an error. What the player of a page has loaded is
+ * no use: it asks for pieces (206).
+ */
+export async function fetchWhole(context: BrowserContext, url: string, timeoutMs = 300_000): Promise<Buffer> {
+  const response = await context.request.get(url, { timeout: timeoutMs });
+  try {
+    const body = await response.body();
+    const problem = pieceProblem(response.status(), response.headers(), body.length);
+    if (problem) throw new Error(`the server did not send the whole file: ${problem}`);
+    return body;
+  } finally {
+    // Playwright keeps the body until then.
+    await response.dispose().catch(() => undefined);
+  }
 }
 
 /** A different browser/profile may still be downloading into this directory. */

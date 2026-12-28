@@ -2,7 +2,12 @@
   "mcpServers": {
     "web-image-bridge": {
       "command": "node",
-      "args": ["D:\\web-image-bridge\\dist\\mcp-server.js"]
+      "args": ["D:\\web-image-bridge\\dist\\mcp-server.js"],
+      "env": {
+        "FLOW_VISIBILITY": "headless",
+        "FLOW_MAX_CREDITS_PER_CALL": "30",
+        "FLOW_ALLOW_VIDEO_SPEND": "true"
+      }
     }
   }
 }

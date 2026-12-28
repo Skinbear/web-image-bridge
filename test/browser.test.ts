@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { after, test } from 'node:test';
+import { after, test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Browser, type Page } from 'playwright-core';
 
@@ -14,10 +14,11 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-browser-'));
 const originalHome = os.homedir;
 os.homedir = () => home;
 const { withFileLock } = await import('../src/utils/file-lock.js');
-const { heldLocks, locksOn, loginLocks, runExclusive, runExclusiveAll, runGeneration } = await import('../src/browser/queue.js');
+const { heldLocks, locksOn, loginLocks, runExclusive, runExclusiveAll, runGeneration, withSubmitLock } = await import('../src/browser/queue.js');
 const { armDownload, DOWNLOAD_DIR, folderIsKept, pruneDownloads } = await import('../src/browser/downloads.js');
 const { browserIdFor, platformOf, profileDirFor, programOf } = await import('../src/browser/profiles.js');
 const { acquireSharedSession, releaseSharedSession, closeSharedSessions, browserFor, noDownloadsPanelArgs, resolveBrowser, sameProcessArgs } = await import('../src/browser/session.js');
+const { visibilityForProvider } = await import('../src/browser/visibility.js');
 const {
   ensureSharedBrowser, readRunInfo, runningBrowsers, writeRunInfo, liveRunInfo, stopSharedBrowser, unpublishIfIdle, withLaunchLock, withLoginWindow, RUN_DIR,
 } = await import('../src/browser/broker.js');
@@ -103,11 +104,44 @@ test('whatever changes a login waits for the videos, too, and for one lock only 
   assert.equal(held, undefined);
   finish();
   await Promise.all([video, logout]);
-  assert.deepEqual(held, ['muse', 'muse-video']);
+  assert.deepEqual(held, ['muse', 'muse-submit', 'muse-video']);
   process.env.WIB_SERIAL = '1';
   assert.deepEqual(loginLocks('muse'), ['all-providers']);
   assert.equal(await runExclusiveAll(loginLocks('muse'), async () => 'no deadlock'), 'no deadlock');
   assert.deepEqual(heldLocks(), []);
+});
+
+test('a video holds up the pictures of its platform only until it has been sent', async (t) => {
+  t.after(() => { delete process.env.WIB_SERIAL; });
+  const trace: string[] = [];
+  let finish!: () => void;
+  const video = runExclusive('flow-video', async () => {
+    await withSubmitLock('flow', async () => {
+      trace.push('form of the video');
+      await delay(50);
+      trace.push('video sent');
+    });
+    await new Promise<void>((r) => (finish = r));
+    trace.push('video done');
+  });
+  const waits: string[] = [];
+  const picture = () => runExclusive('flow', () => withSubmitLock('flow', async () => {
+    assert.deepEqual(heldLocks().map((l) => l.key).sort(), ['flow', 'flow-submit', 'flow-video']);
+    trace.push('picture');
+    throw new Error('expected');
+  }, (msg) => waits.push(msg)));
+  await assert.rejects(picture(), /expected/);
+  assert.match(waits.join(), /flow-submit/);
+  // Whoever is cancelled while waiting for it leaves nothing behind.
+  await withSubmitLock('flow', async () => {
+    await assert.rejects(withSubmitLock('flow', async () => trace.push('never'), undefined, AbortSignal.timeout(20)), { name: 'TimeoutError' });
+  });
+  finish();
+  await video;
+  assert.deepEqual(trace, ['form of the video', 'video sent', 'picture', 'video done']);
+  assert.deepEqual(heldLocks(), []);
+  process.env.WIB_SERIAL = '1';
+  await runExclusive('all-providers', () => withSubmitLock('flow', async () => assert.deepEqual(heldLocks().map((l) => l.key), ['all-providers'], 'no deadlock')));
 });
 
 test('only siblings share a provider lock, and the last sibling releases it', async () => {
@@ -220,11 +254,10 @@ test('login holds the launch lock across idle browser shutdown and the whole win
   assert.equal(fs.existsSync(file), false);
 });
 
-test('shutdown rechecks task ownership and rejects a stale port reused by another browser', async (t) => {
-  const target = { id: 'test', label: 'Test' };
+/** A shared browser that seems to run. `port.answers`: whose browser is found at its port. */
+function seemsToRun(t: TestContext, browserId: string, visibility: string, port = { answers: 'ours' }) {
   const info = {
-    browserId: target.id, keeperPid: 123, browserPid: 456, port: 1234,
-    profileDir: profileDirFor(target.id), visibility: 'visible', startedAt: new Date().toISOString(),
+    browserId, keeperPid: 123, browserPid: 456, port: 1234, profileDir: profileDirFor(browserId), visibility, startedAt: new Date().toISOString(),
   };
   fs.mkdirSync(info.profileDir, { recursive: true });
   fs.writeFileSync(path.join(info.profileDir, 'DevToolsActivePort'), '1234\n/devtools/browser/ours', 'utf-8');
@@ -233,15 +266,21 @@ test('shutdown rechecks task ownership and rejects a stale port reused by anothe
     assert.equal(signal, 0, 'only PID checks are allowed');
     return true;
   });
-  let endpoint = 'someone-else';
   t.mock.method(globalThis, 'fetch', async () =>
-    Response.json({ webSocketDebuggerUrl: `ws://127.0.0.1:1234/devtools/browser/${endpoint}` }));
+    Response.json({ webSocketDebuggerUrl: `ws://127.0.0.1:1234/devtools/browser/${port.answers}` }));
   t.mock.method(chromium, 'connectOverCDP', () => assert.fail('unexpected browser connection'));
+  return info;
+}
+
+test('shutdown rechecks task ownership and rejects a stale port reused by another browser', async (t) => {
+  const target = { id: 'test', label: 'Test' };
+  const port = { answers: 'someone-else' };
+  const info = seemsToRun(t, target.id, 'visible', port);
   assert.equal(await liveRunInfo(target.id), null);
   assert.equal(await stopSharedBrowser(target.id), false);
-  endpoint = 'ours';
+  port.answers = 'ours';
   await runExclusive('task-test', async () => {
-    await assert.rejects(ensureSharedBrowser(target, 'headless'), /shared browser is busy in visible mode/);
+    await assert.rejects(ensureSharedBrowser(target, 'headless', [], 0), /shared browser is busy in visible mode/);
     await assert.rejects(stopSharedBrowser(target.id), /shared browser is busy/);
     await assert.rejects(withLoginWindow(target.id, async () => assert.fail('interrupted a task')), /shared browser is busy/);
     assert.deepEqual(readRunInfo(target.id), info);
@@ -250,6 +289,41 @@ test('shutdown rechecks task ownership and rejects a stale port reused by anothe
       assert.equal(readRunInfo(target.id), null);
     });
   });
+});
+
+test('a task waits until the browser can change its mode, and never holds up those that use it meanwhile', async (t) => {
+  assert.deepEqual([{}, { FLOW_VISIBILITY: 'offscreen' }].map((env) => visibilityForProvider('flow', env)), ['headless', 'offscreen']);
+  const target = { id: 'msedge-flow', label: 'Edge' };
+  const info = seemsToRun(t, target.id, 'headless');
+  const flow = () => heldLocks().find(({ key }) => key === 'flow');
+  let finish = () => {};
+  const video = runExclusive('flow-video', () => new Promise<void>((resolve) => { finish = resolve; }));
+  await until(() => heldLocks().length === 1);
+
+  const wants = (patience: number) => runExclusive('flow', async () => {
+    try {
+      return await ensureSharedBrowser(target, 'offscreen', ['flow'], patience);
+    } finally {
+      assert.equal(flow()?.waiting, undefined, 'from now on its page may be in the browser');
+    }
+  });
+  const picture = wants(20_000);
+  await until(() => !!flow()?.waiting);
+  assert.deepEqual(readRunInfo(target.id), info, 'nobody closes a browser that is in use');
+  await assert.rejects(stopSharedBrowser(target.id), /busy/);
+  // Two that wait would otherwise wait for each other.
+  await withLaunchLock(target.id, async () => {
+    assert.equal(unpublishIfIdle(info, ['flow-video']), true, 'only the task itself is in the browser');
+    writeRunInfo({ ...info, visibility: 'offscreen' });
+  });
+  assert.equal((await picture).visibility, 'offscreen');
+  assert.equal((await ensureSharedBrowser(target, 'headless')).visibility, 'offscreen', 'no window shows in either mode');
+
+  writeRunInfo(info);
+  await assert.rejects(wants(500), /shared browser is busy in headless mode; requested offscreen/);
+  assert.deepEqual([flow(), readRunInfo(target.id)], [undefined, info]);
+  finish();
+  await video;
 });
 
 /** A browser with pages of its own. `folder` lists what happened to its download folder. */

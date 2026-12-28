@@ -1,9 +1,16 @@
 /** Cancelling a task that is waiting or running. The abort reason is what the task rejects with. */
 
 export class CancelledError extends Error {
-  constructor() {
-    super('cancelled');
+  constructor(message = 'cancelled') {
+    super(message);
     this.name = 'CancelledError';
+  }
+}
+
+/** Nobody has cancelled the task: this process ends. A video that has been paid for can be fetched by the next one. */
+export class ProcessEnds extends CancelledError {
+  constructor() {
+    super('this process ends');
   }
 }
 

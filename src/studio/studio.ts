@@ -6,16 +6,19 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { describeError } from '../errors.js';
-import { browserIdFor, profileDirFor } from '../browser/profiles.js';
+import { afterCancel, describeError } from '../errors.js';
 import { resolveBrowser } from '../browser/session.js';
 import { heldLocks, serialMode } from '../browser/queue.js';
-import { FileQuotaStore, QUOTA_STATE_FILE } from '../providers/quota-state.js';
-import { candidatesFor, MAKES, videoChoices, type RouteRequest } from '../providers/router.js';
-import { ASPECT_RATIO, hasModelPicker, MAX_REFERENCES, MODEL_PROVIDERS, PROVIDER_LABEL, ProviderError, PROVIDERS, VIDEO_SECONDS } from '../providers/types.js';
-import { checkSwitchedOn, checkVideo, generate, listModels, makePreviews, quotaCooldowns, routingEnv } from '../runner.js';
+import { checkFlowImage, checkFlowVideo } from '../providers/flow-rules.js';
+import { FileQuotaStore, quotaKey, QUOTA_STATE_FILE } from '../providers/quota-state.js';
+import { DEFAULT_ORDER, MAKES, PROVIDER_CHOICES, takesCredits, videoChoices } from '../providers/router.js';
+import {
+  ASPECT_RATIO, FLOW_IMAGE_MODELS, FLOW_VIDEO_MODELS, flowImageModel, flowVideoModel, hasModelPicker,
+  MODEL_PROVIDERS, MAX_REFERENCES, PROVIDER_LABEL, ProviderError, PROVIDERS, VIDEO_LIMITS, VIDEO_SECONDS, type RunHooks,
+} from '../providers/types.js';
+import { checkSwitchedOn, checkVideo, fetchVideo, finishedVideo, firstChannel, flowInfo, flowJobs, generate, listModels, makePreviews, profiles } from '../runner.js';
 import { InvalidInputError, outputPath } from '../utils/input.js';
-import { defaultOutputDir, polishSetting, promptRule, readSettings, saveSettings, SETTINGS_FILE, TIMEOUT_MS, type Settings } from '../utils/settings.js';
+import { defaultOutputDir, defaultVideoDir, polishSetting, promptRule, readSettings, saveSettings, SETTINGS_FILE, TIMEOUT_MS, type Settings } from '../utils/settings.js';
 import { VERSION } from '../utils/version.js';
 import { Channels } from './channels.js';
 import { JobQueue } from './jobs.js';
@@ -24,21 +27,21 @@ import { Previews } from './previews.js';
 import { openFile, openFolder, openUrl, revealFile } from './shell.js';
 import { fileStamp, JsonStore } from './store.js';
 import { Updates } from './updates.js';
-import { MAX_SELECTION, REASONING, type Channel, type ImageSize, type ImageView, type LibraryItem, type OpName, type Ops, type SavedPrompt, type StudioSettings, type StudioState } from './types.js';
+import { MAX_SELECTION, REASONING, type Channel, type FlowVideos, type ImageSize, type ImageView, type LibraryItem, type OpName, type Ops, type SavedPrompt, type StudioSettings, type StudioState } from './types.js';
 
 // ----- parameters ------------------------------------------------------------------------
 
 const id = z.string().regex(/^[a-z0-9]{8,40}$/, '编号格式不对');
 const ids = z.array(id).min(1).max(MAX_SELECTION);
-const channel = z.enum(PROVIDERS);
-const videoChannel = z.enum(PROVIDERS.filter((p) => MAKES[p].includes('video')));
-const choice = z.enum(['auto', ...PROVIDERS]);
+const channel = z.enum(DEFAULT_ORDER);
+const videoChannel = z.enum(DEFAULT_ORDER.filter((p) => MAKES[p].includes('video')));
+const choice = z.enum(PROVIDER_CHOICES);
 const ratio = z.string().regex(ASPECT_RATIO, '画面比例应为 16:9 这样的格式');
 const tag = z.string().trim().min(1).max(30);
 const nothing = z.object({});
 
 const PARAMS: { [K in OpName]: z.ZodType<Ops[K][0]> } = {
-  state: z.object({ since: z.string().max(100).optional(), waitMs: z.number().int().min(0).max(30_000).optional(), muse: z.boolean().optional() }),
+  state: z.object({ since: z.string().max(100).optional(), waitMs: z.number().int().min(0).max(30_000).optional(), muse: z.boolean().optional(), flow: z.boolean().optional() }),
   list_images: z.object({
     ids: ids.optional(),
     query: z.string().max(200).optional(),
@@ -60,12 +63,15 @@ const PARAMS: { [K in OpName]: z.ZodType<Ops[K][0]> } = {
     allowFallback: z.boolean().optional(),
     aspectRatio: ratio.optional(),
     mode: z.string().trim().max(40).optional(),
+    model: z.enum([...FLOW_IMAGE_MODELS, ...FLOW_VIDEO_MODELS]).optional(),
     reasoning: z.enum(REASONING).optional(),
     polish: z.boolean().optional(),
+    paid: z.boolean().optional(),
     references: z.array(id).max(MAX_REFERENCES, `最多 ${MAX_REFERENCES} 个参考文件`).optional(),
     count: z.number().int().min(1).max(4).optional(),
   }),
   cancel_job: z.object({ id }),
+  resume_job: z.object({ id }),
   delete_jobs: z.object({ ids }),
   import_images: z.object({ files: z.array(z.object({ name: z.string().min(1).max(200), data: z.base64() })).min(1).max(20) }),
   update_images: z.object({
@@ -86,7 +92,8 @@ const PARAMS: { [K in OpName]: z.ZodType<Ops[K][0]> } = {
   }),
   delete_prompts: z.object({ ids }),
   save_settings: z.object({
-    imageModels: z.partialRecord(z.enum(MODEL_PROVIDERS), z.string().trim().min(1).max(40).nullable()).optional(),
+    imageModels: z.partialRecord(z.enum(MODEL_PROVIDERS), z.string().trim().min(1).max(40).nullable())
+      .refine((models) => !models.flow || !!flowImageModel(models.flow), '请选择支持的 Flow 图片模型').optional(),
     preferredProvider: choice.optional(),
     preferredVideoProvider: z.enum(videoChoices()).optional(),
     allowFallback: z.boolean().optional(),
@@ -99,7 +106,7 @@ const PARAMS: { [K in OpName]: z.ZodType<Ops[K][0]> } = {
   clear_cooldown: z.object({ provider: channel }),
   login: z.object({ provider: channel }),
   logout: z.object({ provider: channel }),
-  open: z.object({ target: z.enum(['image', 'player', 'folder', 'studio']), id: id.optional() }),
+  open: z.object({ target: z.enum(['image', 'player', 'folder', 'studio']), id: id.optional(), videosOf: videoChannel.optional() }),
   update: z.object({ reopen: z.boolean().optional() }),
 };
 
@@ -139,18 +146,30 @@ export class Studio {
       if (this.updates.running) throw new Error('the browser is unavailable during updates');
       return makePreviews(files, side, { shared: true, avoid: this.channels.signingIn }, each);
     });
+    const onAttempt: RunHooks['onAttempt'] = (channel, error) => this.attempted(channel, error);
     this.jobs = new JobQueue({
       file: path.join(dir, 'jobs.json'),
-      generate: (route, request, hooks, batchId) => {
+      generate: (route, { id: idempotencyKey, batchId, request }, hooks) => {
         const references = this.references(request).map((i) => i.path);
         const { kind, prompt, aspectRatio, durationSec, mode, reasoning } = request;
-        const input = { kind, prompt, referenceImages: references, aspectRatio, durationSec, mode, reasoning };
-        return generate(route, input, { ...hooks, requireSelection: true, onAttempt: (channel, error) => this.attempted(channel, error) },
-          { shared: true, parallel: batchId });
+        const input = {
+          kind, prompt, referenceImages: references, aspectRatio, durationSec, mode, reasoning,
+          // Whoever asks for the same video again joins the one that is being paid for. In a batch each is one of its own.
+          ...(kind === 'video' ? { flowVideo: { model: flowVideoModel(request.model), ...(batchId ? { idempotencyKey } : {}) } }
+            : { model: flowImageModel(request.model) }),
+        };
+        return generate(route, input, { ...hooks, requireSelection: true, onAttempt }, { shared: true, parallel: batchId });
+      },
+      fetch: (videoJob, hooks) => fetchVideo(videoJob, { ...hooks, onAttempt }, { shared: true }),
+      cancelVideo: async (videoJob) => {
+        const job = await flowJobs().cancel(videoJob);
+        if (job.status !== 'done') return afterCancel(job);
+        await finishedVideo(job);
+        return '它在取消之前就已经做完了，视频已放进素材库。';
       },
       idsOf: (files) => this.library.byPath(files).map((i) => i.id),
       describe: describeError,
-      firstChannel: (route) => firstChannel(route, this.browser.museProfile),
+      firstChannel: (route) => firstChannel(route, this.browser.profileOf),
       onHold: (channel) => this.channels.changingSession(channel),
       onChange: this.changed,
       onDone: (job) => {
@@ -160,8 +179,9 @@ export class Studio {
     });
   }
 
-  /** Images made before the library existed appear in it once. */
+  /** Goes on with the videos that are paid for. Images made before the library existed appear in it once. */
   async start(): Promise<void> {
+    this.jobs.start();
     this.updates.checkIfDue();
     this.updateTimer ??= setInterval(() => this.updates.checkIfDue(), 3600_000).unref();
     await this.library.firstScan(defaultOutputDir());
@@ -273,6 +293,7 @@ export class Studio {
     const env = process.env;
     const fixed = (name: string) => (env[name]?.trim() ? name : undefined);
     const outputDir = fixed('WEB_IMAGE_OUTPUT_DIR') ?? fixed('WIB_OUTPUT_DIR');
+    const order = fixed('DEFAULT_IMAGE_PROVIDER_ORDER') ?? fixed('DEFAULT_PROVIDER_ORDER');
     const promptPolish = polishSetting(env, saved) ?? false;
     return {
       preferredProvider: saved.preferredProvider ?? 'auto',
@@ -287,7 +308,7 @@ export class Studio {
       fixedBy: {
         ...(fixed('DISABLED_PROVIDERS') ? { enabled: 'DISABLED_PROVIDERS' } : {}),
         ...(fixed('DISABLED_VIDEO_PROVIDERS') ? { enabledForVideo: 'DISABLED_VIDEO_PROVIDERS' } : {}),
-        ...(fixed('DEFAULT_PROVIDER_ORDER') ? { preferredProvider: 'DEFAULT_PROVIDER_ORDER' } : {}),
+        ...(order ? { preferredProvider: order } : {}),
         ...(fixed('DEFAULT_VIDEO_PROVIDER_ORDER') ? { preferredVideoProvider: 'DEFAULT_VIDEO_PROVIDER_ORDER' } : {}),
         ...(fixed('PROMPT_POLISH') ? { promptPolish: 'PROMPT_POLISH' } : {}),
         ...(outputDir ? { outputDir } : {}),
@@ -295,10 +316,20 @@ export class Studio {
     };
   }
 
-  /** Pages up to 0.6.0 stop working when they are given a channel they have no models for. */
-  private snapshot(muse = false): StudioState {
+  /** What a page has to tell about videos that take credits. A limit that makes no sense allows none. */
+  private flowVideos(): FlowVideos {
+    const info = flowInfo();
+    const folder = defaultVideoDir('flow');
+    if (typeof info === 'string') return { most: 0, folder };
+    return { most: info.allowVideoSpend ? info.maxCreditsPerCall : 0, left: info.credits?.amount, folder };
+  }
+
+  /** Pages from before Muse (0.6.0) or Flow (0.11.1) stop working when they are given a channel they have no models for. */
+  private snapshot({ muse, flow }: Ops['state'][0]): StudioState {
     const jobs = this.jobs.list();
     const settings = this.settings();
+    const unknown: readonly unknown[] = [...(muse ? [] : ['muse']), ...(muse && flow ? [] : ['flow'])];
+    for (const name of ['preferredProvider', 'preferredVideoProvider'] as const) if (unknown.includes(settings[name])) settings[name] = 'auto';
     const shown = this.library.get(jobs.flatMap((j) => [...j.images, ...(j.request.references ?? [])]));
     return {
       ...this.rev(),
@@ -306,14 +337,22 @@ export class Studio {
       serial: serialMode(),
       jobs,
       images: Object.fromEntries(shown.map((i) => [i.id, this.view(i)])),
-      channels: this.channels.view().filter((c) => muse || c.id !== 'muse'),
-      videoChannel: firstChannel({ kind: 'video' }, this.browser.museProfile),
-      settings: muse || settings.preferredProvider !== 'muse' ? settings : { ...settings, preferredProvider: 'auto' },
+      channels: this.channels.view().filter((c) => !unknown.includes(c.id)),
+      ...(unknown.includes('flow') ? { videoChannel: this.videoChannel({}) } : {
+        videoChannel: this.videoChannel({ paid: true }), clipChannel: this.videoChannel({ paid: true, clips: true }), flow: this.flowVideos(),
+      }),
+      settings,
       prompts: [...this.prompts.read()].reverse(),
       browser: this.browser.label,
       imageCount: this.library.size,
       update: this.updates.view(),
     };
+  }
+
+  /** Who makes a video that names no channel. Not all of them do it without credits, or take a clip. */
+  private videoChannel({ paid, clips }: { paid?: boolean; clips?: boolean }): Channel | undefined {
+    const cannot = PROVIDERS.filter((p) => (!paid && takesCredits(p)) || (clips && VIDEO_LIMITS[p]?.references?.clips === 0));
+    return firstChannel({ kind: 'video', cannot }, this.browser.profileOf);
   }
 
   /** A generation also shows whether the platform is signed in. */
@@ -333,7 +372,7 @@ export class Studio {
   }
 
   private readonly ops: { [K in OpName]: (p: Ops[K][0]) => Promise<Ops[K][1]> } = {
-    state: async ({ since, waitMs = 0, muse }) => {
+    state: async ({ since, waitMs = 0, ...page }) => {
       const until = Date.now() + waitMs;
       while (since === this.rev().rev && Date.now() < until) {
         await new Promise<void>((resolve) => {
@@ -346,7 +385,7 @@ export class Studio {
           this.waiting.add(wake);
         });
       }
-      return this.snapshot(muse);
+      return this.snapshot(page);
     },
     list_images: async (query) => {
       const page = this.library.list(query);
@@ -358,6 +397,7 @@ export class Studio {
       return this.channels.view();
     },
     list_models: async ({ provider }) => {
+      if (provider === 'flow') return [...FLOW_IMAGE_MODELS];
       if (!hasModelPicker(provider)) return [];
       if (this.channels.changingSession(provider)) throw new InvalidInputError('请等登录或退出完成后再刷新模型。');
       const reading = this.modelReads.get(provider);
@@ -370,15 +410,19 @@ export class Studio {
       await this.updates.look();
       return this.updates.view();
     },
-    generate: async (request) => {
+    generate: async ({ paid, ...request }) => {
       const video = request.kind === 'video';
-      const { provider } = request;
       // A page can still submit a stale draft or retry a channel that has been switched off since.
       checkSwitchedOn(request);
+      const { provider = 'auto' } = request;
       if (request.durationSec && !video) throw new InvalidInputError('只有视频可以指定时长。');
-      if (video && (request.mode || request.reasoning)) throw new InvalidInputError('生成视频时由渠道自己选用模型，没有模型和推理强度可选。');
-      if (provider && provider !== 'auto' && !hasModelPicker(provider) && (request.mode || request.reasoning)) {
-        throw new InvalidInputError(`${PROVIDER_LABEL[provider]} 会自己选用模型，没有模型和推理强度可选。`);
+      if (request.model && (provider !== 'flow' || !(video ? flowVideoModel(request.model) : flowImageModel(request.model)))) {
+        throw new InvalidInputError('model 仅支持与当前任务类型匹配的 Flow 模型，请检查渠道和模型。');
+      }
+      if (request.mode || request.reasoning) {
+        if (provider === 'flow') throw new InvalidInputError('Flow 请用 model 指定模型，不支持 mode 或推理强度。');
+        if (video) throw new InvalidInputError('生成视频时由渠道自己选用模型，没有模型和推理强度可选。');
+        if (provider !== 'auto' && !hasModelPicker(provider)) throw new InvalidInputError(`${PROVIDER_LABEL[provider]} 会自己选用模型，没有模型和推理强度可选。`);
       }
       if (request.reasoning && (!request.provider || request.provider === 'auto')) throw new InvalidInputError('请先选择推理强度对应的渠道。');
       if (request.provider === 'gemini' && (request.reasoning === 'instant' || request.reasoning === 'max')) {
@@ -386,15 +430,28 @@ export class Studio {
       }
       const references = request.references?.length ? this.references(request) : [];
       if (references.length) request.references = references.map((item) => item.id);
-      const channel = video && firstChannel(request, this.browser.museProfile);
-      if (channel) {
+      if (video) {
         const clips = references.filter((item) => item.kind === 'video').length;
-        checkVideo(channel, { aspectRatio: request.aspectRatio, pictures: references.length - clips, clips });
-      }
+        const auto = this.videoChannel({ paid });
+        const channel = provider !== 'auto' ? provider : this.videoChannel({ paid, clips: clips > 0 }) ?? auto;
+        if (!channel) {
+          throw new InvalidInputError('现在启用的视频渠道只有 Flow，它的视频要用积分。', ['在生图工作室的「设置 → 渠道管理」里打开 Muse 或 Gemini 的视频开关并保存。']);
+        }
+        checkVideo(channel, { aspectRatio: request.aspectRatio, durationSec: request.durationSec, pictures: references.length - clips, clips });
+        if (channel === 'flow') checkFlowVideo({
+          model: flowVideoModel(request.model), durationSeconds: request.durationSec, mode: references.length > 1 ? 'ingredients' : undefined,
+        });
+        // A page that does not know of credits has shown this one to its user: no other one may take over later.
+        if (!paid || (provider === 'auto' && channel !== auto)) request.provider = channel;
+      } else if (provider === 'flow') checkFlowImage({ model: flowImageModel(request.model), aspectRatio: request.aspectRatio });
       return this.jobs.submit(request);
     },
     cancel_job: async ({ id: job }) => {
       await this.jobs.cancel(job);
+      return null;
+    },
+    resume_job: async ({ id: job }) => {
+      await this.jobs.resume(job);
       return null;
     },
     delete_jobs: async ({ ids: jobs }) => {
@@ -423,7 +480,9 @@ export class Studio {
       }
     },
     scan_folder: async () => {
-      const added = await this.library.scan(defaultOutputDir());
+      let added = 0;
+      // Videos may have a folder of their own.
+      for (const dir of new Set([defaultOutputDir(), defaultVideoDir(), defaultVideoDir('flow')])) added += await this.library.scan(dir);
       this.changed();
       return { added };
     },
@@ -482,7 +541,7 @@ export class Studio {
       return this.settings();
     },
     clear_cooldown: async ({ provider }) => {
-      await new FileQuotaStore().clear(provider);
+      for (const kind of MAKES[provider]) await new FileQuotaStore().clear(quotaKey(provider, kind));
       this.changed();
       return null;
     },
@@ -496,9 +555,9 @@ export class Studio {
       this.channels.logout(provider);
       return null;
     },
-    open: async ({ target, id: image }) => {
+    open: async ({ target, id: image, videosOf }) => {
       if (target === 'studio') openUrl(this.studioUrl());
-      else if (target === 'folder') openFolder(outputPath(defaultOutputDir()));
+      else if (target === 'folder') openFolder(outputPath(videosOf ? defaultVideoDir(videosOf) : defaultOutputDir()));
       else {
         const [item] = this.library.get(image ? [image] : []);
         if (!item || !fs.existsSync(item.path)) throw new InvalidInputError('文件已被移动或删除。');
@@ -527,20 +586,11 @@ export class Studio {
   };
 }
 
-/** Where a request starts: auto skips a platform that ran out of quota a moment ago (router.ts). */
-function firstChannel(route: RouteRequest, museProfile: string | null): Channel | undefined {
-  const saved = readSettings();
-  const candidates = candidatesFor({ ...route, allowFallback: route.allowFallback ?? saved.allowFallback }, routingEnv(saved, museProfile));
-  if (candidates.length < 2 || (route.provider ?? 'auto') !== 'auto') return candidates[0];
-  const cooling = quotaCooldowns(candidates);
-  return candidates.find((p) => !cooling[p]) ?? candidates[0];
-}
-
-function browserInfo(): { label: string; program: string | null; museProfile: string | null } {
+function browserInfo(): { label: string; program: string | null; profileOf: (channel: Channel) => string | null } {
   try {
-    const { label, id: program, cdpUrl } = resolveBrowser();
-    return { label, program, museProfile: cdpUrl ? null : profileDirFor(browserIdFor(program, 'muse')) };
+    const program = resolveBrowser();
+    return { label: program.label, program: program.id, profileOf: profiles(program) };
   } catch {
-    return { label: '没有找到 Edge / Chrome / Brave', program: null, museProfile: null };
+    return { label: '没有找到 Edge / Chrome / Brave', program: null, profileOf: () => null };
   }
 }

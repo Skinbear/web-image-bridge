@@ -3,7 +3,7 @@
  * 一键部署菜单 / setup menu. Uses Node built-ins only: it runs before `npm install`.
  *
  *   node scripts/setup.mjs                 menu
- *   node scripts/setup.mjs install [--login chatgpt|gemini|muse|all|none] [--polish on|off] [--connect claude,claude-code,dsh,chatgpt,antigravity,kimi-code|none] [--no-shortcut]
+ *   node scripts/setup.mjs install [--login chatgpt|gemini|flow|muse|all|none] [--polish on|off] [--connect claude,claude-code,dsh,chatgpt,antigravity,kimi-code|none] [--no-shortcut]
  *   node scripts/setup.mjs uninstall [--yes] [--keep-data]
  *   node scripts/setup.mjs studio | login | polish | connect | generate | video | status | check-update | update
  *
@@ -560,9 +560,9 @@ function checkBrowser() {
 }
 
 const LOGIN_ZH = { logged_in: green('已登录'), logged_out: red('未登录'), captcha_required: yellow('需要人机验证'), unknown: yellow('未知（页面没有正常加载）') };
-const NAME = { chatgpt: 'ChatGPT', gemini: 'Gemini', muse: 'Muse' };
-/** Pictures do not need this one, so it is no failure when nobody signs in to it. */
-const EXTRA = 'muse';
+const NAME = { chatgpt: 'ChatGPT', gemini: 'Gemini', flow: 'Flow', muse: 'Muse' };
+/** What one gets from them. Pictures do not need them, so it is no failure when nobody signs in to them. */
+const EXTRA = { flow: '多一个不用积分的图片渠道，也能用账号积分生成视频', muse: '多一个生成视频和图片的渠道' };
 const hasProfile = () => {
   const dir = path.join(APP_HOME, 'profiles');
   return fs.existsSync(dir) && fs.readdirSync(dir).length > 0;
@@ -574,8 +574,9 @@ function showStatus(which = 'all') {
   if (!status?.login) return bad('检查失败，请稍后在菜单里再试一次');
   for (const [p, label] of Object.entries(NAME)) {
     if (which !== 'all' && p !== which) continue;
-    const skipped = which === 'all' && p === EXTRA && status.login[p] === 'logged_out';
-    say(`  ${label.padEnd(8)} ${skipped ? dim('未登录（可选，多一个生成视频和图片的渠道）') : LOGIN_ZH[status.login[p]] ?? status.login[p]}`);
+    const skipped = which === 'all' && EXTRA[p] && status.login[p] === 'logged_out';
+    const credits = p === 'flow' && status.login[p] === 'logged_in' ? status.flow?.credits?.amount : undefined;
+    say(`  ${label.padEnd(8)} ${skipped ? dim(`未登录（可选，${EXTRA[p]}）`) : LOGIN_ZH[status.login[p]] ?? status.login[p]}${credits === undefined ? '' : `（剩余 ${credits} 积分）`}`);
   }
   return status;
 }
@@ -586,22 +587,23 @@ async function doLogin(preset) {
     (await choose('要登录哪个平台？（需要你自己的账号，密码只在官网页面里输入）', [
       ['chatgpt', 'ChatGPT（OpenAI）：图片'],
       ['gemini', 'Gemini（Google）：图片和视频（个人账号生成视频需要 Google AI 会员）'],
+      ['flow', 'Flow（Google，flow.google.com）：图片不用积分，视频要用账号里的积分'],
       ['muse', 'Muse（Meta，muse.ai）：视频和图片'],
-      ['all', '全部登录（额度用完时可自动切换；Muse 可以跳过）'],
+      ['all', '全部登录（额度用完时可自动切换；Flow 和 Muse 可以跳过）'],
       ['none', '暂时不登录'],
     ], 1));
   if (which === 'none') return true;
   // The platform the user picked goes first; with all of them, the default order (ChatGPT first) applies.
-  // Who adds Muse for its videos keeps the platform for pictures.
-  if ((which !== EXTRA || !hasProfile()) && !cli(['config', '--provider', which === 'all' ? 'auto' : which]).ok) return bad('图片默认渠道保存失败');
+  // Who adds Flow or Muse keeps the platform for pictures.
+  if ((!EXTRA[which] || !hasProfile()) && !cli(['config', '--provider', which === 'all' ? 'auto' : which]).ok) return bad('图片默认渠道保存失败');
   const all = which === 'all';
-  say(`\n${all ? '每个平台使用自己的浏览器窗口，会按 ChatGPT、Gemini、Muse 的顺序依次打开' : '正在打开一个浏览器窗口'}：
+  say(`\n${all ? `每个平台使用自己的浏览器窗口，会按 ${Object.values(NAME).join('、')} 的顺序依次打开` : '正在打开一个浏览器窗口'}：
   1. 在网页里正常登录${all ? '，不需要的平台可以跳过' : ` ${NAME[which]}`}
   2. ${bold('登录完成后，把这个浏览器窗口关掉')}，${all ? '下一个会自动打开。要跳过一个平台，也是直接关掉它的窗口' : '这里会自动继续'}`);
   if (!cli(['login', '-P', which]).ok) return bad('登录窗口没有正常打开，可以稍后在菜单里重试');
   const status = showStatus(which);
   if (!status) return false;
-  const asked = all ? Object.keys(NAME).filter((p) => p !== EXTRA) : [which];
+  const asked = all ? Object.keys(NAME).filter((p) => !EXTRA[p]) : [which];
   const missing = asked.filter((p) => status.login[p] !== 'logged_in');
   const names = missing.map((p) => NAME[p]).join('、');
   if (missing.length === asked.length) return bad(`${names} 还没有登录成功，可以在菜单里选「登录账号」重试`);
@@ -662,6 +664,13 @@ function doStudio() {
 }
 
 async function doGenerate(video = false) {
+  const { videoProviders, flow } = (video && cliJson(['status', '--json'])) || {};
+  if (videoProviders?.[0] === 'flow') {
+    const left = flow.credits ? `，上次查到还剩 ${flow.credits.amount}` : '';
+    if (!(await yes(`这次由 Flow 生成，会用掉账号里的积分（最多 ${flow.maxCreditsPerCall}${left}）。继续吗？`))) {
+      return say(dim('没有生成。要换成不用积分的渠道：打开生图工作室，在「设置」里选视频默认渠道'));
+    }
+  }
   const prompt = await readLine(video ? '想看什么样的视频？（直接回车使用示例） ' : '想画什么？（直接回车使用示例） ');
   say(dim(`正在后台生成，约 ${video ? '1～5 分钟' : '30 秒～4 分钟'}，请不要关闭窗口……`));
   // On failure the CLI prints the reason and the recovery steps on stderr.
@@ -816,7 +825,7 @@ function tryRemove(target, label) {
   if (!fs.existsSync(target)) return true;
   try {
     // The output folder is configurable. Never wipe it or a nested installation as application data.
-    const protectedDirs = [ROOT, HOME, settings().outputDir, process.env.WEB_IMAGE_OUTPUT_DIR, process.env.WIB_OUTPUT_DIR];
+    const protectedDirs = [ROOT, HOME, settings().outputDir, process.env.WEB_IMAGE_OUTPUT_DIR, process.env.WIB_OUTPUT_DIR, process.env.WEB_VIDEO_OUTPUT_DIR];
     const dir = fs.realpathSync(target);
     if (!fs.lstatSync(target).isDirectory()) return bad(`不是普通目录，已保留：${target}`);
     for (const value of protectedDirs) {
@@ -825,7 +834,7 @@ function tryRemove(target, label) {
       if (!fs.existsSync(folder)) continue;
       const relative = path.relative(dir, fs.realpathSync(folder));
       if (!path.isAbsolute(relative) && relative.split(path.sep)[0] !== '..') {
-        return bad(`目录中包含图片保存位置、安装目录或用户主目录，已保留：${target}`);
+        return bad(`目录中包含图片保存位置、视频保存位置、安装目录或用户主目录，已保留：${target}`);
       }
     }
     fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
@@ -883,7 +892,7 @@ async function doUninstall(opt = {}) {
   step('卸载');
   const { run } = updateNotes();
   if (run?.status === 'running' && pidAlive(run.pid)) return bad('正在更新程序，请等更新结束后再卸载。');
-  say('会从 AI 客户端里移除，并删除依赖、编译文件、配置备份、Skill、日志和桌面快捷方式。已生成的图片会保留。');
+  say('会从 AI 客户端里移除，并删除依赖、编译文件、配置备份、Skill、日志和桌面快捷方式。已生成的图片和视频会保留。');
   say(`未改动的安装目录（含源码）会移入回收站：${ROOT}`);
   let wipe = !opt['keep-data'];
   if (!opt.yes) {
@@ -932,7 +941,7 @@ async function doUninstall(opt = {}) {
 // ---------------------------------------------------------------------------
 
 function banner(inst) {
-  say(`\n${bold('web-image-bridge')} ${dim(`v${version()}`)}  用你自己的 ChatGPT / Gemini / Muse 账号生成图片和视频`);
+  say(`\n${bold('web-image-bridge')} ${dim(`v${version()}`)}  用你自己的 ${Object.values(NAME).join(' / ')} 账号生成图片和视频`);
   say(dim('────────────────────────────────────────────'));
   say(`  安装状态     ${inst ? green('已安装') : yellow('未安装')}`);
   if (!inst) return;
@@ -955,8 +964,8 @@ async function menu() {
       ? [
           ['studio', '打开生图工作室（图片 / 视频 / 素材库 / 设置）'],
           ['generate', '生成图片'],
-          ['video', '生成视频（Muse / Gemini）'],
-          ['login', '登录账号（ChatGPT / Gemini / Muse）'],
+          ['video', '生成视频（Flow / Muse / Gemini）'],
+          ['login', `登录账号（${Object.values(NAME).join(' / ')}）`],
           ['polish', '提示词润色 开 / 关'],
           ['connect', '接入 AI 客户端（ChatGPT / Antigravity / Kimi Code / Claude 等）'],
           ['status', '检查登录状态'],

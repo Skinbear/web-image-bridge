@@ -92,18 +92,23 @@ try {
   const list = await request(2, 'tools/list', {});
   const tools = list.result?.tools ?? [];
   const names = tools.map((t) => t.name).sort();
-  check('exactly the expected tools', JSON.stringify(names) === JSON.stringify(['check_web_image_auth', 'generate_web_image', 'generate_web_video', 'query_web_image_studio', 'update_web_image_studio']), names.join(', '));
+  check('exactly the expected tools', JSON.stringify(names) === JSON.stringify([
+    'cancel_media_task', 'check_media_auth', 'check_web_image_auth', 'generate_web_image', 'generate_web_video', 'get_media_task', 'query_web_image_studio', 'update_web_image_studio',
+  ]), names.join(', '));
 
   const gen = tools.find((t) => t.name === 'generate_web_image');
   const gp = gen?.inputSchema?.properties ?? {};
-  const expected = ['provider', 'allow_fallback', 'prompt', 'output_dir', 'filename', 'reference_images', 'aspect_ratio', 'mode', 'timeout_ms', 'return_preview'];
+  const expected = [
+    'provider', 'allow_fallback', 'prompt', 'output_dir', 'filename', 'reference_images', 'aspect_ratio', 'mode', 'model', 'resolution', 'count', 'timeout_ms', 'return_preview',
+  ];
   check('generate_web_image has exactly the expected parameters', Object.keys(gp).length === expected.length && expected.every((k) => k in gp), Object.keys(gp).join(', '));
   check('generate_web_image requires only prompt', JSON.stringify(gen?.inputSchema?.required ?? []) === JSON.stringify(['prompt']), JSON.stringify(gen?.inputSchema?.required));
-  check('provider enum = auto | chatgpt | gemini | muse, default auto', JSON.stringify(gp.provider?.enum) === JSON.stringify(['auto', 'chatgpt', 'gemini', 'muse']) && gp.provider?.default === 'auto');
+  check('provider enum = auto | chatgpt | gemini | flow | muse, default auto', JSON.stringify(gp.provider?.enum) === JSON.stringify(['auto', 'chatgpt', 'gemini', 'flow', 'muse']) && gp.provider?.default === 'auto');
+  check('nothing chooses a model or more than one picture by itself', ['model', 'resolution', 'count'].every((k) => gp[k]?.default === undefined) && gp.count?.maximum === 4);
   check('allow_fallback is an optional boolean: the saved setting applies when it is left out', gp.allow_fallback?.type === 'boolean' && gp.allow_fallback?.default === undefined);
   check('aspect_ratio has a W:H pattern', typeof gp.aspect_ratio?.pattern === 'string');
   check('timeout_ms bounded 30000..900000', gp.timeout_ms?.minimum === 30000 && gp.timeout_ms?.maximum === 900000);
-  check('reference_images is a string array', gp.reference_images?.type === 'array' && gp.reference_images?.items?.type === 'string');
+  check('reference_images is a string array of up to 14', gp.reference_images?.type === 'array' && gp.reference_images?.items?.type === 'string' && gp.reference_images?.maxItems === 14);
   const op = gen?.outputSchema?.properties ?? {};
   check('generate_web_image declares outputSchema with routing fields', ['savedFiles', 'actualProvider', 'attemptedProviders', 'fallbackReason'].every((k) => k in op));
   check('generate_web_image returns ready-made markdown', 'markdown' in op && /markdown[^。]*原样粘贴/.test(gen?.description ?? ''));
@@ -112,17 +117,33 @@ try {
 
   const video = tools.find((t) => t.name === 'generate_web_video');
   const vp = video?.inputSchema?.properties ?? {};
-  const wanted = ['provider', 'prompt', 'reference_files', 'aspect_ratio', 'duration_seconds', 'output_dir', 'filename', 'timeout_ms', 'return_preview'];
+  const wanted = [
+    'provider', 'prompt', 'reference_files', 'first_frame', 'last_frame', 'aspect_ratio', 'duration_seconds', 'resolution', 'model', 'mode', 'count', 'dry_run', 'max_credits',
+    'idempotency_key', 'project_url', 'wait_seconds', 'output_dir', 'filename', 'timeout_ms', 'return_preview',
+  ];
   check('generate_web_video has exactly the expected parameters', Object.keys(vp).length === wanted.length && wanted.every((k) => k in vp), Object.keys(vp).join(', '));
   check('generate_web_video requires only prompt', JSON.stringify(video?.inputSchema?.required ?? []) === JSON.stringify(['prompt']));
-  check('generate_web_video provider enum = auto | muse | gemini, default auto', JSON.stringify(vp.provider?.enum) === JSON.stringify(['auto', 'muse', 'gemini']) && vp.provider?.default === 'auto');
+  check('generate_web_video provider enum = auto | flow | muse | gemini, default auto', JSON.stringify(vp.provider?.enum) === JSON.stringify(['auto', 'flow', 'muse', 'gemini']) && vp.provider?.default === 'auto');
   check('generate_web_video says who made it', 'provider' in (video?.outputSchema?.properties ?? {}));
-  check('duration_seconds bounded 4..30', vp.duration_seconds?.minimum === 4 && vp.duration_seconds?.maximum === 30);
-  check('generate_web_video can answer "running" and says how to go on', JSON.stringify(video?.outputSchema?.properties?.status?.enum) === JSON.stringify(['done', 'running']) && /完全相同的参数再调用一次/.test(video?.description ?? ''));
+  check('duration_seconds bounded 3..30', vp.duration_seconds?.minimum === 3 && vp.duration_seconds?.maximum === 30);
+  const vo = video?.outputSchema?.properties ?? {};
+  check('generate_web_video can answer "running" and says how to go on', JSON.stringify(vo.status?.enum) === JSON.stringify(['done', 'running', 'dry_run', 'canceled']) && /get_media_task（job_id 原样填）继续等/.test(video?.description ?? ''));
+  check('generate_web_video tells what it has cost', ['job_id', 'charged', 'estimatedCredits', 'project_url'].every((k) => k in vo) && /绝对不要再提交一次/.test(video?.description ?? ''));
+  const task = tools.find((t) => t.name === 'get_media_task');
+  const cancel = tools.find((t) => t.name === 'cancel_media_task');
+  const waits = (tool) => {
+    const { default: usual, minimum, maximum } = tool?.inputSchema?.properties?.wait_seconds ?? {};
+    return usual === 35 && minimum === 1 && maximum === 45;
+  };
+  check('a call for a video waits 35 s, 45 s at the most', waits(video) && waits(task));
+  check('get_media_task takes job_id or project_url, and never submits', ['job_id', 'project_url'].every((k) => k in (task?.inputSchema?.properties ?? {})) && !(task?.inputSchema?.required ?? []).length && /绝不会重新提交/.test(task?.description ?? ''));
+  check('cancel_media_task says that credits are not refunded', JSON.stringify(cancel?.inputSchema?.required) === '["job_id"]' && /不会因为取消而退回/.test(cancel?.description ?? '') && cancel?.annotations?.destructiveHint === true);
   check('generate_web_video states how to write the prompt', /提示词润色：已(开启|关闭)。/.test(video?.description ?? ''));
 
   const auth = tools.find((t) => t.name === 'check_web_image_auth');
-  check('check_web_image_auth provider enum = gemini | chatgpt | muse | all', JSON.stringify(auth?.inputSchema?.properties?.provider?.enum) === JSON.stringify(['gemini', 'chatgpt', 'muse', 'all']));
+  const alias = tools.find((t) => t.name === 'check_media_auth');
+  check('check_web_image_auth provider enum = gemini | chatgpt | muse | flow | all', JSON.stringify(auth?.inputSchema?.properties?.provider?.enum) === JSON.stringify(['gemini', 'chatgpt', 'muse', 'flow', 'all']));
+  check('check_media_auth is the same tool', JSON.stringify(alias?.inputSchema) === JSON.stringify(auth?.inputSchema) && alias?.annotations?.readOnlyHint === true);
   check('check_web_image_auth has no required params', !(auth?.inputSchema?.required ?? []).length);
 
   // The page in Claude names these tools; it may only look without asking the user when a tool is marked read-only.
@@ -157,6 +178,13 @@ try {
       [10, 'duration_seconds', { prompt: 'x', duration_seconds: 31 }, 'generate_web_video'],
       [11, 'reference_files', { prompt: 'x', reference_files: [notMedia] }, 'generate_web_video'],
       [12, 'provider', { prompt: 'x', provider: 'chatgpt' }, 'generate_web_video'],
+      [13, 'wait_seconds', { prompt: 'x', wait_seconds: 60 }, 'generate_web_video'],
+      [14, 'count', { prompt: 'x', count: 5 }],
+      [15, 'mode', { prompt: 'x', provider: 'flow', mode: 'frames' }, 'generate_web_video'],
+      [16, 'model', { prompt: 'x', provider: 'muse', model: 'veo-3.1-lite' }, 'generate_web_video'],
+      [17, 'project_url', { project_url: 'https://flow.google.com.evil.example/project/a' }, 'get_media_task'],
+      [18, 'job_id', { job_id: '../../settings' }, 'get_media_task'],
+      [19, 'job_id', { job_id: 'zzzzzzzzzzzz' }, 'cancel_media_task'],
     ]) {
       const reply = await request(id, 'tools/call', { name, arguments: args });
       const message = reply.error?.message ?? reply.result?.content?.[0]?.text ?? '';

@@ -1,9 +1,9 @@
 /** The form of a workbench. Pictures and videos have one each: what is written in one does not touch the other. */
 import { useCallback, useState } from 'preact/hooks';
-import { ASPECT_RATIO, hasModelPicker, VIDEO_LIMITS, VIDEO_RATIOS, VIDEO_SECONDS, type VideoLimits } from '../providers/types.js';
+import { ASPECT_RATIO, flowImageModel, flowLengths, hasModelPicker, VIDEO_LIMITS, VIDEO_RATIOS, VIDEO_SECONDS, type VideoLimits } from '../providers/types.js';
 import type { ChannelChoice, ChannelView, ImageView, Kind } from '../studio/types.js';
-import { canReference, CHANNELS, isUsable, LENGTHS, MAX_REFERENCES, siteName, UNIT, useDraft, useReady, type Draft } from './app.js';
-import { automaticModel, ModelPicker } from './models.js';
+import { canReference, CHANNELS, creditsNote, isUsable, LENGTHS, MAX_REFERENCES, siteName, UNIT, useDraft, useReady, type Draft } from './app.js';
+import { automaticModel, FlowVideoPicker, ModelPicker } from './models.js';
 import { Button, channelStatus, Choice, FileButton, mediaFiles, memo, Submit, Switch, Thumb, useWorking } from './parts.js';
 const RATIOS = ['1:1', '4:3', '3:4', '3:2', '2:3', '16:9', '9:16'];
 /** As long as no channel is chosen that could make the video. */
@@ -51,8 +51,8 @@ const References = memo(function References({ kind, images, most }: { kind: Kind
   const video = kind === 'video';
   // Claude's page has no way to hand over a file of that size.
   const videos = video && host.kind !== 'claude';
-  const now = !images.length ? video ? '可不加；可用图片，也可用视频' : '可拖入或粘贴图片'
-    : most ? `最多 ${most.pictures} 张图片和 ${most.clips} 段视频` : `${images.length} / ${MAX_REFERENCES}`;
+  const now = !images.length ? !video ? '可拖入或粘贴图片' : most?.clips === 0 ? '可不加；只能用图片' : '可不加；可用图片，也可用视频'
+    : most ? `最多 ${most.pictures} 张图片${most.clips ? `和 ${most.clips} 段视频` : '，不能用视频'}` : `${images.length} / ${MAX_REFERENCES}`;
   return (
     <fieldset class="field">
       <legend>{video ? '参考' : '参考图'} <small data-bad={tooMany(images, most) || undefined}>{now}</small></legend>
@@ -104,25 +104,33 @@ export function Composer({ kind }: { kind: Kind }) {
   const unavailable = draft.provider !== 'auto' && !selected?.on[kind];
   /** The only one that "auto" can mean. */
   const only = usable.length === 1 ? usable[0] : enabled.length === 1 ? enabled[0] : undefined;
-  // The one whose turn it is, when that is certain. A picture may go on with another channel, a video never does: the service says which one makes it.
-  const auto = video ? enabled.find((c) => c.id === state.videoChannel) ?? enabled[0] : only;
+  // The one whose turn it is, when that is certain. A picture may go on with another channel. For a video the service says which one makes it.
+  const withClip = video && references.some((r) => r.kind === 'video');
+  const auto = video ? enabled.find((c) => c.id === ((withClip && state.clipChannel) || state.videoChannel)) ?? enabled[0] : only;
   const channel = unavailable ? undefined : draft.provider !== 'auto' ? selected : auto;
-  /** It chooses the model by itself. */
-  const plain = channel && (video || !hasModelPicker(channel.id)) ? channel : undefined;
-  const mode = !video && !plain && draft.provider !== 'auto' ? draft.mode ?? settings.imageModels?.[draft.provider] : undefined;
-  const reasoning = plain || draft.provider === 'auto' || automaticModel(draft.provider, mode) ? undefined : draft.reasoning;
-  const allowFallback = usable.length > 1 && (draft.allowFallback ?? settings.allowFallback);
+  const showModels = !video && !unavailable && (channel ? hasModelPicker(channel.id) : enabled.some((c) => hasModelPicker(c.id)));
+  const mode = showModels && draft.provider !== 'auto' ? draft.mode ?? settings.imageModels?.[draft.provider] : undefined;
+  const reasoning = !showModels || draft.provider === 'auto' || draft.provider === 'flow' || automaticModel(draft.provider, mode) ? undefined : draft.reasoning;
+  const videoModel = video && draft.provider === 'flow' ? draft.flowVideoModel : undefined;
+  const imageModel = !video && draft.provider === 'flow' ? flowImageModel(draft.mode) : undefined;
+  const allowFallback = !imageModel && usable.length > 1 && (draft.allowFallback ?? settings.allowFallback);
   // What this channel cannot do is not offered and not sent. The draft keeps it for another one.
   const limits = (channel && VIDEO_LIMITS[channel.id]) ?? ANY_VIDEO;
-  const ofVideo = !video ? undefined : limits.clipKeepsRatio && references.some((r) => r.kind === 'video') ? NO_RATIOS : limits.ratios;
+  const ofVideo = !video ? undefined : limits.clipKeepsRatio && withClip ? NO_RATIOS : limits.ratios;
   const aspectRatio = ofVideo && !ofVideo.some((r) => r === draft.aspectRatio) ? undefined : draft.aspectRatio;
-  const durationSec = limits.seconds && draft.durationSec;
+  const creditInfo = video && limits.credits ? state.flow : undefined;
+  const choices = video && channel?.id === 'flow' ? flowLengths(videoModel, references.length > 1) : undefined;
+  const fits = (seconds: number) => choices ? choices.includes(seconds) : !!limits.seconds && seconds >= limits.seconds.min && seconds <= limits.seconds.max;
+  const theirs = `由${channel ? ` ${channel.label} ` : '渠道'}决定`;
+  const usual = limits.seconds ? `默认（${limits.seconds.usual ? `${limits.seconds.usual} 秒` : theirs}）` : `${theirs}，不能指定`;
+  const durationSec = draft.durationSec && fits(draft.durationSec) ? draft.durationSec : undefined;
   const badRatio = aspectRatio !== undefined && !ASPECT_RATIO.test(aspectRatio);
-  const lengths = !draft.durationSec || LENGTHS.includes(draft.durationSec) ? LENGTHS : [...LENGTHS, draft.durationSec].sort((a, b) => a - b);
+  const lengths = choices ?? [...new Set([...LENGTHS, ...(draft.durationSec ? [draft.durationSec] : [])])].filter(fits).sort((a, b) => a - b);
   const missing = state.update?.step ? '请等待更新完成'
     : !enabled.length ? `请先启用${CHANNELS[kind]}`
     : unavailable ? '请重新选择渠道'
-    : plain?.needsConnection ? `请先登录 ${plain.label}`
+    : channel?.needsConnection ? `请先登录 ${channel.label}`
+    : video && limits.credits && !creditInfo?.most ? '视频积分支出已关闭'
     : badRatio ? '请检查画面比例'
     : (video || withImages) && references.some((r) => !canReference(r)) ? '请移除失效的参考文件'
     : video && tooMany(references, limits.references) ? '请减少参考文件'
@@ -136,9 +144,10 @@ export function Composer({ kind }: { kind: Kind }) {
     track(app.generate({
       prompt: draft.prompt.trim(),
       provider: draft.provider,
-      ...(video ? { kind, durationSec } : {
+      // Only opt into a paid automatic route after showing the credit limit.
+      ...(video ? { kind, durationSec, model: videoModel, ...(creditInfo?.most ? { paid: true } : {}) } : {
         allowFallback,
-        mode, reasoning,
+        ...(draft.provider === 'flow' ? { model: imageModel } : { mode, reasoning }),
       }),
       aspectRatio,
       references: video || withImages ? references.map((r) => r.id) : [],
@@ -194,15 +203,17 @@ export function Composer({ kind }: { kind: Kind }) {
           </div>
         ) : unavailable ? <p class="note" data-warn role="status">该渠道已停用，请重新选择渠道。</p>
           : channel?.login === 'logged_out' && <ChannelLogin channel={channel} />}
-        {!video && !unavailable && !plain && enabled.some((c) => hasModelPicker(c.id)) &&
+        {creditInfo && <p class="note" data-warn role="status">{creditsNote(creditInfo)}</p>}
+        {video && !unavailable && draft.provider === 'flow' && <FlowVideoPicker value={videoModel} />}
+        {showModels &&
           <ModelPicker provider={draft.provider} mode={mode} reasoning={reasoning} />}
         <Ratio value={aspectRatio} ofVideo={ofVideo} onChange={setRatio} />
         {video && (
           <div class="field">
             <label for="wib-length">时长</label>
             <select id="wib-length" disabled={!limits.seconds} value={durationSec ?? ''} onChange={(e) => setDraft({ durationSec: Number(e.currentTarget.value) || undefined })}>
-              <option value="">{limits.seconds ? '默认（' : ''}由{plain ? ` ${plain.label} ` : '渠道'}决定{limits.seconds ? '）' : '，不能指定'}</option>
-              {limits.seconds && lengths.map((s) => <option key={s} value={s}>{s} 秒</option>)}
+              <option value="">{usual}</option>
+              {lengths.map((s) => <option key={s} value={s}>{s} 秒</option>)}
             </select>
           </div>
         )}
@@ -210,7 +221,7 @@ export function Composer({ kind }: { kind: Kind }) {
           <legend>数量 {count > 1 && <small>{state.serial ? '已开启串行模式' : '本批并行生成'}</small>}</legend>
           <Choice name="数量" value={String(count)} options={(['1', '2', '3', '4'] as const).map((n) => [n, `${n} ${UNIT[kind]}`] as const)} onChange={(n) => setDraft({ count: Number(n) })} />
         </fieldset>
-        {!video && usable.length > 1 && (
+        {!video && usable.length > 1 && !imageModel && (
           <Switch checked={allowFallback} onChange={(allowFallback) => setDraft({ allowFallback })} note="额度用完、未登录或要人机验证时">自动换其他渠道</Switch>
         )}
       </div>

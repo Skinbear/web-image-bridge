@@ -22,11 +22,18 @@ async function exercise(page) {
       ...(label !== 'ChatGPT' && { on: { image: true, video: true } }),
       ...(label === 'Muse' ? { login: 'logged_out', needsConnection: true } : { login: 'logged_in' }),
     })),
-    /** As the service says it: the chosen one, else Muse, as soon as somebody has signed in to it. */
+    /** As the service says it: the chosen one, else Flow or Muse, as soon as somebody has signed in to them. */
     get videoChannel() {
-      const on = this.channels.filter((c) => c.on.video);
+      return this.maker(this.channels);
+    },
+    get clipChannel() {
+      return this.maker(this.channels.filter((c) => c.id !== 'flow'));
+    },
+    maker(channels) {
+      const on = channels.filter((c) => c.on.video);
       const ready = on.filter((c) => !c.needsConnection);
-      return (ready.find((c) => c.id === this.settings.preferredVideoProvider) ?? ready.find((c) => c.id === 'muse') ?? ready[0] ?? on[0])?.id;
+      const find = (id) => ready.find((c) => c.id === id);
+      return (find(this.settings.preferredVideoProvider) ?? find('flow') ?? find('muse') ?? ready[0] ?? on[0])?.id;
     },
     settings: { imageModels: {}, preferredProvider: 'auto', allowFallback: true, promptPolish: true, timeoutMs: null, outputDir: 'Pictures', fixedBy: {} },
   };
@@ -53,7 +60,7 @@ async function exercise(page) {
       writes.push({ op, params });
       state.rev = String(+state.rev + 1);
       if (op === 'generate') {
-        const { count, ...request } = params;
+        const { count, paid, ...request } = params;
         const jobs = Array.from({ length: count }, (_, i) => ({
           id: state.rev + '-' + i, batchId: count > 1 ? state.rev : undefined, createdAt: Date.now(), request,
           status: 'running', provider: request.kind === 'video' && request.provider === 'auto' ? state.videoChannel : request.provider, stage: 'drawing', images: [],
@@ -62,7 +69,13 @@ async function exercise(page) {
         return jobs;
       }
       if (op === 'cancel_job') {
-        state.jobs.find((j) => j.id === params.id).status = 'canceled';
+        const job = state.jobs.find((j) => j.id === params.id);
+        job.status = 'canceled';
+        if (job.videoJob) job.note = '用掉的积分不会因为取消而退回。';
+        return null;
+      }
+      if (op === 'resume_job') {
+        Object.assign(state.jobs.find((j) => j.id === params.id), { status: 'running', stage: 'drawing', open: undefined, error: undefined });
         return null;
       }
       if (op === 'update' || op === 'open') return null;
@@ -685,13 +698,136 @@ async function exercise(page) {
   assert.deepEqual(writes.at(-1), { op: 'save_settings', params: { imageModels: { chatgpt: null } } });
   assert.equal(state.settings.imageModels.gemini, 'Fixture');
 
+
+  // Flow: its pictures take no credits, its videos do. The page says so wherever one of them can be made.
+  Object.assign(state.channels.find((c) => c.id === 'muse'), { needsConnection: undefined, login: 'logged_in' });
+  state.channels.splice(2, 0, { id: 'flow', label: 'Flow', site: 'https://flow.invalid', enabled: true, on: { image: true, video: true }, login: 'logged_in', videoCooldown: 'Flow 冷却剩余约 9 分钟' });
+  state.flow = { most: 30, left: 1050, folder: 'My Videos' };
+  await settings({ preferredVideoProvider: 'auto', fixedBy: {} });
+  const flowRow = card('Flow');
+  await flowRow.getByText('图片不用积分 · 视频每段上限 30 积分 · 上次余额 1050 积分').waitFor();
+  await flowRow.getByText(/视频 · Flow 冷却剩余约 9 分钟/).waitFor();
+  assert.deepEqual(await list.locator('.channel strong').allInnerTexts(), ['ChatGPT', 'Gemini', 'Flow', 'Muse']);
+  assert.equal(await flowRow.getByRole('switch').count(), 2);
+  assert.equal(await flowRow.getByRole('button', { name: /登录/ }).count(), 2);
+  await help.click();
+  await page.getByText(/视频保存在 My Videos/).waitFor();
+  await help.click();
+  assert.equal(await settingsModel('Flow').inputValue(), 'nano-banana-3');
+  await settingsModel('Flow').selectOption('nano-banana-2.1');
+  await button('保存设置').click();
+  await page.locator('.channel-panel:not([disabled])').waitFor();
+  assert.equal(state.settings.imageModels.flow, 'nano-banana-2.1');
+  assert.deepEqual(await offered('视频'), ['自动（用 Flow）', 'Gemini', 'Flow', 'Muse']);
+  state.flow = { most: 0, folder: 'My Videos' };
+  await settings({});
+  await byDefault('视频').locator('option', { hasText: '自动（用 Muse）' }).waitFor({ state: 'attached' });
+  await flowRow.getByText(/视频积分支出已关闭/).waitFor();
+  state.flow = { most: 30, left: 1050, folder: 'My Videos' };
+  delete state.channels[2].videoCooldown;
+  await settings({});
+  await flowRow.getByText(/视频每段上限 30 积分/).waitFor();
+  assert.equal(await flowRow.getByText(/冷却剩余/).count(), 0);
+  for (const width of [400, 700, 1280]) {
+    await page.setViewportSize({ width, height: 1100 });
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme });
+      const boxes = await page.locator('.channel').evaluateAll((all) => all.map((c) => ({ width: Math.round(c.getBoundingClientRect().width), fits: c.scrollWidth <= c.clientWidth })));
+      assert.ok(boxes.every((b) => b.fits && b.width === boxes[0].width), JSON.stringify({ width, boxes }));
+      await flowRow.scrollIntoViewIfNeeded();
+      await shot(`flow-settings-${width}-${colorScheme}`);
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await page.emulateMedia({ colorScheme: 'light' });
+  await button('视频工作台').click();
+  await provider.selectOption('auto');
+  // The form still holds a clip, which Flow does not take.
+  assert.equal((await choices())[0], '自动选择（用 Muse）');
+  await provider.selectOption('flow');
+  await form.getByText('最多 10 张图片，不能用视频').waitFor();
+  assert.equal(await button('请减少参考文件').isDisabled(), true);
+  await references.first().getByRole('button').click();
+  await form.getByText('可不加；只能用图片').waitFor();
+  const flowModel = page.getByRole('combobox', { name: '视频模型' });
+  await flowModel.selectOption('veo-3.1-lite');
+  assert.deepEqual(await length.locator('option').evaluateAll((all) => all.slice(1).map((o) => o.value)), ['4', '6', '8']);
+  await flowModel.selectOption('omni-flash-1.2');
+  assert.equal(await length.locator('option[value="11"]').count(), 1);
+  await provider.selectOption('auto');
+  assert.equal(await flowModel.count(), 0);
+  assert.deepEqual(await choices(), ['自动选择（用 Flow）', 'Gemini', 'Flow', 'Muse']);
+  await form.getByText('每段视频都要用账号里的积分').waitFor();
+  assert.deepEqual(await ratios(), ['默认', '16:9', '9:16']);
+  assert.deepEqual(await length.locator('option').evaluateAll((all) => all.slice(1).map((o) => o.value)), Array.from({ length: 13 }, (_, i) => String(i + 3)));
+  assert.equal(await length.locator('option').first().innerText(), '默认（8 秒）');
+  for (const width of [400, 700, 1280]) {
+    await page.setViewportSize({ width, height: 840 });
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme });
+      assert.ok(await page.locator('.composer .fields').evaluate((el) => el.scrollWidth <= el.clientWidth), `${width}`);
+      await length.scrollIntoViewIfNeeded();
+      await shot(`flow-video-${width}-${colorScheme}`);
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await page.emulateMedia({ colorScheme: 'light' });
+  await button('1 段').click();
+  await page.locator('#wib-prompt').fill('纸船');
+  await button('开始生成').click();
+  await button('取消任务').waitFor();
+  assert.equal(writes.at(-1).params.paid, true);
+  assert.equal(writes.at(-1).params.model, undefined, 'an explicit model cannot leak into automatic routing');
+  // Nothing has been sent yet: it is cancelled at once.
+  const cancelled = () => writes.filter(({ op }) => op === 'cancel_job').length;
+  const task = (now) => {
+    Object.assign(state.jobs[0], now);
+    state.rev = String(+state.rev + 1);
+  };
+  const cancels = cancelled();
+  task({ videoJob: 'paid', stage: 'typing' });
+  await page.locator('.progress').getByText('填写提示词').waitFor();
+  await button('取消任务').click();
+  await canvas.getByText('任务已取消').waitFor();
+  assert.equal(cancelled(), cancels + 1);
+  task({ status: 'running', stage: 'drawing', note: undefined });
+  await button('取消任务').click();
+  const question = page.getByRole('dialog', { name: '不再等待这个视频？' });
+  await question.getByText(/用掉的积分不会退回/).waitFor();
+  await shot('flow-cancel');
+  await question.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(cancelled(), cancels + 1, 'the question was answered with no');
+  await button('取消任务').click();
+  await button('不再等待', question).click();
+  await canvas.getByText('用掉的积分不会因为取消而退回。').waitFor();
+  assert.equal(cancelled(), cancels + 2);
+  // Paid for and not received: it can be fetched, and there is no button that would pay for another one.
+  task({ status: 'failed', note: undefined, open: true, error: { code: 'DOWNLOAD_FAILED', reason: '保存到本地失败。', credits: '积分：已经扣除，不要重新提交。', recovery: ['取回：在终端运行 node cli.js'] } });
+  await canvas.getByText('积分：已经扣除，不要重新提交。').waitFor();
+  assert.deepEqual([await button('再试一次', canvas).count(), await canvas.getByText('在终端运行').count()], [0, 0]);
+  await shot('flow-open');
+  await button('取回视频').click();
+  await button('取消任务').waitFor();
+  assert.deepEqual(writes.at(-1), { op: 'resume_job', params: { id: state.jobs[0].id } });
+  // The static Flow picker uses model, not another channel's mode.
+  await button('图片工作台').click();
+  await provider.selectOption('flow');
+  assert.equal(await page.locator('#wib-mode').inputValue(), 'nano-banana-2.1');
+  assert.equal(await page.locator('#wib-reasoning').count(), 0);
+  await page.locator('#wib-mode').selectOption('nano-banana-2-lite');
+  await button('开始生成').click();
+  assert.equal(writes.at(-1).params.model, 'nano-banana-2-lite');
+  assert.equal(writes.at(-1).params.mode, undefined);
+  assert.equal(writes.at(-1).params.paid, undefined);
+
+  await button('设置').click();
   // Extra sites need only one row each and the rest of settings stays reachable.
-  for (let i = 0; i < 9; i++) state.channels.push({ id: 'extra' + i, label: '示例 ' + i, on: { image: true }, login: 'logged_in' });
+  for (let i = 0; i < 8; i++) state.channels.push({ id: 'extra' + i, label: '示例 ' + i, on: { image: true }, login: 'logged_in' });
   await settings({});
   await list.locator('.channel').nth(11).waitFor();
   assert.ok(await list.evaluate((el) => el.scrollHeight > el.clientHeight && el.clientHeight <= 420));
   await button('视频', page.getByRole('group', { name: '筛选渠道' })).click();
-  assert.equal(await list.locator('.channel').count(), 2);
+  assert.equal(await list.locator('.channel').count(), 3);
   assert.deepEqual(errors, []);
 }
 

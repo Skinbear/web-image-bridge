@@ -1,7 +1,7 @@
 /** The middle of the workbench: a batch in progress, or a single picture or video to inspect. */
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { ChannelView, ImageView, Job, JobStage, Kind } from '../studio/types.js';
-import { ago, canReference, CHANNEL, CHANNELS, clock, hints, isActive, isUsable, kindOf, NOUN, siteName, UNIT, useApp, useReady } from './app.js';
+import { ago, canReference, CHANNEL, CHANNELS, clock, hints, isActive, kindOf, NOUN, siteName, UNIT, useApp, useReady } from './app.js';
 import { Button, Empty, Icon, Thumb, useImage } from './parts.js';
 
 type Zoom = 'fit' | number;
@@ -197,7 +197,7 @@ function tileSize(width: number, height: number, count: number, ratio: number, g
 }
 
 function Generation({ kind, jobs, thirds }: { kind: Kind; jobs: Job[]; thirds: boolean }) {
-  const { state, run, show } = useReady();
+  const { state, run, show, ask } = useReady();
   const grid = useRef<HTMLDivElement>(null);
   const [room, setRoom] = useState({ w: 0, h: 0 });
   useLayoutEffect(() => {
@@ -212,6 +212,15 @@ function Generation({ kind, jobs, thirds }: { kind: Kind; jobs: Job[]; thirds: b
     observer.observe(box);
     return () => observer.disconnect();
   }, []);
+  async function cancel(job: Job) {
+    const work = () => run('cancel_job', { id: job.id });
+    // Once it has been sent, only the waiting can be cancelled. One that waits for its turn was sent before the service was started again.
+    if (!job.videoJob || !(job.status === 'queued' || job.stage === 'drawing' || job.stage === 'saving')) return work();
+    await ask({
+      title: '不再等待这个视频？', text: '它已经提交，网页会继续生成，用掉的积分不会退回。做好后只能到网页的项目里查看，不会保存到这台电脑。',
+      ok: '不再等待', danger: true, work,
+    });
+  }
   const [x, y] = (jobs[0].request.aspectRatio ?? (kind === 'video' ? '16:9' : '1:1')).split(':').map(Number);
   const gap = 12;
   const size = tileSize(room.w, room.h, jobs.length, x / y, gap);
@@ -232,7 +241,7 @@ function Generation({ kind, jobs, thirds }: { kind: Kind; jobs: Job[]; thirds: b
                   </span>
                 )}
               </div>
-              <Button class="cancel" label={jobs.length === 1 ? '取消任务' : `取消${label}`} icon="close" onClick={() => run('cancel_job', { id: job.id })} />
+              <Button class="cancel" label={jobs.length === 1 ? '取消任务' : `取消${label}`} icon="close" onClick={() => cancel(job)} />
             </> : (
               <button type="button" class="inspect" data-bad={failed || undefined} aria-label={image ? `查看${label}` : `${label}，${reason}，查看详情`}
                 onClick={() => show(kind, { job: job.id, index: 0, detail: true })}>
@@ -252,19 +261,22 @@ function Failure({ kind, job }: { kind: Kind; job: Job }) {
   const { error } = job;
   const { provider = 'auto' } = job.request;
   const enabled = app.state.channels.some((c) => c.on[kind] && (provider === 'auto' || c.id === provider));
-  // A video has one channel. Only pictures may go on with another one, and those do without Muse until the user has signed in to it.
-  const asked = (c: ChannelView) => (kind === 'video' ? c.on.video && [c.id, 'auto'].includes(job.provider ?? provider) : provider === 'muse' ? c.id === 'muse' : isUsable(c, kind));
+  /** Those that were tried. Nobody is told to sign in to a channel that had no part in it. */
+  const asked = (c: ChannelView) => (error?.platforms ? error.platforms.some((p) => p.startsWith(c.label)) : c.id === (job.provider ?? provider));
   const signIn = /AUTH|CAPTCHA|UNAVAILABLE/.test(error?.code ?? '') ? app.state.channels.filter((c) => asked(c) && ['logged_out', 'captcha_required'].includes(c.login)) : [];
   return (
     <div class="card job" data-bad={job.status === 'failed' || undefined}>
       <h2>{job.status === 'canceled' ? '任务已取消' : `没有生成${NOUN[kind]}`}</h2>
       {error && <p>{error.reason}</p>}
       {error?.platforms && <ul>{error.platforms.map((p) => <li key={p}>{p}</li>)}</ul>}
+      {[error?.credits, job.note].map((text) => text && <p key={text}>{text}</p>)}
+      {job.open && <p>视频可能还在网页里生成。过一会儿点「取回视频」，不会重新生成，也不会再用积分。</p>}
       {error && hints(error.recovery).map((r) => <p class="note" key={r}>{r}</p>)}
       <p class="quote">{job.request.prompt}</p>
       <div class="row">
         {signIn.map((c) => <Button key={c.id} icon="login" look="primary" disabled={!!c.busy} busy={c.busy === 'login'} onClick={() => app.login(c.id)}>{c.login === 'captcha_required' ? `去 ${c.label} 完成验证` : `登录 ${c.label}`}</Button>)}
-        {enabled && <Button icon="again" onClick={() => app.generate(job.request)}>再试一次</Button>}
+        {job.open ? <Button icon="download" look={signIn.length ? undefined : 'primary'} onClick={() => app.run('resume_job', { id: job.id })}>取回视频</Button>
+          : enabled && <Button icon="again" onClick={() => app.generate(job.request)}>再试一次</Button>}
         <Button icon="edit" onClick={() => app.reuse(job.request)}>修改后再试</Button>
       </div>
     </div>
@@ -333,7 +345,7 @@ export function Canvas({ kind, image, job, index, overview, canGoBack }: {
             : job && job.status !== 'done' ? <Failure kind={kind} job={job} />
               : job && !job.images.length ? <Empty icon="folder" title={`${NOUN[kind]}已保存，素材库暂未收录`}>
                 <p>可在素材库里点「扫描文件夹」重新收录。</p>
-                <Button icon="folder" onClick={() => app.run('open', { target: 'folder' })}>打开保存文件夹</Button>
+                <Button icon="folder" onClick={() => app.run('open', { target: 'folder', ...(video && job.provider ? { videosOf: job.provider } : {}) })}>打开保存文件夹</Button>
               </Empty>
               : job ? <Empty icon={video ? 'film' : 'image'} title={`${NOUN[kind]}已不在素材库里`}><p>它可能已被删除。</p></Empty>
                 : <Welcome kind={kind} />}
@@ -343,7 +355,7 @@ export function Canvas({ kind, image, job, index, overview, canGoBack }: {
           {job.images.map((id, i) => <button type="button" key={id} aria-label={`第 ${i + 1} 张`} aria-pressed={i === index} onClick={() => app.show(kind, { job: job.id, index: i, detail: true })}><Thumb image={app.state.images[id]} /></button>)}
         </div>
       )}
-      {job?.fallbackReason && image && <p class="note bar">{job.fallbackReason}，这张图由 {job.provider ? CHANNEL[job.provider] : '另一个渠道'} 完成。</p>}
+      {job?.fallbackReason && image && <p class="note bar">{job.fallbackReason}，这{video ? '个视频' : '张图'}由 {job.provider ? CHANNEL[job.provider] : '另一个渠道'} 完成。</p>}
       {image && <ImageActions image={image} job={job} />}
     </section>
   );

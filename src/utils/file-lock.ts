@@ -17,9 +17,16 @@ export function pidAlive(pid: number | undefined): boolean {
   }
 }
 
-export function readLock(file: string): { pid: number; at: string } | null {
+export interface LockInfo {
+  pid: number;
+  at: string;
+  /** Its task waits for something else, and leaves alone what the lock protects. */
+  waiting?: boolean;
+}
+
+export function readLock(file: string): LockInfo | null {
   try {
-    const data = readJson(file) as { pid: number; at: string } | number;
+    const data = readJson(file) as LockInfo | number;
     // Launch locks have historically contained just the PID.
     return typeof data === 'number' ? { pid: data, at: '' } : data;
   } catch {
@@ -84,6 +91,13 @@ async function acquireFileLock(file: string, deadline: number, onWait?: (pid?: n
       await new Promise((r) => setTimeout(r, Math.max(1, delay)));
     }
   }
+}
+
+/** Says so in a lock of this process. The file itself stays where it is, so nobody can take the lock meanwhile. */
+export function markWaiting(file: string, waiting: boolean): void {
+  const lock = heldByMe.has(file) && readLock(file);
+  if (!lock || lock.pid !== process.pid || !!lock.waiting === waiting) return;
+  fs.writeFileSync(file, JSON.stringify({ pid: lock.pid, at: lock.at, ...(waiting ? { waiting } : {}) }), 'utf-8');
 }
 
 /** Cross-process mutex. A wait timeout never breaks a live owner's lock. */

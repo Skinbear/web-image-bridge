@@ -9,8 +9,9 @@ import { browserIdFor, profileDirFor, setConnection } from '../src/browser/profi
 import { resolveBrowser } from '../src/browser/session.js';
 import { describeError } from '../src/errors.js';
 import { selectorsFor } from '../src/providers/config.js';
+import { FileQuotaStore } from '../src/providers/quota-state.js';
 import type { RoutedResult, RouteRequest } from '../src/providers/router.js';
-import type { ProviderName, RunHooks } from '../src/providers/types.js';
+import { ProviderError, type ProviderName, type RunHooks } from '../src/providers/types.js';
 import { modelForAttempt } from '../src/runner.js';
 import { JobQueue, type JobDeps } from '../src/studio/jobs.js';
 import { Library, recordGenerated } from '../src/studio/library.js';
@@ -20,7 +21,7 @@ import { JsonStore } from '../src/studio/store.js';
 import { Studio } from '../src/studio/studio.js';
 import type { ImageView, Job, SavedPrompt, StudioSettings, StudioState } from '../src/studio/types.js';
 import { Updates } from '../src/studio/updates.js';
-import { cancellable, CancelledError } from '../src/utils/cancel.js';
+import { cancellable, CancelledError, ProcessEnds } from '../src/utils/cancel.js';
 import { readSettings, saveSettings } from '../src/utils/settings.js';
 import { mp4 } from './media.js';
 
@@ -290,10 +291,12 @@ describe('jobs', () => {
     const ended: string[] = [];
     const deps: JobDeps = {
       file,
-      generate: async (route, request, hooks) => {
+      generate: async (route, { request }, hooks) => {
         const savedFiles = await cancellable(() => generate(request.prompt, hooks, route), hooks.signal);
         return { savedFiles, actualProvider: route.provider === 'gemini' ? 'gemini' : 'chatgpt' } as RoutedResult;
       },
+      fetch: () => Promise.reject(new Error('no video that is paid for')),
+      cancelVideo: () => Promise.reject(new Error('no video that is paid for')),
       idsOf: (files) => files.map((f) => 'id-' + f),
       describe: describeError,
       firstChannel: (route) => (route.kind === 'video' ? 'muse' : route.provider === 'gemini' ? 'gemini' : 'chatgpt'),
@@ -429,7 +432,7 @@ describe('jobs', () => {
     await q.cancel(jobs[1].id);
     await q.cancel(jobs[0].id);
     await until(() => running(q) === 3 && other.status === 'running');
-    assert.ok(seen[0].reason instanceof CancelledError && seen[1].reason instanceof CancelledError);
+    for (const { reason } of seen.slice(0, 2)) assert.ok(reason instanceof CancelledError && !(reason instanceof ProcessEnds));
     assert.deepEqual(jobs.map((j) => j.status), ['canceled', 'canceled', 'running', 'running']);
     assert.equal(later.status, 'queued', 'another batch on the same platform still waits');
     await q.remove(q.list().map((j) => j.id));
@@ -516,6 +519,116 @@ describe('jobs', () => {
     await until(() => !used().length);
   });
 
+  /** The channel makes videos that take credits. Everything that is asked of it is written down. */
+  function paid(file?: string) {
+    const asked: string[] = [];
+    const answer = new Map<string, (files: string[] | Error) => void>();
+    const work = (id: string, hooks: RunHooks): Promise<string[]> => new Promise((resolve, reject) => {
+      hooks.onProvider?.('flow');
+      hooks.onJob?.(id);
+      hooks.onProgress?.('Prompt submitted, waiting for the video...');
+      answer.set(id, (files) => (files instanceof Error ? reject(files) : resolve(files)));
+    });
+    const made = queue((prompt, hooks) => {
+      asked.push('made ' + prompt);
+      return work('job-' + prompt, hooks);
+    }, file);
+    Object.assign(made.deps, {
+      firstChannel: () => 'flow',
+      fetch: async (id, hooks) => {
+        asked.push('fetched ' + id);
+        return { savedFiles: await cancellable(() => work(id, hooks), hooks.signal), actualProvider: 'flow' } as RoutedResult;
+      },
+      cancelVideo: async (id) => {
+        asked.push('left ' + id);
+        return 'no refund';
+      },
+    } satisfies Partial<JobDeps>);
+    return { ...made, asked, answer };
+  }
+  const film = { kind: 'video', prompt: 'film', provider: 'flow' } as const;
+
+  test('a video that is paid for goes on when the service ends: the next one fetches it, and sends nothing', async () => {
+    const first = paid();
+    await first.queue.submit(film);
+    await first.queue.submit({ ...film, prompt: 'waits' });
+    await until(() => first.answer.size === 1);
+    first.queue.abortAll();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(first.asked, ['made film'], 'nobody has cancelled it');
+
+    const next = paid(first.file);
+    const [waits, job] = next.queue.list();
+    assert.deepEqual([job.status, job.videoJob, waits.status, waits.error?.code], ['queued', 'job-film', 'failed', 'INTERRUPTED']);
+    next.queue.start();
+    assert.deepEqual([job.status, job.stage], ['running', 'drawing']);
+    await until(() => next.answer.size === 1);
+    next.answer.get('job-film')!(['film.mp4']);
+    await until(() => !next.queue.active);
+    assert.deepEqual([job.status, job.provider, job.images, next.asked], ['done', 'flow', ['id-film.mp4'], ['fetched job-film']]);
+  });
+
+  test('a video that is paid for and was not received is fetched again as the same job', async () => {
+    const { queue: q, answer, asked } = paid();
+    const [job] = await q.submit(film);
+    await until(() => answer.size === 1);
+    answer.get('job-film')!(Object.assign(new ProviderError('TIMEOUT', 'flow: no video 900 s after it was sent'), { kind: 'video', charged: 'maybe', jobId: 'job-film' }));
+    await until(() => !q.active);
+    assert.deepEqual([job.status, job.open, job.error?.code], ['failed', true, 'TIMEOUT']);
+    assert.match(job.error!.credits!, /可能已经扣除，不要重新提交/);
+    answer.clear();
+    await q.resume(job.id);
+    await until(() => answer.size === 1);
+    assert.deepEqual([job.status, job.open, job.error], ['running', undefined, undefined]);
+    // The site says that there will be none: nothing is left to fetch.
+    answer.get('job-film')!(Object.assign(new ProviderError('REFUSED', 'flow: refused'), { kind: 'video', charged: 'yes' }));
+    await until(() => !q.active);
+    assert.deepEqual([job.status, job.open, q.list().length], ['failed', undefined, 1]);
+    assert.match(job.error!.credits!, /1 小时内自动退回/);
+    await q.resume(job.id);
+    assert.equal(job.status, 'failed');
+    assert.deepEqual(asked, ['made film', 'fetched job-film']);
+  });
+
+  test('cancelling a video that is paid for tells what becomes of the credits, also before it is fetched', async () => {
+    const first = paid();
+    const [job] = await first.queue.submit(film);
+    await until(() => first.answer.size === 1);
+    await first.queue.cancel(job.id);
+    await until(() => job.status === 'canceled');
+    assert.deepEqual([job.note, first.asked], ['no refund', ['made film', 'left job-film']]);
+
+    const second = paid();
+    await second.queue.submit(film);
+    await until(() => second.answer.size === 1);
+    second.queue.abortAll();
+    const next = paid(second.file);
+    const [waiting] = next.queue.list();
+    await next.queue.cancel(waiting.id);
+    assert.deepEqual([waiting.status, waiting.note, next.asked], ['canceled', 'no refund', ['left job-film']]);
+  });
+
+  test('a video that goes on to a channel without credits is not one that is paid for any more', async () => {
+    const { queue: q, deps } = paid();
+    let move!: () => void;
+    const moved = new Promise<void>((r) => (move = r));
+    deps.generate = async (_, __, hooks) => {
+      hooks.onProvider?.('flow');
+      hooks.onJob?.('job-film');
+      await moved; // Nobody is signed in there.
+      hooks.onProvider?.('gemini');
+      return cancellable(() => new Promise<RoutedResult>(() => undefined), hooks.signal);
+    };
+    const [job] = await q.submit(film);
+    await until(() => job.videoJob === 'job-film');
+    move();
+    await until(() => job.provider === 'gemini');
+    assert.equal(job.videoJob, undefined);
+    q.abortAll();
+    await until(() => job.status === 'canceled');
+    assert.equal(job.note, undefined);
+  });
+
   test('jobs of a service that ended are reported, not repeated', async () => {
     const first = queue(() => new Promise(() => undefined));
     await first.queue.submit({ prompt: 'a' });
@@ -599,7 +712,13 @@ test('picture models are independent defaults, including auto routing and fallba
     assert.equal(modelForAttempt('muse', 'chatgpt', custom, saved).mode, undefined);
     assert.equal(modelForAttempt('gemini', 'gemini', { ...base, kind: 'video' }, saved).mode, undefined);
     await studio.call('save_settings', { imageModels: { chatgpt: null } });
-    for (const imageModels of [{ muse: 'No' }, { unknown: 'No' }, { gemini: ' ' }, { gemini: 'a'.repeat(41) }]) {
+    await studio.call('save_settings', { imageModels: { flow: 'nano-banana-2.1' } });
+    const flowDefaults = readSettings();
+    assert.equal(modelForAttempt('flow', 'gemini', custom, flowDefaults).model, 'nano-banana-2.1');
+    assert.equal(modelForAttempt('flow', 'flow', { ...base, model: 'nano-banana-2-lite' }, flowDefaults).model, 'nano-banana-2-lite');
+    assert.equal(modelForAttempt('flow', 'flow', { ...base, kind: 'video' }, flowDefaults).model, undefined);
+    await studio.call('save_settings', { imageModels: { flow: null } });
+    for (const imageModels of [{ muse: 'No' }, { flow: 'veo-3.1-lite' }, { unknown: 'No' }, { gemini: ' ' }, { gemini: 'a'.repeat(41) }]) {
       await assert.rejects(studio.call('save_settings', { imageModels }));
     }
     assert.deepEqual(readSettings().imageModels, { gemini: 'Model G' });
@@ -683,23 +802,28 @@ test('service: access, uploads, images, parameters, long polling', async () => {
   assert.match((await api('generate', { prompt: 'a', references: ['missing000'] })).body.error!.reason, /参考图/);
   assert.match((await api('save_settings', { outputDir: 'relative' })).body.error!.reason, /完整路径/);
 
-  // Muse and videos. A page from before Muse (the copy in Claude's sidebar) is not shown what it cannot handle.
+  // Muse, Flow and videos. A page from before them (the copy in Claude's sidebar) is not shown what it cannot handle.
+  const now = { muse: true, flow: true };
   const ids = async (params: object) => (await api<StudioState>('state', params)).body.channels.map((c) => c.id);
   assert.deepEqual(await ids({}), ['chatgpt', 'gemini']);
   assert.deepEqual(await ids({ muse: true }), ['chatgpt', 'gemini', 'muse']);
+  assert.deepEqual(await ids(now), ['chatgpt', 'gemini', 'flow', 'muse']);
+  const preferred = async (page: object) => (await api<StudioState>('state', page)).body.settings.preferredProvider;
   assert.equal((await api('save_settings', { preferredProvider: 'muse' })).status, 200);
-  assert.equal((await api<StudioState>('state')).body.settings.preferredProvider, 'auto');
-  assert.equal((await api<StudioState>('state', { muse: true })).body.settings.preferredProvider, 'muse');
+  assert.deepEqual([await preferred({}), await preferred({ muse: true })], ['auto', 'muse']);
+  await api('save_settings', { preferredProvider: 'flow' });
+  assert.deepEqual([await preferred({ muse: true }), await preferred(now)], ['auto', 'flow']);
   await api('save_settings', { preferredProvider: 'auto' });
   // All may be off, for pictures too. The default channel goes with its switch.
   await api('save_settings', { preferredProvider: 'gemini' });
-  assert.equal((await api<StudioSettings>('save_settings', { enabled: { chatgpt: false, gemini: false, muse: false } })).body.preferredProvider, 'auto');
-  assert.deepEqual((await api<StudioState>('state', { muse: true })).body.channels.map((c) => c.on.image), [false, false, false]);
+  assert.equal((await api<StudioSettings>('save_settings', { enabled: { chatgpt: false, gemini: false, flow: false, muse: false } })).body.preferredProvider, 'auto');
+  assert.deepEqual((await api<StudioState>('state', now)).body.channels.map((c) => c.on.image), [false, false, false, false]);
   for (const [provider, reason] of [[undefined, /生图渠道都已停用/], ['auto', /生图渠道都已停用/], ['chatgpt', /ChatGPT 已在生图渠道里停用/]] as const) {
     assert.match((await api('generate', { prompt: 'a', provider })).body.error!.reason, reason);
   }
-  await api('save_settings', { enabled: { chatgpt: true, gemini: true, muse: true } });
+  await api('save_settings', { enabled: { chatgpt: true, gemini: true, flow: true, muse: true } });
   assert.deepEqual((await api('list_models', { provider: 'muse' })).body, []);
+  assert.deepEqual((await api('list_models', { provider: 'flow' })).body, ['nano-banana-3', 'nano-banana-2.1', 'nano-banana-2-lite']);
   // Muse makes both, and is switched on or off for each. Pages up to 0.7.0 only know `enabled`.
   const muse = async () => {
     const { on, enabled } = (await api<StudioState>('state', { muse: true })).body.channels.find((c) => c.id === 'muse')!;
@@ -707,27 +831,33 @@ test('service: access, uploads, images, parameters, long polling', async () => {
   };
   assert.deepEqual((await api<StudioState>('state')).body.channels.map((c) => c.on), [{ image: true }, { image: true, video: true }]);
   assert.deepEqual(await muse(), [true, true, true]);
-  // Who has not signed in to Muse gets the videos from Gemini. The page hears which one it is.
-  const videoChannel = async () => (await api<StudioState>('state', { muse: true })).body.videoChannel;
+  // Who has not signed in to Flow or Muse gets the videos from Gemini. The page hears which one it is.
+  const videoChannel = async (page: object = now) => (await api<StudioState>('state', page)).body.videoChannel;
   assert.equal(await videoChannel(), 'gemini');
   await api('save_settings', { enabledForVideo: { gemini: false } });
   assert.equal(await videoChannel(), 'muse');
   await api('save_settings', { enabledForVideo: { muse: false } });
+  // Only Flow is left, whose videos take credits. A page that cannot say so does not get one by accident.
+  assert.deepEqual([await videoChannel(), await videoChannel({ muse: true })], ['flow', undefined]);
+  assert.match((await api('generate', { prompt: 'a', kind: 'video' })).body.error!.reason, /只有 Flow，它的视频要用积分/);
+  await api('save_settings', { enabledForVideo: { flow: false } });
   assert.equal(await videoChannel(), undefined);
   assert.deepEqual(await muse(), [true, false, true]);
   assert.match((await api('generate', { prompt: 'a', kind: 'video' })).body.error!.reason, /视频渠道都已停用/);
   assert.match((await api('generate', { prompt: 'a', kind: 'video', provider: 'gemini' })).body.error!.reason, /Gemini 已在视频渠道里停用/);
   assert.match((await api('generate', { prompt: 'a', kind: 'video', provider: 'muse' })).body.error!.reason, /Muse 已在视频渠道里停用/);
-  await api('save_settings', { enabled: { muse: false }, enabledForVideo: { muse: true, gemini: true } });
+  await api('save_settings', { enabled: { muse: false }, enabledForVideo: { muse: true, gemini: true, flow: true } });
   assert.deepEqual(await muse(), [false, true, false]);
   assert.match((await api('generate', { prompt: 'a', provider: 'muse' })).body.error!.reason, /Muse 已在生图渠道里停用/);
   await api('save_settings', { enabled: { muse: true } });
   assert.deepEqual(await muse(), [true, true, true]);
   assert.equal((await api('save_settings', { enabledForVideo: { chatgpt: true } })).status, 400, 'makes no videos');
   // Muse makes the videos once it is signed in to, unless the user has chosen another channel for them.
-  const signedIn = (yes: boolean) => setConnection('muse', museProfile, selectorsFor('muse').url, yes);
-  const museProfile = profileDirFor(browserIdFor(resolveBrowser().id, 'muse'));
-  fs.mkdirSync(museProfile, { recursive: true });
+  const signedIn = (yes: boolean, channel: ProviderName = 'muse') => {
+    const profile = profileDirFor(browserIdFor(resolveBrowser().id, channel));
+    fs.mkdirSync(profile, { recursive: true });
+    setConnection(channel, profile, selectorsFor(channel).url, yes);
+  };
   signedIn(true);
   assert.equal(await videoChannel(), 'muse');
   const byDefault = async (preferredVideoProvider: string) => {
@@ -747,8 +877,48 @@ test('service: access, uploads, images, parameters, long polling', async () => {
   assert.deepEqual([(await api<StudioState>('state')).body.settings.fixedBy.preferredVideoProvider, await videoChannel()], ['DEFAULT_VIDEO_PROVIDER_ORDER', 'gemini']);
   delete process.env.DEFAULT_VIDEO_PROVIDER_ORDER;
   signedIn(false);
+  // Flow goes first once it is signed in to, as long as it may spend something. It takes no clips.
+  signedIn(true, 'flow');
+  const view = async (page: object = now) => {
+    const { videoChannel, clipChannel, flow } = (await api<StudioState>('state', page)).body;
+    return [videoChannel, clipChannel, flow?.most];
+  };
+  assert.deepEqual([await view(), await view({ muse: true })], [['flow', 'gemini', 30], ['gemini', undefined, undefined]]);
+  const accepted = async (request: object) => {
+    const { body: [job] } = await api<Job[]>('generate', { prompt: 'a', kind: 'video', ...request });
+    await api('cancel_job', { id: job.id });
+    return [job.request.provider, 'paid' in job.request];
+  };
+  assert.deepEqual(await accepted({}), ['gemini', false], 'nobody there knows that it could take credits');
+  for (const [name, value] of [['FLOW_ALLOW_VIDEO_SPEND', 'false'], ['FLOW_MAX_CREDITS_PER_CALL', '0'], ['FLOW_MAX_CREDITS_PER_CALL', 'much']]) {
+    process.env[name] = value;
+    assert.deepEqual(await view(), ['gemini', 'gemini', 0], value);
+    delete process.env[name];
+  }
+  signedIn(false, 'flow');
+  assert.deepEqual(await accepted({ provider: 'auto', paid: true }), ['auto', false]);
+  await until(() => !service.studio.busy);
+  // A cooldown of its own for videos, and one button for both.
+  const cooldowns = async () => {
+    const { cooldown, videoCooldown } = (await api<StudioState>('state', now)).body.channels.find((c) => c.id === 'flow')!;
+    return [!!cooldown, !!videoCooldown];
+  };
+  await new FileQuotaStore().mark('flow-video', { exceededAt: new Date().toISOString() });
+  assert.deepEqual(await cooldowns(), [false, true]);
+  await new FileQuotaStore().mark('flow', { exceededAt: new Date().toISOString() });
+  assert.deepEqual(await cooldowns(), [true, true]);
+  await api('clear_cooldown', { provider: 'flow' });
+  assert.deepEqual(await cooldowns(), [false, false]);
   for (const [request, reason] of [
-    [{ prompt: 'a', kind: 'video', durationSec: 3 }, /durationSec/],
+    [{ prompt: 'a', kind: 'video', durationSec: 2 }, /durationSec/],
+    [{ prompt: 'a', kind: 'video', provider: 'muse', durationSec: 3 }, /Muse 的视频时长应为 4 到 30 秒/],
+    [{ prompt: 'a', kind: 'video', provider: 'flow', durationSec: 20 }, /Flow 的视频时长应为 3 到 15 秒/],
+    [{ prompt: 'a', kind: 'video', provider: 'flow', aspectRatio: '1:1' }, /Flow 只能生成 16:9 或 9:16 的视频/],
+    [{ prompt: 'a', provider: 'flow', aspectRatio: '21:10' }, /图片比例/],
+    [{ prompt: 'a', provider: 'flow', mode: 'thinking' }, /Flow 请用 model/],
+    [{ prompt: 'a', provider: 'flow', model: 'veo-3.1-lite' }, /任务类型/],
+    [{ prompt: 'a', provider: 'gemini', model: 'nano-banana-3' }, /任务类型/],
+    [{ prompt: 'a', provider: 'flow', kind: 'video', model: 'veo-3.1-lite', durationSec: 11 }, /视频时长/],
     [{ prompt: 'a', durationSec: 5 }, /只有视频/],
     [{ prompt: 'a', provider: 'muse', mode: 'thinking' }, /Muse 会自己选用模型/],
     [{ prompt: 'a', kind: 'video', mode: 'thinking' }, /由渠道自己选用模型/],
@@ -797,6 +967,11 @@ test('service: access, uploads, images, parameters, long polling', async () => {
   assert.equal((await api<{ total: number }>('list_images', { filter: 'video' })).body.total, 1);
   const [second] = (await (await fetch(`${base}/upload?name=second.mp4`, { method: 'POST', headers: auth, body: mp4({ fill: 9 }) })).json()) as ImageView[];
   assert.match((await api('generate', { kind: 'video', provider: 'gemini', prompt: 'a', references: [clip.id, second.id] })).body.error!.reason, /最多用 5 张参考图和 1 段参考视频/);
+  assert.match((await api('generate', { kind: 'video', provider: 'flow', prompt: 'a', references: [clip.id] })).body.error!.reason, /Flow 生成视频时只能用图片当参考/);
+  signedIn(true, 'flow');
+  assert.deepEqual(await accepted({ paid: true, references: [clip.id] }), ['gemini', false], 'one that takes clips');
+  signedIn(false, 'flow');
+  await until(() => !service.studio.busy);
   await api('delete_images', { ids: [clip.id, second.id], keepFiles: true });
   const bytes = Buffer.concat([Buffer.from('1a45dfa3', 'hex'), Buffer.from('....webm....')]);
   const [webm] = (await (await fetch(`${base}/upload?name=boat.webm`, { method: 'POST', headers: auth, body: bytes })).json()) as ImageView[];

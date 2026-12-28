@@ -386,6 +386,8 @@ dt { color: var(--ink-3); }
 .monogram { display: grid; place-items: center; flex: none; width: 38px; height: 38px; border-radius: 12px; color: var(--accent); background: var(--tint); font: 650 19px/1 system-ui, sans-serif; }
 .monogram[data-site=chatgpt] { color: var(--good); background: color-mix(in srgb, var(--good) 12%, transparent); }
 .monogram[data-site=muse] { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+.monogram[data-site=flow] { color: var(--dsw-alias-label-link, light-dark(#176699, #71cefa)); background: color-mix(in srgb, currentColor 12%, transparent); }
+.channel .channel-credits { padding-left: 50px; font-size: 12px; }
 .channel[data-off] .monogram { color: var(--ink-3); background: var(--soft-2); }
 .channel-actions, .channel-switches, .channel-model { display: flex; align-items: center; }
 .channel-switches { gap: 17px; }
@@ -413,6 +415,7 @@ dt { color: var(--ink-3); }
   .settings > :is(section, fieldset):not(.channel-panel) { padding: 16px; }
   .channel { gap: 6px 8px; padding: 12px; }
   .channel .identity { gap: 8px; }
+  .channel .channel-credits { padding-left: 0; }
   .monogram { width: 32px; height: 32px; border-radius: 10px; font-size: 16px; }
   .channel-switches { grid-column: 1 / -1; grid-row: 2; justify-content: start; gap: 20px; }
   .channel-model { grid-column: 1 / -1; grid-row: 3; }

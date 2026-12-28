@@ -15,18 +15,22 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readJson, writeJsonAtomic } from '../utils/json.js';
 import { APP_HOME, createLogger } from '../utils/logger.js';
-import { profileDirFor } from './profiles.js';
-import { locksOn } from './queue.js';
+import { platformOf, profileDirFor } from './profiles.js';
+import { locksOn, waitForBrowser } from './queue.js';
 import { pidAlive, withFileLock } from '../utils/file-lock.js';
 import { satisfies, type Visibility } from './visibility.js';
 
 const log = createLogger('broker');
 
 export const RUN_DIR = path.join(APP_HOME, 'run');
+/** A picture is done by then. A client does not wait much longer for an answer. */
+const SWITCH_MS = 180_000;
 
-export function idleTimeoutMs(): number {
-  const ms = Number(process.env.BROWSER_IDLE_MS || 300_000);
-  return Number.isSafeInteger(ms) && ms >= 0 && ms <= 2_147_483_647 ? ms : 300_000;
+/** BROWSER_IDLE_CLOSE_MS, called BROWSER_IDLE_MS up to 0.11, for all browsers. By default Flow's closes sooner than the others. */
+export function idleTimeoutMs(browserId: string): number {
+  const usual = platformOf(browserId) === 'flow' ? 120_000 : 300_000;
+  const ms = Number(process.env.BROWSER_IDLE_CLOSE_MS || process.env.BROWSER_IDLE_MS || usual);
+  return Number.isSafeInteger(ms) && ms >= 0 && ms <= 2_147_483_647 ? ms : usual;
 }
 
 export interface RunInfo {
@@ -118,7 +122,7 @@ export const cdpUrlFor = (info: RunInfo) => `http://127.0.0.1:${info.port}`;
  * wait for that lock, and an earlier task has already published its task lock. */
 export function unpublishIfIdle(info: RunInfo, ownLocks: readonly string[] = []): boolean {
   removeRunInfo(info.browserId, info.keeperPid);
-  if (!locksOn(info.browserId).some((l) => l.pid !== process.pid || !ownLocks.includes(l.key))) return true;
+  if (!locksOn(info.browserId).some((l) => !l.waiting && (l.pid !== process.pid || !ownLocks.includes(l.key)))) return true;
   writeRunInfo(info);
   return false;
 }
@@ -149,22 +153,46 @@ function spawnKeeper(env: Record<string, string>): number | undefined {
  * (`ownLocks` = keys held by the calling task).
  *
  * `wanted` = visibility the task needs; undefined = whatever is running (headless when starting).
- * A browser running in another mode is restarted, unless some other task is using it. The run
+ * A browser running in another mode is restarted as soon as no other task is using it. The run
  * file is taken away BEFORE looking at the locks: a task that locks later finds no browser and
  * waits for the launch lock, a task that locked earlier is seen here — so none is ever cut off.
+ * Two tasks that both wait do not wait for each other: their locks say so. That is changed only
+ * inside the launch lock, so a browser is never closed under a task that has just stopped waiting.
  */
-export async function ensureSharedBrowser(target: KeeperTarget, wanted: Visibility | undefined, ownLocks: readonly string[] = []): Promise<RunInfo> {
+export async function ensureSharedBrowser(
+  target: KeeperTarget, wanted: Visibility | undefined, ownLocks: readonly string[] = [], patienceMs = SWITCH_MS,
+): Promise<RunInfo> {
   const live = await liveRunInfo(target.id);
   if (live && satisfies(live.visibility, wanted)) return live;
   const visibility = wanted ?? 'headless';
+  try {
+    for (const started = Date.now(); ; await sleep(1000)) {
+      const { info, busy } = await startOrSwitch(target, wanted, visibility, ownLocks);
+      if (info) return info;
+      const problem = `The shared browser is busy in ${busy} mode; requested ${visibility}`;
+      const waited = Date.now() - started;
+      if (waited >= patienceMs) throw new Error(problem);
+      if (waited < 1000) log.info(`${problem}. Waiting for the other tasks`);
+    }
+  } finally {
+    waitForBrowser(ownLocks, false);
+  }
+}
 
+/** `busy`: other tasks use it in this mode, which is not the wanted one. */
+function startOrSwitch(
+  target: KeeperTarget, wanted: Visibility | undefined, visibility: Visibility, ownLocks: readonly string[],
+): Promise<{ info?: RunInfo; busy?: string }> {
   return withLaunchLock(target.id, async () => {
     const again = await liveRunInfo(target.id);
+    const other = !!again && !satisfies(again.visibility, wanted);
+    if (other && !unpublishIfIdle(again, ownLocks)) {
+      waitForBrowser(ownLocks, true);
+      return { busy: again.visibility };
+    }
+    waitForBrowser(ownLocks, false);
     if (again) {
-      if (satisfies(again.visibility, wanted)) return again;
-      if (!unpublishIfIdle(again, ownLocks)) {
-        throw new Error(`The shared browser is busy in ${again.visibility} mode; requested ${visibility}`);
-      }
+      if (!other) return { info: again };
       log.info(`restarting the idle shared browser: ${again.visibility} -> ${visibility}`);
       await closeBrowser(again);
     }
@@ -178,7 +206,7 @@ export async function ensureSharedBrowser(target: KeeperTarget, wanted: Visibili
     while (Date.now() < deadline) {
       await sleep(400);
       const info = await liveRunInfo(target.id);
-      if (info) return info;
+      if (info) return { info };
       if (fs.existsSync(keeperErrorFile(target.id))) {
         throw new Error(fs.readFileSync(keeperErrorFile(target.id), 'utf-8'));
       }

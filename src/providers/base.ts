@@ -1006,6 +1006,13 @@ export abstract class BaseProvider {
   }
 }
 
+/** The beginning and the end: what lies on top of the page is at its very end. */
+export function shorten(html: string, max: number): string {
+  if (html.length <= max) return html;
+  const head = Math.round(max * 0.7);
+  return `${html.slice(0, head)}\n<!-- ${html.length - max} characters left out -->\n${html.slice(head - max)}`;
+}
+
 /** Strip scripts/styles/svg paths and long attribute values so the DOM is small enough to read. */
 export async function simplifiedDom(page: Page, maxChars = 400_000): Promise<string> {
   const html = await page.evaluate(() => {
@@ -1020,5 +1027,5 @@ export async function simplifiedDom(page: Page, maxChars = 400_000): Promise<str
     });
     return '<!DOCTYPE html>\n' + clone.outerHTML;
   });
-  return html.length > maxChars ? html.slice(0, maxChars) + '\n<!-- truncated -->' : html;
+  return shorten(html, maxChars);
 }

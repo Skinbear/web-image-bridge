@@ -1,13 +1,14 @@
 /**
  * Short-term memory of exhausted platforms: ~/.web-image-bridge/quota-state.json
- *   { "chatgpt": { "exceededAt": "2026-12-20T20:31:00.000Z", "retryHint": "约 1 小时 24 分钟后" } }
- * Shared by CLI and MCP processes. Losing or corrupting the file only costs one extra attempt.
+ *   { "chatgpt": { "exceededAt": "2026-12-20T20:31:00.000Z", "retryHint": "约 1 小时 24 分钟后" }, "flow-video": { … } }
+ * Pictures and videos have limits of their own. Shared by CLI and MCP processes. Losing or corrupting the file only
+ * costs one extra attempt.
  */
 import path from 'node:path';
 import { withFileLock } from '../utils/file-lock.js';
 import { readJson, writeJsonAtomic } from '../utils/json.js';
 import { APP_HOME, createLogger } from '../utils/logger.js';
-import type { ProviderName } from './types.js';
+import type { MediaKind, ProviderName } from './types.js';
 
 const log = createLogger('quota');
 
@@ -17,12 +18,16 @@ export interface QuotaEntry {
   retryHint?: string;
 }
 
-export type QuotaState = Partial<Record<ProviderName, QuotaEntry>>;
+/** Pictures have the bare name: versions up to 0.11 share the file, and know nothing else. */
+export type QuotaKey = ProviderName | `${ProviderName}-video`;
+export const quotaKey = (provider: ProviderName, kind: MediaKind = 'image'): QuotaKey => (kind === 'video' ? `${provider}-video` : provider);
+
+export type QuotaState = Partial<Record<QuotaKey, QuotaEntry>>;
 
 export interface QuotaStore {
   read(): QuotaState;
-  mark(provider: ProviderName, entry: QuotaEntry): void | Promise<void>;
-  clear(provider: ProviderName): void | Promise<void>;
+  mark(key: QuotaKey, entry: QuotaEntry): void | Promise<void>;
+  clear(key: QuotaKey): void | Promise<void>;
 }
 
 export const QUOTA_STATE_FILE = path.join(APP_HOME, 'quota-state.json');
@@ -34,9 +39,9 @@ export class FileQuotaStore implements QuotaStore {
     try {
       const state = readJson(this.file) as QuotaState;
       if (!state || typeof state !== 'object' || Array.isArray(state)) return {};
-      for (const p of Object.keys(state) as ProviderName[]) {
-        const entry = state[p];
-        if (typeof entry?.exceededAt !== 'string' || !Number.isFinite(Date.parse(entry.exceededAt))) delete state[p];
+      for (const key of Object.keys(state) as QuotaKey[]) {
+        const entry = state[key];
+        if (typeof entry?.exceededAt !== 'string' || !Number.isFinite(Date.parse(entry.exceededAt))) delete state[key];
         else if (typeof entry.retryHint !== 'string') delete entry.retryHint;
       }
       return state;
@@ -46,13 +51,13 @@ export class FileQuotaStore implements QuotaStore {
   }
 
   // Different providers have different task locks, but update one shared JSON document.
-  private async update(provider: ProviderName, entry?: QuotaEntry): Promise<void> {
+  private async update(key: QuotaKey, entry?: QuotaEntry): Promise<void> {
     try {
       await withFileLock(this.file + '.lock', async () => {
         const state = this.read();
-        if (entry) state[provider] = entry;
-        else if (!state[provider]) return;
-        else delete state[provider];
+        if (entry) state[key] = entry;
+        else if (!state[key]) return;
+        else delete state[key];
         writeJsonAtomic(this.file, state);
       }, 3000);
     } catch (e) {
@@ -60,12 +65,12 @@ export class FileQuotaStore implements QuotaStore {
     }
   }
 
-  mark(provider: ProviderName, entry: QuotaEntry): Promise<void> {
-    return this.update(provider, entry);
+  mark(key: QuotaKey, entry: QuotaEntry): Promise<void> {
+    return this.update(key, entry);
   }
 
-  clear(provider: ProviderName): Promise<void> {
-    return this.update(provider);
+  clear(key: QuotaKey): Promise<void> {
+    return this.update(key);
   }
 }
 

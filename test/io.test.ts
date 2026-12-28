@@ -1,6 +1,7 @@
 import './setup.js';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +13,7 @@ import { neverSignedIn } from '../src/browser/profiles.js';
 import { normalizeOptions } from '../src/runner.js';
 import { detectImageExt, imageMarkdown, ImageSaver, imageSize, sanitizeBaseName } from '../src/utils/image.js';
 import { InvalidInputError } from '../src/utils/input.js';
-import { readJson } from '../src/utils/json.js';
+import { readJson, writeJsonAtomic } from '../src/utils/json.js';
 import { readSettings, saveSettings } from '../src/utils/settings.js';
 import { replacedBy, VERSION } from '../src/utils/version.js';
 
@@ -119,6 +120,26 @@ test('concurrent config changes preserve unrelated keys and refuse to overwrite 
   }
 });
 
+test('a file can be replaced while other processes read it, and they never see half of it', { timeout: 60_000 }, async () => {
+  const file = path.join(dir, 'shared.json');
+  writeJsonAtomic(file, { n: 0 });
+  // Its timer ends in step with those of all other processes, so without a pause of its own the writer meets it every time.
+  const script = "const fs = require('fs'); console.log('go'); setInterval(() => JSON.parse(fs.readFileSync(process.argv[1], 'utf-8')), 5);";
+  const readers = [1, 2].map(() => spawn(process.execPath, ['-e', script, file], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true }));
+  await Promise.all(readers.map((r) => once(r.stdout, 'data')));
+  try {
+    for (let n = 1; n <= 40; n++) {
+      writeJsonAtomic(file, { n, text: 'x'.repeat(2000) }, undefined, n % 2 === 0);
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.deepEqual(readers.map((r) => r.exitCode), [null, null], 'both could read it all the time');
+  } finally {
+    for (const reader of readers) reader.kill();
+  }
+  assert.equal((readJson(file) as { n: number }).n, 40);
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => f.startsWith('shared.json')), ['shared.json']);
+});
+
 test('an asynchronous log-file open error never crashes a task or writes to stdout', () => {
   const script = [
     "import os from 'node:os'; import fs from 'node:fs'; import path from 'node:path';",
@@ -146,7 +167,7 @@ function mockLogin(home: string, provider: string, ...codes: number[]) {
     "import { syncBuiltinESMExports } from 'node:module'; import { EventEmitter } from 'node:events';",
     'const home = process.argv[1]; os.homedir = () => home;',
     "const [provider, codes] = process.argv.slice(2); const ends = codes.split(',').map(Number);",
-    "process.argv = [process.execPath, 'cli', 'login', '-P', provider];",
+    "process.argv = [process.execPath, 'cli', 'login', ...(provider === 'flow' ? [provider] : ['-P', provider])];",
     'const spawn = cp.spawn;',
     'cp.spawn = (cmd, args, options) => {',
     '  if (cmd !== process.env.BROWSER_PATH) return spawn(cmd, args, options);',
@@ -182,12 +203,17 @@ test('each platform is signed in to in a browser of its own, one window after th
     assert.deepEqual(profiles(home), [profile]);
     assert.equal(muse(home), provider === 'muse');
   }
+  // Flow: what to look after in its window, and how to see that it works.
+  const flow = mockLogin(path.join(dir, 'flow'), 'flow', 0);
+  assert.equal(flow.status, 0, flow.stderr);
+  assert.match(flow.stdout, /Google 账号[\s\S]*剩余积分[\s\S]*web-image-bridge[\s\S]*关掉 Agent[\s\S]*Session saved[\s\S]*status --check -P flow/);
+  assert.deepEqual(profiles(path.join(dir, 'flow')), ['custom-flow']);
   const home = path.join(dir, 'muse');
-  const all = mockLogin(home, 'all', 0, 1, 0);
+  const all = mockLogin(home, 'all', 0, 1, 0, 0);
   assert.equal(all.status, 0, all.stderr);
-  assert.deepEqual([...all.stdout.matchAll(/^Profile: .*[\\/](.+)$/gm)].map((m) => m[1]), ['custom', 'custom-gemini', 'custom-muse']);
-  assert.match(all.stdout, /Skipped Gemini[\s\S]*Session saved/);
-  assert.equal(mockLogin(home, 'all', 1, 1, 1).status, 1, 'nothing was signed in to');
+  assert.deepEqual([...all.stdout.matchAll(/^Profile: .*[\\/](.+)$/gm)].map((m) => m[1]), ['custom', 'custom-gemini', 'custom-flow', 'custom-muse']);
+  assert.match(all.stdout, /Flow and Muse are optional.*take credits[\s\S]*Skipped Gemini[\s\S]*Session saved/);
+  assert.equal(mockLogin(home, 'all', 1, 1, 1, 1).status, 1, 'nothing was signed in to');
   assert.equal(muse(home), true, 'and nothing is forgotten either');
   assert.equal(describeError(new Error('Timed out waiting for lock: browser-custom-gemini.launch.lock')).code, 'BROWSER_BUSY');
 });

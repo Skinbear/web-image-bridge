@@ -33,7 +33,7 @@ function fixture(t, loginOk = false) {
     const args = process.argv.slice(2);
     fs.appendFileSync('commands.log', JSON.stringify(args) + '\\n', 'utf-8');
     if (args[0] !== 'status') process.exitCode = args[0] === 'stop' || (${loginOk} && ['login', 'config'].includes(args[0])) ? 0 : 1;
-    else out({ login: { chatgpt: 'logged_in', gemini: '${loginOk ? 'logged_in' : 'logged_out'}', muse: args.includes('muse') ? 'logged_in' : 'logged_out' }, browser: { label: 'Test Browser' }, outputDir: 'Test Output' });
+    else out({ login: { chatgpt: 'logged_in', gemini: '${loginOk ? 'logged_in' : 'logged_out'}', flow: args.includes('flow') ? 'logged_in' : 'logged_out', muse: args.includes('muse') ? 'logged_in' : 'logged_out' }, browser: { label: 'Test Browser' }, outputDir: 'Test Output', videoProviders: ['flow', 'gemini'], flow: { maxCreditsPerCall: 30, credits: { amount: 1234 } } });
   `, 'utf-8');
   const run = (...args) => {
     const result = spawnSync(process.execPath, [path.join(root, 'scripts', 'setup.mjs'), ...args], {
@@ -89,13 +89,14 @@ test('setup: one CLI call supplies status, failed commands return nonzero', (t) 
 test('setup: after a single-platform login only that platform is probed and displayed', (t) => {
   const { root, run } = fixture(t, true);
   const commands = () => fs.readFileSync(path.join(root, 'commands.log'), 'utf-8').trim().split('\n').map((line) => JSON.parse(line));
-  for (const platform of ['chatgpt', 'gemini', 'muse', 'all']) {
+  for (const platform of ['chatgpt', 'gemini', 'flow', 'muse', 'all']) {
     const result = run('login', '--login', platform);
     assert.equal(result.status, 0, result.stderr + result.stdout);
     assert.deepEqual(commands().at(-1), ['status', '--check', '--json', ...(platform === 'all' ? [] : ['-P', platform])]);
     assert.equal(result.stdout.match(/已登录/g)?.length, platform === 'all' ? 2 : 1);
-    // Muse is an extra: signed out, it is no failure.
-    assert.equal(/未登录（可选/.test(result.stdout), platform === 'all');
+    // Flow and Muse are extras: signed out, they are no failure.
+    assert.equal(result.stdout.match(/(Flow|Muse) +未登录（可选/g)?.length, platform === 'all' ? 2 : undefined);
+    assert.equal(/剩余 1234 积分/.test(result.stdout), platform === 'flow');
   }
 });
 
@@ -111,16 +112,29 @@ test('setup: with all platforms, one that the user skips is no failure', (t) => 
   assert.match(one.stdout + one.stderr, /Gemini 还没有登录成功/);
 });
 
-test('setup: a login to Muse becomes the first choice for pictures only when it is the first login of all', (t) => {
+test('setup: a login to Flow or Muse becomes the first choice for pictures only when it is the first login of all', (t) => {
   const { root, home, run } = fixture(t, true);
   const saved = () => fs.readFileSync(path.join(root, 'commands.log'), 'utf-8').trim().split('\n').map((line) => JSON.parse(line)).filter(([name]) => name === 'config').map((c) => c.at(-1));
   assert.equal(run('login', '--login', 'muse').status, 0);
   assert.deepEqual(saved(), ['muse']);
   fs.mkdirSync(path.join(home, '.web-image-bridge', 'profiles', 'edge'), { recursive: true });
-  assert.equal(run('login', '--login', 'muse').status, 0);
+  for (const extra of ['muse', 'flow']) assert.equal(run('login', '--login', extra).status, 0);
   assert.deepEqual(saved(), ['muse']);
   assert.equal(run('login', '--login', 'gemini').status, 0);
   assert.deepEqual(saved(), ['muse', 'gemini']);
+});
+
+test('setup: a video that takes credits is only made after a yes, one that takes none at once', (t) => {
+  const { root, run } = fixture(t);
+  const commands = () => fs.readFileSync(path.join(root, 'commands.log'), 'utf-8').trim().split('\n').map((line) => JSON.parse(line)[0]);
+  // Nobody answers.
+  assert.match(run('video').stdout, /会用掉账号里的积分（最多 30，上次查到还剩 1234）。继续吗？/);
+  assert.deepEqual(commands(), ['status']);
+  const cli = path.join(root, 'dist', 'cli.js');
+  fs.writeFileSync(cli, fs.readFileSync(cli, 'utf-8').replace("['flow', 'gemini']", "['gemini']"), 'utf-8');
+  const free = run('video').stdout;
+  assert.doesNotMatch(free, /积分/);
+  assert.match(free, /想看什么样的视频/);
 });
 
 test('setup: the menu shows the default channel for pictures and the one for videos', (t) => {
@@ -481,7 +495,7 @@ test('setup: repeat uninstall can remove orphaned backups without touching other
   assert.equal(fs.readFileSync(unrelated, 'utf-8'), 'other backup');
 });
 
-test('setup: uninstall protects custom image folders inside otherwise disposable directories', (t) => {
+test('setup: uninstall protects custom image and video folders inside otherwise disposable directories', (t) => {
   const { root, home, env, run } = fixture(t);
   const data = path.join(home, '.web-image-bridge');
   const outputDir = path.join(data, 'pictures');
@@ -492,6 +506,11 @@ test('setup: uninstall protects custom image folders inside otherwise disposable
   const result = run('uninstall', '--yes', '--remove-data');
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.match(result.stdout, /图片保存位置/);
+  for (const file of images) assert.equal(fs.readFileSync(file, 'utf-8'), 'keep');
+  // The same folder, now only for videos.
+  env.WEB_VIDEO_OUTPUT_DIR = env.WEB_IMAGE_OUTPUT_DIR;
+  delete env.WEB_IMAGE_OUTPUT_DIR;
+  assert.equal(run('uninstall', '--yes', '--remove-data').status, 1);
   for (const file of images) assert.equal(fs.readFileSync(file, 'utf-8'), 'keep');
 });
 

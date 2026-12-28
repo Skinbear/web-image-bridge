@@ -1,8 +1,8 @@
 /** Favourites and settings. */
 import { useState } from 'preact/hooks';
-import { FIRST_FOR_VIDEOS, hasModelPicker } from '../providers/types.js';
+import { FIRST_FOR_VIDEOS, hasModelPicker, VIDEO_LIMITS } from '../providers/types.js';
 import type { ChannelChoice, ChannelView, Kind, SavedPrompt, SettingsPatch } from '../studio/types.js';
-import { ago, CHANNELS, isUsable, KINDS, kindOf, NOUN, useReady } from './app.js';
+import { ago, CHANNELS, creditsNote, isUsable, KINDS, kindOf, NOUN, useReady } from './app.js';
 import { ModelSelect } from './models.js';
 import { Library } from './library.js';
 import { Button, Choice, Empty, Status, Submit, Switch, useWorking } from './parts.js';
@@ -64,8 +64,9 @@ function ChannelRow({ channel, patch, change }: {
   channel: ChannelView; patch: SettingsPatch; change: (p: SettingsPatch) => void;
 }) {
   const { run, login, state, ask } = useReady();
-  const { id, busy, label, cooldown } = channel;
+  const { id, busy, label, cooldown, videoCooldown } = channel;
   const { settings } = state;
+  const credits = VIDEO_LIMITS[id]?.credits && !channel.needsConnection ? state.flow : undefined;
   const kinds = KINDS.filter((k) => k in channel.on);
   const enabled = (kind: Kind) => patch[SWITCHES[kind]]?.[id] ?? !!channel.on[kind];
   const on = kinds.some(enabled);
@@ -110,7 +111,13 @@ function ChannelRow({ channel, patch, change }: {
         {channel.login !== 'logged_out' && <Button icon="logout" label="退出登录" look="plain" busy={busy === 'logout'} disabled={!!busy} onClick={() => void logout()} />}
       </div>
       {busy === 'login' && <p class="note" role="status">请在弹出的浏览器窗口里登录，完成后关闭窗口。</p>}
-      {cooldown && <div class="row"><p class="note" data-warn>图片 · {cooldown}</p>
+      {credits && <p class="note channel-credits" title={creditsNote(credits)}>
+        图片不用积分 · {credits.most ? `视频每段上限 ${credits.most} 积分` : '视频积分支出已关闭'}
+        {credits.left !== undefined && ` · 上次余额 ${credits.left} 积分`}
+      </p>}
+      {(cooldown || videoCooldown) && <div class="row">
+        {cooldown && <p class="note" data-warn>图片 · {cooldown}</p>}
+        {videoCooldown && <p class="note" data-warn>视频 · {videoCooldown}</p>}
         <Button onClick={() => run('clear_cooldown', { provider: id }, '已解除，下次会先试这个渠道')}>额度已恢复</Button></div>}
       {channel.problem && <p class="note" role="status" data-bad>{channel.problem}</p>}
     </li>
@@ -124,7 +131,7 @@ const DEFAULTS = { image: 'preferredProvider', video: 'preferredVideoProvider' }
 /** Only "save" writes the settings; leaving the page drops what was not saved. */
 export function Settings({ onOpen }: { onOpen?: () => void }) {
   const app = useReady();
-  const { channels, settings } = app.state;
+  const { channels, settings, flow } = app.state;
   const [patch, setPatch] = useState<SettingsPatch>({});
   const [saving, setSaving] = useState(false);
   const change = (p: SettingsPatch) => setPatch((old) => ({ ...old, ...p }));
@@ -169,6 +176,8 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
             <summary>渠道说明</summary>
             <p class="note">账号只保存在本机。各渠道独立登录，同一渠道的图片和视频共用账号，开关分别生效。停用后工作室、AI 对话和命令行都会跳过该渠道。</p>
             {settings.imageModels && <p class="note">刷新生图模型可读取当前账号的选项。「跟随网页」沿用站点设置。工作台可以单独改选。</p>}
+            {flow && channels.some((c) => VIDEO_LIMITS[c.id]?.credits && !c.needsConnection) &&
+              <p class="note">Google Flow · {creditsNote(flow)}视频保存在 {flow.folder}。</p>}
             {channels.some((c) => c.id === 'gemini' && 'video' in c.on) && <p class="note">Gemini 视频需要账号具备相应的生成权限。</p>}
           </details>
         </header>
@@ -190,7 +199,8 @@ export function Settings({ onOpen }: { onOpen?: () => void }) {
             if (!chosen) return null;
             const on = usable(kind);
             const video = kind === 'video';
-            const auto = (video && on.find((c) => c.id === FIRST_FOR_VIDEOS)) || on[0];
+            const ready = video && flow && !flow.most ? on.filter((c) => !VIDEO_LIMITS[c.id]?.credits) : on;
+            const auto = (video && FIRST_FOR_VIDEOS.map((id) => ready.find((c) => c.id === id)).find(Boolean)) || ready[0];
             return (
               <div class="field line" key={kind}>
                 <label for={`wib-first-${kind}`}>{NOUN[kind]}默认渠道{fixed(name)}</label>

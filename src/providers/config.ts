@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { InvalidInputError } from '../utils/input.js';
 import { readJson } from '../utils/json.js';
-import type { MediaKind, ProviderName } from './types.js';
+import { PROVIDER_ERROR_CODES, type MediaKind, type ProviderName } from './types.js';
 
 export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -62,6 +62,34 @@ const selectors = {
   reasoningSlider: strings.optional(),
   reasoningValue: strings.optional(),
 };
+const FLOW_CONTROLS = [
+  // home
+  'signedIn', 'projectsTab', 'projectCard', 'projectLink', 'projectTitle', 'newProject', 'account', 'credits', 'plan',
+  // a project
+  'projectName', 'projectError', 'promptBox', 'agentPanelClose', 'agentOn', 'optionsButton', 'options', 'option', 'ratioMenu', 'ratio', 'modelMenu', 'model', 'length', 'lengthValue',
+  'price', 'warning', 'add', 'frame', 'frameButton', 'upload', 'asset', 'assetSearch', 'useAsset', 'chip', 'chipButton', 'chipBusy', 'chipRefused',
+  // what lies on top of it, and the parts of an option, a menu item or a message
+  'rightsDialog', 'rightsAgree', 'backdrop', 'dialog', 'toast', 'menu', 'menuItem', 'itemLabel', 'itemCaption',
+  // the results. Those that begin with "tile" are looked up inside the page: plain CSS only
+  'emptyProject', 'tile', 'tileImage', 'tileVideo', 'tilePending', 'tilePrompt', 'tileError', 'tileErrorText', 'tileErrorEnd', 'tileLabel', 'tileMedia', 'tileFile',
+  'infoButton', 'infoPanel', 'infoPrompt', 'menuButton', 'downloadItem',
+] as const;
+export type FlowControl = typeof FLOW_CONTROLS[number];
+const code = z.enum(PROVIDER_ERROR_CODES);
+/** Google Flow is a workbench, not a chat: it has controls that no other site has (flow-page.ts, flow-results.ts). */
+const workbench = z.object({
+  controls: z.object(Object.fromEntries(FLOW_CONTROLS.map((name) => [name, strings.min(1)])) as Record<FlowControl, typeof strings>),
+  /** The icon or the text of an option, where that is not its own name. */
+  options: z.record(z.string(), strings),
+  models: z.record(z.string(), strings),
+  /** Where the site leads to instead of the page that was asked for. */
+  places: z.array(z.object({ code, paths: strings })),
+  /** What the site says. The first entry that matches wins. */
+  messages: z.array(z.object({ code, patterns: z.array(pattern) })),
+  notCharged: z.array(pattern),
+});
+export type Workbench = z.infer<typeof workbench>;
+
 /**
  * The page for videos, where a site has one of its own: only what differs from the page for pictures. Nothing here
  * may have a default, which would replace what both pages share.
@@ -88,6 +116,8 @@ const config = z.object({
     chatAddressMs: ms.default(300_000),
     stableMs: z.number().int().nonnegative(),
     pollMs: ms,
+    /** Between two clicks (Flow), a little more or less each time: nobody clicks like a machine. */
+    pauseMs: ms.default(350),
     busyStaleMs: ms.optional(),
     idleMs: ms.default(15_000),
   }),
@@ -128,6 +158,7 @@ const config = z.object({
     aspectRatio: z.string(),
   }).optional(),
   video: videoPage.optional(),
+  flow: workbench.optional(),
 });
 export type ProviderConfig = z.infer<typeof config>;
 
@@ -136,11 +167,13 @@ export const configFor = (cfg: ProviderConfig, kind: MediaKind): ProviderConfig 
 
 const BUNDLED = path.join(PROJECT_ROOT, 'config', 'selectors.json');
 
-/** A file of the user's own may be older than a platform (Muse) or than the page for videos of one (Gemini). Ours serves for those. */
+/** A file of the user's own may be older than a platform (Muse, Flow) or than the page for videos of one (Gemini). Ours serves for those. */
 function withNewer(name: ProviderName, entry: unknown): unknown {
-  const ours = (readJson(BUNDLED) as Partial<Record<ProviderName, { video?: unknown }>>)[name];
-  if (!entry) return name === 'muse' ? ours : entry;
-  return typeof entry === 'object' && ours?.video ? { video: ours.video, ...entry } : entry;
+  const ours = (readJson(BUNDLED) as Partial<Record<ProviderName, { video?: unknown; flow?: unknown }>>)[name];
+  if (!entry) return name === 'muse' || name === 'flow' ? ours : entry;
+  if (typeof entry !== 'object' || !ours) return entry;
+  const { video, flow } = ours;
+  return { ...(video ? { video } : {}), ...(flow ? { flow } : {}), ...entry };
 }
 
 let cached: { file: string; raw: Record<string, unknown>; parsed: Partial<Record<ProviderName, ProviderConfig>> } | undefined;
@@ -180,5 +213,6 @@ export function selectorGroups(cfg: ProviderConfig): [string, string[]][] {
   for (const key of ['modeSwitch', 'aspectRatioControl'] as const) {
     if (cfg[key]) groups.push([key + '.openButton', cfg[key].openButton]);
   }
+  for (const [name, list] of Object.entries(cfg.flow?.controls ?? {})) groups.push([`flow.${name}`, list]);
   return groups;
 }

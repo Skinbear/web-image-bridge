@@ -6,7 +6,7 @@
  *   (no Playwright launch flags such as --enable-automation / --no-sandbox), headless by default
  * - keeps an "anchor" about:blank tab so task tabs can be closed freely
  * - publishes run/browser-<id>.json once CDP answers
- * - closes the browser gracefully after BROWSER_IDLE_MS without work (work = a held lock of a task in this
+ * - closes the browser gracefully after idleTimeoutMs without work (work = a held lock of a task in this
  *   browser; every task runs under one, so tabs left behind by a crashed process never keep it alive)
  * - the browser is a NON-detached child, so Windows (libuv job object) kills it together with the
  *   keeper; the keeper itself is detached from CLI/MCP processes and survives their crashes
@@ -29,7 +29,6 @@ import { normalUserAgent, parseVisibility, visibilityArgs, type Visibility } fro
 
 const log = createLogger('keeper');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const IDLE_MS = idleTimeoutMs();
 
 // ----- headless user agent ---------------------------------------------------------------
 // Headless reports "HeadlessChrome/…". The normal UA can only be set by a launch switch if it is
@@ -195,6 +194,7 @@ async function keep(
   browser.on('disconnected', () => finish('browser disconnected'));
   child.on('exit', () => finish('browser process exited'));
 
+  const idleMs = idleTimeoutMs(target.id);
   let lastBusy = Date.now();
   let failures = 0;
   while (!finished) {
@@ -205,13 +205,13 @@ async function keep(
     // A client of an older version takes the folder away when it is done.
     void setDownloadFolder(downloads).catch(() => undefined);
     if (busy) lastBusy = Date.now();
-    else if (Date.now() - lastBusy > IDLE_MS) {
+    else if (Date.now() - lastBusy > idleMs) {
       // The CDP probe above can take seconds. Recheck task ownership under
       // the same lock used for a mode change or a client-initiated shutdown.
       const closed = await withLaunchLock(target.id, async () => {
         const info = readRunInfo(target.id);
         if (info?.keeperPid !== process.pid || !unpublishIfIdle(info)) return false;
-        log.info(`idle for ${Math.round(IDLE_MS / 1000)}s, closing browser`);
+        log.info(`idle for ${Math.round(idleMs / 1000)}s, closing browser`);
         await closeAndWait(child, port, browser);
         return true;
       });

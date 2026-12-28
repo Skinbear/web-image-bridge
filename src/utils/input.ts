@@ -11,6 +11,9 @@ export class InvalidInputError extends Error {
   }
 }
 
+/** A key that stands for one video, in a request for another one. */
+export const usedKey = () => new InvalidInputError('这个 idempotency_key 已经用在另一个视频上。', ['生成新的视频时换一个 idempotency_key。想取回原来的视频时，其他参数要和上次一样。']);
+
 function isReference(file: string, clips: boolean): boolean {
   try {
     if (!fs.statSync(file).isFile()) return false;

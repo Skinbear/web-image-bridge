@@ -14,6 +14,9 @@ output/
 .web-image-bridge/
 profiles/
 debug/
+/jobs/
 quota-state.json
+flow-state.json
+generated-*/
 /settings.json
 .claude/

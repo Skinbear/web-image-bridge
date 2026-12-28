@@ -3,29 +3,36 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Page } from 'playwright-core';
 import {
-  ASPECT_RATIO, hasModelPicker, PROVIDER_LABEL, ProviderError, VIDEO_LIMITS, VIDEO_SECONDS, type GenerateOptions, type MediaKind, type ProviderName, type RunHooks,
+  ASPECT_RATIO, flowImageModel, hasModelPicker, MAX_REFERENCES, PROVIDER_LABEL, ProviderError, VIDEO_LIMITS, VIDEO_SECONDS, type GenerateOptions, type GenerateResult, type GenerateVideoOptions,
+  type GenerateVideoResult, type MediaKind, type ProviderName, type RunHooks,
 } from './providers/types.js';
 import { selectorsFor } from './providers/config.js';
+import { FlowProvider } from './providers/flow.js';
+import { checkFlowImage, checkFlowVideo, flowBudget, flowProjectOf, planFlowVideo } from './providers/flow-rules.js';
+import { FlowMemory, type FlowCredits } from './providers/flow-state.js';
 import { createProvider } from './providers/index.js';
-import { cooldownLeft, cooldownMs, FileQuotaStore } from './providers/quota-state.js';
+import { cooldownLeft, cooldownMs, FileQuotaStore, quotaKey } from './providers/quota-state.js';
 import {
-  clockZh, DEFAULT_ORDER, makersZh, MAKES, namesZh, providerOrder, routeGenerate, type RoutedResult, type RouteRequest,
+  candidatesFor, clockZh, DEFAULT_ORDER, freeMakersZh, lineUp, MAKES, namesZh, orderVariable, platformsIn, providerOrder, routeGenerate, takesCredits,
+  type RoutedResult, type RouteRequest,
 } from './providers/router.js';
 import { lockKeyFor, previewsOf, runExclusive, runGeneration, videosOf } from './browser/queue.js';
 import { acquireSharedSession, browserFor, displayEndpoint, openSession, releaseSharedSession, resolveBrowser, type OpenSessionOptions, type Session } from './browser/session.js';
 import { liveRunInfo } from './browser/broker.js';
 import { giveFiles } from './browser/cdp.js';
-import { browserIdFor, neverSignedIn, profileDirFor, setConnection } from './browser/profiles.js';
+import { browserIdFor, isConnected, neverSignedIn, OPTIONAL, profileDirFor, setConnection } from './browser/profiles.js';
 import { visibilityForProvider } from './browser/visibility.js';
 import { cliCommand, describeError, RESTART_CLIENT } from './errors.js';
+import { JobManager, type JobTimes, type VideoDriver } from './jobs/manager.js';
+import { errorOf, JobStore, resultOf, type VideoJob } from './jobs/store.js';
 import { recordGenerated } from './studio/library.js';
-import { cancellable } from './utils/cancel.js';
+import { cancellable, CancelledError, ProcessEnds } from './utils/cancel.js';
 import { imageMarkdown, videoMarkdown } from './utils/image.js';
 import { InvalidInputError, outputPath, referencePaths } from './utils/input.js';
 import { createLogger } from './utils/logger.js';
-import { defaultOutputDir, readSettings, routeEnv, type Settings } from './utils/settings.js';
+import { defaultOutputDir, defaultVideoDir, readSettings, routeEnv, type Settings } from './utils/settings.js';
 import { VERSION } from './utils/version.js';
-import { VIDEO_FILE } from './utils/video.js';
+import { VIDEO_FILE, videoInfo } from './utils/video.js';
 
 const log = createLogger('runner');
 
@@ -42,14 +49,18 @@ export interface RunOptions {
 
 type GenerationInput = Partial<GenerateOptions> & { prompt: string };
 
+function checkTimeout(timeoutMs?: number): void {
+  if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)) {
+    throw new InvalidInputError('等待出图的超时时间必须是正整数，单位为毫秒。');
+  }
+}
+
 export function normalizeOptions(o: GenerationInput, saved: Settings = {}): GenerateOptions {
   if (!o.prompt.trim()) throw new InvalidInputError('提示词不能为空。');
   if (o.aspectRatio !== undefined && !ASPECT_RATIO.test(o.aspectRatio)) {
     throw new InvalidInputError('画面比例的宽高应为 1 到 99 的整数，例如 16:9。');
   }
-  if (o.timeoutMs !== undefined && (!Number.isSafeInteger(o.timeoutMs) || o.timeoutMs <= 0)) {
-    throw new InvalidInputError('等待出图的超时时间必须是正整数，单位为毫秒。');
-  }
+  checkTimeout(o.timeoutMs);
   const video = o.kind === 'video';
   if (o.durationSec !== undefined) {
     const { min, max } = VIDEO_SECONDS;
@@ -59,38 +70,64 @@ export function normalizeOptions(o: GenerationInput, saved: Settings = {}): Gene
   return {
     ...(video ? { kind: 'video', durationSec: o.durationSec } : {}),
     prompt: o.prompt.trim(),
-    outputDir: outputPath(o.outputDir || defaultOutputDir(saved)),
+    outputDir: outputPath(o.outputDir || (video ? defaultVideoDir(undefined, saved) : defaultOutputDir(saved))),
     filename: o.filename || undefined,
     referenceImages: referencePaths(o.referenceImages ?? [], video),
     aspectRatio: o.aspectRatio,
     mode: o.mode || undefined,
     reasoning: o.reasoning || undefined,
+    model: o.model,
+    resolution: o.resolution,
+    count: o.count,
+    ...(video ? { flowVideo: o.flowVideo } : {}),
     // Otherwise the selected provider's generateMs or videoMs. The saved time is meant for pictures.
     timeoutMs: o.timeoutMs ?? (video ? undefined : saved.timeoutMs),
   };
 }
 
-/** What a platform cannot make is said before its page is opened. */
-export function checkVideo(provider: ProviderName, { aspectRatio, pictures, clips }: { aspectRatio?: string; pictures: number; clips: number }): void {
-  const limits = VIDEO_LIMITS[provider];
-  if (!limits) return;
-  const { ratios, references } = limits;
+interface VideoWish {
+  aspectRatio?: string;
+  durationSec?: number;
+  pictures: number;
+  clips: number;
+}
+
+/** What this platform cannot make of it, and what to change. */
+function videoProblem(provider: ProviderName, { aspectRatio, durationSec, pictures, clips }: VideoWish): [why: string, change: string] | undefined {
+  const { ratios, otherRatios, clipKeepsRatio, references, seconds } = VIDEO_LIMITS[provider]!;
   const who = PROVIDER_LABEL[provider];
-  const others = makersZh('video', provider);
-  const elsewhere = others ? [`也可以改用 ${others} 生成这个视频。`] : [];
-  if (aspectRatio && !limits.otherRatios && !ratios.includes(aspectRatio) && !(clips && limits.clipKeepsRatio)) {
-    throw new InvalidInputError(`${who} 只能生成 ${namesZh(ratios, '或')} 的视频。`, ['改用其中一种比例，或不指定比例。', ...elsewhere]);
+  if (aspectRatio && !otherRatios && !ratios.includes(aspectRatio) && !(clips && clipKeepsRatio)) {
+    return [`${who} 只能生成 ${namesZh(ratios, '或')} 的视频。`, '改用其中一种比例，或不指定比例。'];
   }
+  if (clips && references?.clips === 0) return [`${who} 生成视频时只能用图片当参考，不能用视频。`, '换成图片后再试。'];
   if (references && (pictures > references.pictures || clips > references.clips)) {
-    throw new InvalidInputError(`${who} 生成视频时，最多用 ${references.pictures} 张参考图和 ${references.clips} 段参考视频。`, ['减少参考文件后再试。', ...elsewhere]);
+    return [`${who} 生成视频时，最多用 ${references.pictures} 张参考图和 ${references.clips} 段参考视频。`, '减少参考文件后再试。'];
   }
+  if (seconds && durationSec && (durationSec < seconds.min || durationSec > seconds.max)) {
+    return [`${who} 的视频时长应为 ${seconds.min} 到 ${seconds.max} 秒。`, '改用这个范围里的时长，或不指定时长。'];
+  }
+  return undefined;
+}
+
+/** What a platform cannot make is said before its page is opened, with those that can and take no credits. */
+export function checkVideo(provider: ProviderName, wish: VideoWish): void {
+  const problem = provider in VIDEO_LIMITS && videoProblem(provider, wish);
+  if (!problem) return;
+  // One that decides the length by itself is no help to somebody who has asked for another one.
+  const others = freeMakersZh(provider, (p) => !videoProblem(p, wish) && (!wish.durationSec || !!VIDEO_LIMITS[p]?.seconds));
+  throw new InvalidInputError(problem[0], [problem[1], ...(others ? [`也可以改用 ${others} 生成这个视频。`] : [])]);
+}
+
+function videoWish({ aspectRatio, durationSec, referenceImages: files = [] }: Omit<GenerateOptions, 'outputDir'>): VideoWish {
+  const clips = files.filter((f) => VIDEO_FILE.test(f)).length;
+  return { aspectRatio, durationSec, pictures: files.length - clips, clips };
 }
 
 /** The options as this platform can follow them. Whatever it decides by itself is left to it, and said in the notes. */
 function fitVideo(provider: ProviderName, opts: GenerateOptions): { options: GenerateOptions; notes: string[] } {
-  const files = opts.referenceImages ?? [];
-  const clips = files.filter((f) => VIDEO_FILE.test(f)).length;
-  checkVideo(provider, { aspectRatio: opts.aspectRatio, pictures: files.length - clips, clips });
+  const wish = videoWish(opts);
+  const { clips } = wish;
+  checkVideo(provider, wish);
   const { seconds, clipKeepsRatio } = VIDEO_LIMITS[provider] ?? {};
   const who = PROVIDER_LABEL[provider];
   const options = { ...opts };
@@ -127,10 +164,11 @@ async function withPage<T>(session: Session, fn: (page: Page) => Promise<T>): Pr
   }
 }
 
-/** The profile of a platform. null: a browser of the user's own (BROWSER_CDP_URL). */
-function profileOf(provider: ProviderName): string | null {
-  const target = browserFor(provider);
-  return target.cdpUrl ? null : profileDirFor(target.id);
+type Env = Record<string, string | undefined>;
+type ProfileOf = (provider: ProviderName) => string | null;
+/** The profile of a platform. null: a browser of the user's own (BROWSER_CDP_URL). Looking the program up takes a while: do it once. */
+export function profiles(program = resolveBrowser()): ProfileOf {
+  return (provider) => (program.cdpUrl ? null : profileDirFor(browserFor(provider, program).id));
 }
 
 /**
@@ -138,7 +176,7 @@ function profileOf(provider: ProviderName): string | null {
  * the keeper takes it for idle.
  */
 async function withProviderPage<T>(name: ProviderName, key: string, run: RunOptions, fn: (page: Page, session: Session) => Promise<T>): Promise<T> {
-  if (neverSignedIn(name, profileOf(name), selectorsFor(name).url)) {
+  if (neverSignedIn(name, profiles()(name), selectorsFor(name).url)) {
     throw new ProviderError('AUTH_REQUIRED', `${name}: sign in to ${PROVIDER_LABEL[name]} with login -P ${name} first.`);
   }
   const options = { provider: name, visibility: visibilityForProvider(name), heldKeys: [key] };
@@ -151,55 +189,147 @@ async function withProviderPage<T>(name: ProviderName, key: string, run: RunOpti
  */
 function outdatedLogin(e: unknown, name: ProviderName, { replacedBy }: RunOptions): unknown {
   const version = e instanceof ProviderError && e.code === 'AUTH_REQUIRED' && replacedBy?.();
-  return version ? new ProviderError('RESTART_REQUIRED', `${name}: no login found by the old program, which still runs after the update to ${version}`, e.debugDir) : e;
+  if (!version) return e;
+  const { debugDir, kind, charged, projectUrl, jobId } = e;
+  const outdated = new ProviderError('RESTART_REQUIRED', `${name}: no login found by the old program, which still runs after the update to ${version}`, debugDir);
+  return Object.assign(outdated, { kind, charged, projectUrl, jobId });
 }
 
-/** Muse has signed the user out: from now on it is left out again until the next login. */
-function forgetMuse(name: ProviderName): void {
-  const profileDir = name === 'muse' && profileOf(name);
-  if (profileDir) setConnection(name, profileDir, selectorsFor(name).url, false);
-}
-
-function museConnected(profileDir: string): boolean {
+/** The site has shown whether the user is signed in: Flow and Muse take part in the automatic choice as long as that is so. */
+function remember(name: ProviderName, signedIn: boolean): void {
+  if (!OPTIONAL.includes(name)) return;
   try {
-    return !neverSignedIn('muse', profileDir, selectorsFor('muse').url);
+    const profileDir = profiles()(name);
+    if (profileDir) setConnection(name, profileDir, selectorsFor(name).url, signedIn);
+  } catch (e) {
+    log.warn(`could not remember whether ${name} is signed in`, e); // The result is there all the same.
+  }
+}
+
+/** Whether Flow may make a video at all. A limit that cannot be understood allows nothing: `status` tells what is wrong with it. */
+function maySpend(): boolean {
+  try {
+    const { maxCredits, allowVideoSpend } = flowBudget();
+    return allowVideoSpend && maxCredits > 0;
   } catch {
-    return false; // a broken entry in a selector file of the user's own
+    return false;
   }
 }
 
 /**
- * Settings for the router. Muse takes part in the automatic choice only once the user has signed in to it:
- * for everybody else nothing changes. A browser of the user's own does not tell: there the user names Muse
- * (order or preferred platform) for pictures, and videos come from it as they always did, unless another one is
- * preferred for them. If it is the only platform that is enabled, it stays, and the user hears that it is signed out.
+ * Settings for the router. Flow and Muse take part in the automatic choice only once the user has signed in to them: for
+ * everybody else nothing changes. A browser of the user's own does not tell: there they take part when the user names
+ * them (order or preferred platform), and videos come from Muse as they always did. The only platform that is enabled
+ * stays, and the user hears what is missing.
  */
-export function routingEnv(saved = readSettings(), museProfile = profileOf('muse')): Record<string, string | undefined> {
+export function routingEnv(saved = readSettings(), profileOf: ProfileOf = profiles()): Env {
   const env = routeEnv(process.env, saved);
-  const connected = museProfile ? museConnected(museProfile) : undefined;
-  const leaveOut = (kind: MediaKind, name: 'DISABLED_PROVIDERS' | 'DISABLED_VIDEO_PROVIDERS') => {
-    const off = [env[name], 'muse'].filter(Boolean).join(',');
-    if (providerOrder({ ...env, [name]: off }, kind).length) env[name] = off;
+  const takesPart = (p: ProviderName, kind: MediaKind): boolean => {
+    const paid = kind === 'video' && takesCredits(p);
+    if (paid && !maySpend()) return false;
+    const profileDir = profileOf(p);
+    if (!profileDir) return (kind === 'video' && !paid) || platformsIn(env, orderVariable(kind)).includes(p);
+    try {
+      return isConnected(p, profileDir, selectorsFor(p).url);
+    } catch {
+      return false; // a broken entry in a selector file of the user's own
+    }
   };
-  if (!(connected ?? /\bmuse\b/i.test(env.DEFAULT_PROVIDER_ORDER ?? ''))) leaveOut('image', 'DISABLED_PROVIDERS');
-  if (connected === false) leaveOut('video', 'DISABLED_VIDEO_PROVIDERS');
+  for (const p of OPTIONAL) {
+    for (const kind of MAKES[p]) {
+      const name = kind === 'video' ? 'DISABLED_VIDEO_PROVIDERS' : 'DISABLED_PROVIDERS';
+      const off = [env[name], p].filter(Boolean).join(',');
+      if (!takesPart(p, kind) && providerOrder({ ...env, [name]: off }, kind).length) env[name] = off;
+    }
+  }
   return env;
 }
 
 /**
  * A channel that the user has switched off is not used, however the request came in and even if it names the channel.
- * Muse without a login is another matter: that one is on, and the user hears that it has to be signed in to.
+ * One without a login is another matter: that one is on, and the user hears that it has to be signed in to.
  */
 export function checkSwitchedOn({ kind = 'image', provider = 'auto' }: RouteRequest, env = routeEnv()): void {
   const on = providerOrder(env, kind);
   const group = kind === 'video' ? '视频渠道' : '生图渠道';
   if (provider !== 'auto' && !MAKES[provider].includes(kind)) {
-    throw new InvalidInputError(`${PROVIDER_LABEL[provider]} 不能生成视频。`, [`不指定渠道，或改用能生成视频的渠道（${makersZh('video')}）。`]);
+    const makers = namesZh(providerOrder({}, kind).map((p) => PROVIDER_LABEL[p]), '或');
+    throw new InvalidInputError(`${PROVIDER_LABEL[provider]} 不能生成视频。`, [`不指定渠道，或改用能生成视频的渠道（${makers}）。`]);
   }
   if (provider === 'auto' ? on.length : on.includes(provider)) return;
   throw new InvalidInputError(`${provider === 'auto' ? `${group}都已停用` : `${PROVIDER_LABEL[provider]} 已在${group}里停用`}，启用后才能使用。`, [
     `在生图工作室的「设置 → 渠道管理」里打开${kind === 'video' ? '视频' : '图片'}开关并保存${on.length ? '，或者换一个已启用的渠道' : '，再重新生成'}。`,
   ]);
+}
+
+/** What is asked for here and only Flow can do. */
+function onlyFlow({ kind, model, resolution = '1k', count = 1, referenceImages = [], flowVideo: v = {} }: GenerateOptions): string[] {
+  const wishes: [asked: unknown, what: string][] = kind === 'video' ? [
+    [v.model, '选择视频模型'], [v.mode, '选择生成模式'], [v.resolution, '选择清晰度'], [v.firstFrame || v.lastFrame, '指定首尾帧'],
+    [v.projectUrl, '指定项目'], [(v.count ?? 1) > 1, '一次生成多个视频'],
+  ] : [
+    [model, '选择图片模型'], [resolution !== '1k', '选择清晰度'], [count > 1, '一次生成多张图片'],
+    [referenceImages.length > MAX_REFERENCES, `用超过 ${MAX_REFERENCES} 张参考图`],
+  ];
+  return wishes.filter(([asked]) => asked).map(([, what]) => what);
+}
+
+/**
+ * A video as Flow is asked for it. A single picture is the first one of the clip, as the other channels take it. Several
+ * are things that appear in it.
+ */
+export function flowRequest(opts: Omit<GenerateOptions, 'outputDir'>, outputDir?: string): GenerateVideoOptions {
+  const { prompt, filename, aspectRatio, durationSec: durationSeconds, timeoutMs, referenceImages = [], flowVideo = {} } = opts;
+  checkVideo('flow', videoWish(opts));
+  const { mode, firstFrame, lastFrame } = flowVideo;
+  const start = referenceImages.length === 1 && !mode && !firstFrame && !lastFrame;
+  return videoRequest({
+    ...flowVideo, prompt, outputDir, filename, aspectRatio, durationSeconds, timeoutMs, ...(start ? { firstFrame: referenceImages[0] } : { referenceImages }),
+  });
+}
+
+/**
+ * Flow can do more than the others, and less: what only Flow can do is handed to nobody else, and an automatic choice
+ * leaves Flow out where it cannot do what is asked for.
+ */
+function fitFlow(route: RouteRequest, opts: GenerateOptions, env: () => Env): RouteRequest {
+  const { provider = 'auto' } = route;
+  const special = onlyFlow(opts);
+  if (special.length && (provider === 'auto' ? candidatesFor(route, env())[0] : provider) !== 'flow') {
+    throw new InvalidInputError(`只有 Flow 能${special.join('、')}。`, [`把渠道指定为 flow，或者去掉${special.length > 1 ? '这些选项' : '这个选项'}。`]);
+  }
+  if (provider === 'flow' && (opts.mode || opts.reasoning)) {
+    throw new InvalidInputError('Flow 没有 mode 和推理强度可选。', ['图片模型用 model 选择，或者不指定。']);
+  }
+  try {
+    if (opts.kind === 'video') flowRequest(opts);
+    else checkFlowImage(opts);
+    return special.length ? { ...route, allowFallback: false } : route;
+  } catch (e) {
+    const others: RouteRequest = { ...route, cannot: ['flow'] };
+    // Nobody else can make it, or is switched on, or the user wants Flow.
+    if (special.length || provider === 'flow' || !candidatesFor(others, env()).length) throw e;
+    return others;
+  }
+}
+
+/** Who gets a request right now: an automatic choice begins with somebody who has not run out of quota a moment ago. */
+export function firstChannel(route: RouteRequest, profileOf?: ProfileOf): ProviderName | undefined {
+  const saved = readSettings();
+  return lineUp({ ...route, allowFallback: route.allowFallback ?? saved.allowFallback }, new FileQuotaStore().read(), routingEnv(saved, profileOf)).candidates[0];
+}
+
+/** The request as it will be routed. Refused here is what nobody can make, or what the user has switched off. */
+function planned(request: RouteRequest, input: GenerationInput): { opts: GenerateOptions; route: RouteRequest; env: Env; saved: Settings } {
+  const saved = readSettings();
+  const opts = normalizeOptions(input, saved);
+  const { kind } = opts;
+  checkSwitchedOn({ ...request, kind }, routeEnv(process.env, saved));
+  // It looks for the browser. What is wrong with the request is said first, as far as that needs none.
+  let known: Env | undefined;
+  const env = () => (known ??= routingEnv(saved));
+  const route = fitFlow({ ...request, kind, allowFallback: request.allowFallback ?? saved.allowFallback }, opts, env);
+  return { opts, route, env: env(), saved };
 }
 
 export interface GeneratedResult extends RoutedResult {
@@ -210,11 +340,32 @@ export interface GeneratedResult extends RoutedResult {
 /** A request overrides only its first site. Each fallback has its own default and reasoning controls. */
 export function modelForAttempt(provider: ProviderName, first: ProviderName, input: GenerationInput, saved: Settings) {
   if (input.kind === 'video' || !hasModelPicker(provider)) return { mode: undefined, reasoning: undefined };
+  // Apply a saved Flow default only when its turn comes. Explicit Flow options are checked by fitFlow before routing.
+  if (provider === 'flow') return { mode: undefined, reasoning: undefined, model: input.model ?? flowImageModel(saved.imageModels?.flow) };
   const override = first === provider ? input.mode : undefined;
   return {
     mode: (override ?? saved.imageModels?.[provider]) || undefined,
     reasoning: first === provider ? input.reasoning || undefined : undefined,
   };
+}
+
+/** Tells the caller who is at work, and what the attempt has shown about the login. */
+async function attempt<T>(provider: ProviderName, kind: MediaKind | undefined, hooks: RunHooks, run: RunOptions, work: () => Promise<T>): Promise<T> {
+  hooks.onProvider?.(provider);
+  try {
+    const made = await work();
+    remember(provider, true);
+    hooks.onAttempt?.(provider);
+    return made;
+  } catch (caught) {
+    const e = outdatedLogin(caught, provider, run);
+    if (e instanceof ProviderError) {
+      e.kind = kind;
+      if (e.code === 'AUTH_REQUIRED') remember(provider, false);
+    }
+    hooks.onAttempt?.(provider, e);
+    throw e;
+  }
 }
 
 /** Route the request over the platforms (router.ts), each in its own browser, and add the results to the library. */
@@ -224,18 +375,18 @@ export async function generate(
   hooks: RunHooks = {},
   run: RunOptions = {},
 ): Promise<GeneratedResult> {
-  const saved = readSettings();
-  const opts = normalizeOptions(input, saved);
-  const video = opts.kind === 'video';
-  checkSwitchedOn({ ...request, kind: opts.kind }, routeEnv(process.env, saved));
-  const route: RouteRequest = { ...request, kind: opts.kind, allowFallback: request.allowFallback ?? saved.allowFallback };
+  const { opts, route, env, saved } = planned(request, input);
+  const { kind } = opts;
+  const video = kind === 'video';
   let first = route.provider && route.provider !== 'auto' ? route.provider : undefined;
   const { signal } = hooks;
   const result = await routeGenerate(route, {
     quota: new FileQuotaStore(),
-    env: routingEnv(saved),
+    env,
     onProgress: hooks.onProgress,
     run: async (provider) => {
+      // It queues by itself, and its default folder is another one.
+      if (video && takesCredits(provider)) return attempt(provider, kind, hooks, run, () => runJob(flowRequest(opts, input.outputDir), hooks, run));
       first ??= provider;
       const model = modelForAttempt(provider, first, input, saved);
       const place = video ? videosOf(provider) : provider;
@@ -243,23 +394,13 @@ export async function generate(
       const made = await runGeneration(
         place,
         run.parallel,
-        () => {
+        async () => {
           // A login, another job or an entire batch may have held this lock while settings changed.
-          checkSwitchedOn({ provider, kind: opts.kind });
-          hooks.onProvider?.(provider);
+          checkSwitchedOn({ provider, kind });
           const options = { ...fitting, ...model };
           // Leaving withProviderPage closes the page, which ends whatever a cancelled provider still waits for.
-          const task = withProviderPage(provider, lockKeyFor(place), run, (page, session) =>
-            cancellable(() => createProvider(provider).generate(session.context, page, options, hooks), signal))
-            .catch((e) => { throw outdatedLogin(e, provider, run); });
-          task.then(() => hooks.onAttempt?.(provider), (e) => {
-            if (e instanceof ProviderError) {
-              e.kind = opts.kind;
-              if (e.code === 'AUTH_REQUIRED') forgetMuse(provider);
-            }
-            hooks.onAttempt?.(provider, e);
-          });
-          return task;
+          return attempt(provider, kind, hooks, run, () => withProviderPage(provider, lockKeyFor(place), run, (page, session) =>
+            cancellable(() => createProvider(provider).generate(session.context, page, options, hooks), signal)));
         },
         hooks.onProgress,
         signal,
@@ -268,8 +409,122 @@ export async function generate(
     },
   });
   // The files are safe on disk: a problem with the index must not turn success into an error.
-  await recordGenerated(result, opts).catch((e) => log.warn('could not add the results to the library', e));
+  const { firstFrame, lastFrame } = opts.flowVideo ?? {};
+  const referenceImages = [firstFrame, lastFrame, ...opts.referenceImages ?? []].filter((file) => file !== undefined);
+  await recordGenerated(result, { ...opts, referenceImages }).catch((e) => log.warn('could not add the results to the library', e));
   return { ...result, markdown: result.savedFiles.map((f) => (video ? videoMarkdown : imageMarkdown)(f, opts.prompt)).join('\n') };
+}
+
+// ----- videos that take credits ------------------------------------------------------------
+
+/** Videos that cost credits, in the browser of their platform. The driver knows its page, the manager all the rest. */
+export function videoJobs(driver: VideoDriver, run: RunOptions = {}, times?: JobTimes): JobManager {
+  const { provider } = driver;
+  return new JobManager({
+    store: new JobStore(), driver, times,
+    // The user may have switched it off while the job was waiting for another one.
+    allowed: () => checkSwitchedOn({ provider, kind: 'video' }),
+    withPage: (key, work) => withProviderPage(provider, key, run, work),
+  });
+}
+
+let flow: JobManager | undefined;
+/** Those of Flow. One manager for all requests of this process: it knows who works on what. */
+export const flowJobs = (run: RunOptions = {}): JobManager => (flow ??= videoJobs(new FlowProvider(), run));
+/** Before the browsers: whatever has been sent stays on the disk for the next process. */
+export const closeJobs = async (): Promise<void> => flow?.close();
+
+/** Until the video is there. The caller hears which job it is, and can come back to it after this process has ended. */
+async function runJob(request: GenerateVideoOptions, hooks: RunHooks, run: RunOptions): Promise<GenerateResult> {
+  hooks.signal?.throwIfAborted();
+  const { jobId } = await flowJobs(run).start(request, { onProgress: told(hooks) });
+  hooks.onJob?.(jobId);
+  return endOfJob(jobId, hooks, run);
+}
+
+/** Like the other channels: in the log, and to whoever waits. */
+const told = ({ onProgress }: RunHooks) => (message: string): void => {
+  log.info(message);
+  onProgress?.(message);
+};
+
+/**
+ * A job that was started before, as it is when it ends, or after `ms`. A video that was lost sight of is looked for once
+ * more. Never sends anything.
+ */
+export async function followJob(jobId: string, ms: number, hooks: RunHooks = {}, run: RunOptions = {}): Promise<VideoJob> {
+  const jobs = flowJobs(run);
+  const onProgress = told(hooks);
+  await jobs.resume(jobId, onProgress);
+  const job = await jobs.wait(jobId, ms, { onProgress, signal: hooks.signal });
+  if (job.status === 'failed') throw outdatedLogin(errorOf(job), job.provider, run);
+  return job;
+}
+
+/** Waits for a job, which goes on by itself, and turns it into a result or an error like that of any other channel. */
+export async function endOfJob(jobId: string, hooks: RunHooks = {}, run: RunOptions = {}): Promise<GenerateResult> {
+  const { signal } = hooks;
+  const job = await followJob(jobId, Infinity, hooks, run);
+  if (signal?.aborted) {
+    if (!(signal.reason instanceof ProcessEnds)) await flowJobs(run).cancel(jobId);
+    throw signal.reason;
+  }
+  if (job.status === 'canceled') throw new CancelledError();
+  if (job.status !== 'done') throw errorOf(job);
+  return { ...resultOf(job), images: [], videos: videosOfJob(job), jobId };
+}
+
+const videosOfJob = ({ savedFiles }: VideoJob) =>
+  savedFiles.filter((file) => fs.existsSync(file)).map((file) => ({ path: file, bytes: fs.statSync(file).size, ...videoInfo(file) }));
+
+/**
+ * What a video would take, as the page of Flow says right now. Nothing is sent. The other channels take no credits, which
+ * is known without asking them.
+ */
+export async function quoteVideo(request: RouteRequest, input: GenerationInput, hooks: RunHooks = {}, run: RunOptions = {}): Promise<GenerateVideoResult> {
+  const { opts, route, env } = planned(request, { ...input, kind: 'video' });
+  const [provider] = lineUp(route, new FileQuotaStore().read(), env).candidates;
+  if (takesCredits(provider)) return flowJobs(run).quote(flowRequest(opts, input.outputDir), { signal: hooks.signal, onProgress: told(hooks) });
+  checkVideo(provider, videoWish(opts));
+  return { provider, actualProvider: provider, savedFiles: [], durationMs: 0, estimatedCredits: 0, charged: 'no', notes: `a video of ${PROVIDER_LABEL[provider]} takes no credits` };
+}
+
+/** A request for a video that costs credits (Flow), checked before any page is opened. */
+export function videoRequest(o: Partial<GenerateVideoOptions> & { prompt: string }): GenerateVideoOptions {
+  const prompt = o.prompt.trim();
+  if (!prompt) throw new InvalidInputError('提示词不能为空。');
+  checkTimeout(o.timeoutMs);
+  checkFlowVideo(o);
+  const [firstFrame, lastFrame] = [o.firstFrame, o.lastFrame].map((file) => (file ? referencePaths([file])[0] : undefined));
+  const request = {
+    ...o, prompt, firstFrame, lastFrame,
+    referenceImages: referencePaths(o.referenceImages ?? []),
+    outputDir: outputPath(o.outputDir || defaultVideoDir('flow')),
+    filename: o.filename || undefined,
+  };
+  planFlowVideo(request);
+  return request;
+}
+
+/** A job that is done, as other results are reported. Its videos are in the library, each of them once. */
+export async function finishedVideo(job: VideoJob): Promise<GeneratedResult & { jobId: string }> {
+  const { prompt, jobId, options: { firstFrame, lastFrame, referenceImages = [], aspectRatio, outputDir } } = job;
+  const result = { ...resultOf(job), images: [], videos: videosOfJob(job), attemptedProviders: [job.provider] };
+  await recordGenerated(result, {
+    kind: 'video', prompt, outputDir, aspectRatio, referenceImages: [firstFrame, lastFrame, ...referenceImages].filter((file) => file !== undefined),
+  }).catch((e) => log.warn('could not add the results to the library', e));
+  return { jobId, ...result, markdown: result.savedFiles.map((file) => videoMarkdown(file, prompt)).join('\n') };
+}
+
+/** For somebody who comes back to a video after this program was started again: waits for it and fetches it. Never sends anything. */
+export async function fetchVideo(jobId: string, hooks: RunHooks = {}, run: RunOptions = {}): Promise<GeneratedResult> {
+  const jobs = flowJobs(run);
+  const { provider } = await jobs.get(jobId);
+  return attempt(provider, 'video', hooks, run, async () => {
+    hooks.onJob?.(jobId);
+    await endOfJob(jobId, hooks, run);
+    return finishedVideo(await jobs.get(jobId));
+  });
 }
 
 /** Read the site's model picker in a fresh page, without interrupting a generation. */
@@ -285,7 +540,8 @@ export async function checkLogin(providers: ProviderName[], run: RunOptions = {}
     const key = lockKeyFor(name);
     try {
       const state = await runExclusive(key, () => withProviderPage(name, key, run, (page) => createProvider(name).checkLogin(page)));
-      if (state === 'logged_out' && !run.replacedBy?.()) forgetMuse(name);
+      if (state === 'logged_in') remember(name, true);
+      if (state === 'logged_out' && !run.replacedBy?.()) remember(name, false);
       return state;
     } catch (e) {
       if (e instanceof ProviderError && e.code === 'AUTH_REQUIRED') return 'logged_out';
@@ -297,13 +553,13 @@ export async function checkLogin(providers: ProviderName[], run: RunOptions = {}
 }
 
 /** Platforms still in quota cooldown, as readable text (empty when none). */
-export function quotaCooldowns(providers: readonly ProviderName[]): Partial<Record<ProviderName, string>> {
+export function quotaCooldowns(providers: readonly ProviderName[], kind: MediaKind = 'image'): Partial<Record<ProviderName, string>> {
   const state = new FileQuotaStore().read();
   const cooldown = cooldownMs();
   const now = Date.now();
   const out: Partial<Record<ProviderName, string>> = {};
   for (const p of providers) {
-    const entry = state[p];
+    const entry = state[quotaKey(p, kind)];
     const left = cooldownLeft(entry, now, cooldown);
     if (!entry || !left) continue;
     out[p] =
@@ -434,14 +690,31 @@ async function scaleImage(page: Page, source: { index?: number; data?: string; m
   return data ? { data, mimeType: 'image/jpeg' } : null;
 }
 
+/** Flow's project, what is left on the account and what may be spent. A sentence: what is wrong with the settings. */
+export type FlowInfo = { project: string | null; credits?: FlowCredits; maxCreditsPerCall: number; allowVideoSpend: boolean } | string;
+export function flowInfo(): FlowInfo {
+  try {
+    const { maxCredits, allowVideoSpend } = flowBudget();
+    // As they were last seen (FlowProvider.checkLogin).
+    const { projectUrl, credits } = new FlowMemory().read();
+    return { project: flowProjectOf() ?? projectUrl ?? null, ...(credits ? { credits } : {}), maxCreditsPerCall: maxCredits, allowVideoSpend };
+  } catch (e) {
+    return describeError(e).reason;
+  }
+}
+
 export interface AuthReport {
   browser: { name: string; id: string; executablePath: string | null; detectedBy: string; cdpUrl?: string };
   /** Each platform has a browser profile of its own. null: a browser of the user's own serves all of them. */
   profiles: Partial<Record<ProviderName, string>> | null;
   status: Record<string, string>;
   allLoggedIn: boolean;
-  /** Platforms that ran out of quota recently (generation skips them for a while). */
+  /** Platforms that ran out of quota for pictures recently (generation skips them for a while). */
   quotaCooldown?: Partial<Record<ProviderName, string>>;
+  /** The same for videos. */
+  videoQuotaCooldown?: Partial<Record<ProviderName, string>>;
+  /** When Flow is signed in: pictures of it are free, videos take credits. */
+  flow?: FlowInfo;
   /** Set when an update has replaced the program that this client still runs: what to tell the user. */
   restart?: string;
   /** Set when all platforms were checked and none that makes videos is signed in: only who wants a video needs one. */
@@ -472,13 +745,15 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
   const env = routeEnv();
   const several = providers.length > 1;
   const forVideos = several ? videoLogins(status, env) : [];
-  // Muse is an addition. Without it pictures work as before, so its missing login is not a fault to repair.
-  if (several && status.muse === 'logged_out') delete status.muse;
+  const videoNames = forVideos.map((p) => PROVIDER_LABEL[p] + (takesCredits(p) ? '（用积分）' : ''));
+  // Additions. Without them pictures work as before, so their missing login is not a fault to repair.
+  if (several) for (const p of OPTIONAL) if (status[p] === 'logged_out') delete status[p];
   const version = run.replacedBy?.();
   const restart = version && `生图工具已更新到 ${version}，但这个客户端还在运行旧版本 ${VERSION}。请${RESTART_CLIENT}。`;
   if (restart) for (const p of Object.keys(status)) if (status[p] === 'logged_out') status[p] = 'restart_required';
   const videoLogin = restart ? '' : forVideos.map((p) => cliCommand(`login -P ${p}`)).join(' 或 ');
   const quotaCooldown = quotaCooldowns(providers);
+  const videoQuotaCooldown = quotaCooldowns(providers, 'video');
   const fix: Record<string, string> = {};
   for (const [p, st] of Object.entries(status)) {
     if (st === 'restart_required') continue;
@@ -495,7 +770,7 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
   else if (enabled.some((p) => fix[p])) pictures += '请在终端运行对应的修复命令，如需登录或验证，请手动完成后关闭窗口。';
   else pictures += '请先登录已启用的生图渠道。';
   if (restart) pictures = `${restart}${parts.join('；')}。`;
-  const summary = videoLogin ? `${pictures}生成视频需要登录 ${namesZh(forVideos.map((p) => PROVIDER_LABEL[p]), '或')}（只在用户要视频时才需要）：${videoLogin}` : pictures;
+  const summary = videoLogin ? `${pictures}生成视频需要登录 ${namesZh(videoNames, '或')}（只在用户要视频时才需要）：${videoLogin}` : pictures;
   return {
     browser: {
       name: target.label,
@@ -508,6 +783,8 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
     status,
     allLoggedIn: Object.values(status).every((st) => st === 'logged_in'),
     ...(Object.keys(quotaCooldown).length ? { quotaCooldown } : {}),
+    ...(Object.keys(videoQuotaCooldown).length ? { videoQuotaCooldown } : {}),
+    ...(status.flow === 'logged_in' ? { flow: flowInfo() } : {}),
     ...(restart ? { restart } : {}),
     ...(videoLogin ? { videoLogin } : {}),
     fix,

@@ -438,7 +438,7 @@ export function releaseSharedSession(session: Session): void {
       if (warm.get(key) !== cur || cur.users > 0) return;
       void drop(key, cur);
       log.info('Disconnected from shared browser after idle timeout');
-    }, idleTimeoutMs());
+    }, idleTimeoutMs(session.target.id));
     cur.idleTimer.unref?.();
   }
 }

@@ -4,7 +4,7 @@
  */
 import os from 'node:os';
 import path from 'node:path';
-import { isProviderName, MODEL_PROVIDERS, PROVIDERS, type ImageModels, type MediaKind, type ProviderName } from '../providers/types.js';
+import { flowImageModel, isProviderName, MODEL_PROVIDERS, PROVIDERS, type ImageModels, type MediaKind, type ProviderName } from '../providers/types.js';
 import { withFileLock } from './file-lock.js';
 import { InvalidInputError } from './input.js';
 import { readJson, writeJsonAtomic } from './json.js';
@@ -46,7 +46,8 @@ function knownSettings(v: Record<string, unknown>): Settings {
   const imageModels: ImageModels = {};
   for (const id of MODEL_PROVIDERS) {
     const mode = (v.imageModels as Record<string, unknown> | undefined)?.[id];
-    if (typeof mode === 'string' && mode.trim() && mode.trim().length <= 40) imageModels[id] = mode.trim();
+    if (typeof mode !== 'string' || !mode.trim() || mode.trim().length > 40) continue;
+    if (id !== 'flow' || flowImageModel(mode.trim())) imageModels[id] = mode.trim();
   }
   return {
     ...(Object.keys(imageModels).length ? { imageModels } : {}),
@@ -115,7 +116,8 @@ export function promptRule(polish = polishSetting(), kind: MediaKind = 'image'):
 export function routeEnv(env: Record<string, string | undefined> = process.env, saved = readSettings()): Record<string, string | undefined> {
   return {
     ...env,
-    DEFAULT_PROVIDER_ORDER: env.DEFAULT_PROVIDER_ORDER?.trim() || saved.preferredProvider,
+    // For pictures. The longer name says so, the shorter one is that of versions up to 0.11.
+    DEFAULT_PROVIDER_ORDER: env.DEFAULT_IMAGE_PROVIDER_ORDER?.trim() || env.DEFAULT_PROVIDER_ORDER?.trim() || saved.preferredProvider,
     DEFAULT_VIDEO_PROVIDER_ORDER: env.DEFAULT_VIDEO_PROVIDER_ORDER?.trim() || saved.preferredVideoProvider,
     DISABLED_PROVIDERS: env.DISABLED_PROVIDERS?.trim() || saved.disabledProviders?.join(','),
     DISABLED_VIDEO_PROVIDERS: env.DISABLED_VIDEO_PROVIDERS?.trim() || saved.disabledVideoProviders?.join(','),
@@ -125,4 +127,13 @@ export function routeEnv(env: Record<string, string | undefined> = process.env, 
 /** WEB_IMAGE_OUTPUT_DIR > saved folder > Pictures/web-image-bridge. */
 export function defaultOutputDir(saved = readSettings()): string {
   return process.env.WEB_IMAGE_OUTPUT_DIR || process.env.WIB_OUTPUT_DIR || saved.outputDir || path.join(os.homedir(), 'Pictures', 'web-image-bridge');
+}
+
+/**
+ * Where videos go. WEB_VIDEO_OUTPUT_DIR counts for every channel. Without it those of Flow go to Videos/web-image-bridge;
+ * Muse and Gemini go on using the folder of the pictures, where their users have found them so far.
+ */
+export function defaultVideoDir(provider?: ProviderName, saved = readSettings()): string {
+  if (process.env.WEB_VIDEO_OUTPUT_DIR) return process.env.WEB_VIDEO_OUTPUT_DIR;
+  return provider === 'flow' ? path.join(os.homedir(), 'Videos', 'web-image-bridge') : defaultOutputDir(saved);
 }

@@ -1,41 +1,51 @@
 /**
- * Smart routing: which platform makes the image, and what happens when it cannot.
+ * Smart routing: which platform makes the picture or video, and what happens when it cannot.
  *
- *   auto      -> DEFAULT_PROVIDER_ORDER (chatgpt, gemini, muse); platforms in quota cooldown go last
+ *   auto      -> DEFAULT_IMAGE_PROVIDER_ORDER (chatgpt, gemini, flow, muse); platforms in quota cooldown go last
  *   explicit  -> that platform first, the others as fallback
  *   allowFallback=false -> only the first candidate
- *   DISABLED_PROVIDERS  -> not used for pictures (runner.ts adds Muse until the user has signed in to it)
+ *   DISABLED_PROVIDERS  -> not used for pictures (runner.ts adds Flow and Muse until the user has signed in to them)
  *   DISABLED_VIDEO_PROVIDERS -> not used for videos
- *   video     -> the named platform, or the first that makes videos and is switched on: DEFAULT_VIDEO_PROVIDER_ORDER,
- *                then Muse for who has signed in to it, then Gemini. Never another one
+ *   video     -> the named platform and no other one, else DEFAULT_VIDEO_PROVIDER_ORDER (flow, muse, gemini)
  *
- * Only "this account cannot do it right now" failures switch platform (not signed in, no quota,
- * human verification). Everything else (timeout, refusal, download ...) is reported as it is: the
- * image may already exist, and a refused prompt must not be shopped around.
+ * Only "this account cannot do it right now" failures switch platform (not signed in, no quota, human verification,
+ * peak hours, region). Everything else (timeout, refusal, download ...) is reported as it is: the picture may already
+ * exist, and a refused prompt must not be shopped around.
+ *
+ * A video moves on only when its platform says that nothing was paid (`charged: 'no'`), and only to platforms that take
+ * no credits. The ones that take none do not say so, and keep their videos. Nobody pays twice for one wish, or without
+ * having chosen it.
  *
  * No browser code here: the caller supplies `run`, so the rules are unit-tested with mocks.
  */
 import { createLogger } from '../utils/logger.js';
-import { FIRST_FOR_VIDEOS, ProviderError, PROVIDER_LABEL, type GenerateResult, type MediaKind, type ProviderErrorCode, type ProviderName } from './types.js';
-import { cooldownLeft, cooldownMs, type QuotaEntry, type QuotaStore } from './quota-state.js';
+import {
+  FIRST_FOR_VIDEOS, ProviderError, PROVIDER_LABEL, VIDEO_LIMITS, type GenerateResult, type MediaKind, type ProviderErrorCode, type ProviderName,
+} from './types.js';
+import { cooldownLeft, cooldownMs, quotaKey, type QuotaEntry, type QuotaState, type QuotaStore } from './quota-state.js';
 
 const log = createLogger('router');
 
+type Env = Record<string, string | undefined>;
 export type ProviderChoice = 'auto' | ProviderName;
-export const DEFAULT_ORDER = ['chatgpt', 'gemini', 'muse'] as const satisfies readonly ProviderName[];
-export const PROVIDER_CHOICES = ['auto', ...DEFAULT_ORDER] as const;
+export const DEFAULT_ORDER = ['chatgpt', 'gemini', 'flow', 'muse'] as const satisfies readonly ProviderName[];
+/** What each platform can make. The user switches it on or off for each kind. */
+export const MAKES: Record<ProviderName, readonly MediaKind[]> = { chatgpt: ['image'], gemini: ['image', 'video'], flow: ['image', 'video'], muse: ['image', 'video'] };
+export const PROVIDER_CHOICES = ['auto', ...DEFAULT_ORDER] as const satisfies readonly ProviderChoice[];
 /** "auto", and those that make videos. */
 export const videoChoices = (): [ProviderChoice, ...ProviderChoice[]] => ['auto', ...providerOrder({}, 'video')];
-/** What each platform can make. The user switches it on or off for each kind. */
-export const MAKES: Record<ProviderName, readonly MediaKind[]> = { chatgpt: ['image'], gemini: ['image', 'video'], muse: ['image', 'video'] };
+/** Its videos take credits: one of them is made because the user has chosen this platform or its place, never as a substitute. */
+export const takesCredits = (p: ProviderName): boolean => !!VIDEO_LIMITS[p]?.credits;
 
 /** "ChatGPT、Gemini 与 Muse" */
 export const namesZh = (names: readonly string[], and = '与'): string => [names.slice(0, -1).join('、'), ...names.slice(-1)].filter(Boolean).join(` ${and} `);
-/** "Muse 或 Gemini": who makes this kind, apart from one. */
-export const makersZh = (kind: MediaKind, except?: string): string =>
-  namesZh(providerOrder({}, kind).filter((p) => p !== except).map((p) => PROVIDER_LABEL[p]), '或');
+/** "Muse 或 Gemini": who else makes videos without taking credits. Nobody is sent to one that does by an error. */
+export const freeMakersZh = (except: string, can: (p: ProviderName) => boolean = () => true): string =>
+  namesZh(providerOrder({}, 'video').filter((p) => p !== except && !takesCredits(p) && can(p)).map((p) => PROVIDER_LABEL[p]), '或');
 
-const SWITCH_ON: ReadonlySet<string> = new Set<ProviderErrorCode>(['AUTH_REQUIRED', 'RESTART_REQUIRED', 'QUOTA_EXCEEDED', 'CAPTCHA_REQUIRED']);
+const SWITCH_ON: ReadonlySet<string> = new Set<ProviderErrorCode>([
+  'AUTH_REQUIRED', 'RESTART_REQUIRED', 'QUOTA_EXCEEDED', 'CAPTCHA_REQUIRED', 'PEAK_HOURS_RESTRICTED', 'REGION_UNSUPPORTED',
+]);
 
 export interface RouteRequest {
   /** Default "image". */
@@ -44,15 +54,17 @@ export interface RouteRequest {
   provider?: ProviderChoice;
   /** Default true. */
   allowFallback?: boolean;
+  /** Who cannot make what is asked for is neither chosen nor a backup. */
+  cannot?: readonly ProviderName[];
 }
 
 export interface RouterDeps {
-  /** Generate with one platform. Called one platform at a time, always in the same browser session. */
+  /** Generate with one platform. Called one platform at a time. */
   run: (provider: ProviderName) => Promise<GenerateResult>;
   quota: QuotaStore;
   onProgress?: (message: string) => void;
   now?: () => number;
-  env?: Record<string, string | undefined>;
+  env?: Env;
 }
 
 /** One failed platform. */
@@ -83,6 +95,7 @@ export class RouteError extends Error {
   constructor(
     public readonly code: RouteErrorCode | 'FALLBACK_FAILED',
     public readonly attempts: FailedAttempt[],
+    public readonly kind: MediaKind = 'image',
     cause?: unknown,
   ) {
     super(attempts.map((a) => `${a.provider}: ${a.code}`).join('; '), cause === undefined ? undefined : { cause });
@@ -91,7 +104,7 @@ export class RouteError extends Error {
 }
 
 /** Platform names listed in a variable; unknown ones are ignored. */
-function platformsIn(env: Record<string, string | undefined>, name: string): ProviderName[] {
+export function platformsIn(env: Env, name: string): ProviderName[] {
   const known = DEFAULT_ORDER as readonly string[];
   const listed = (env[name] ?? '').split(/[\s,;|>]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
   const bad = listed.filter((p) => !known.includes(p));
@@ -99,25 +112,30 @@ function platformsIn(env: Record<string, string | undefined>, name: string): Pro
   return listed.filter((p) => known.includes(p)) as ProviderName[];
 }
 
+/** The variable (settings.ts, routeEnv) that holds the order of the user for this kind. */
+export const orderVariable = (kind: MediaKind): string => (kind === 'video' ? 'DEFAULT_VIDEO_PROVIDER_ORDER' : 'DEFAULT_PROVIDER_ORDER');
+
 /**
  * Platforms that are switched on for this kind; there may be none. Pictures: DEFAULT_PROVIDER_ORDER="gemini,chatgpt",
- * missing platforms are appended, DISABLED_PROVIDERS left out. Videos: DEFAULT_VIDEO_PROVIDER_ORDER, then Muse before
- * the others, without DISABLED_VIDEO_PROVIDERS.
+ * missing platforms are appended, DISABLED_PROVIDERS left out. Videos: DEFAULT_VIDEO_PROVIDER_ORDER, then
+ * FIRST_FOR_VIDEOS before the others, without DISABLED_VIDEO_PROVIDERS.
  */
-export function providerOrder(env: Record<string, string | undefined> = process.env, kind: MediaKind = 'image'): ProviderName[] {
+export function providerOrder(env: Env = process.env, kind: MediaKind = 'image'): ProviderName[] {
   const video = kind === 'video';
-  const chosen = platformsIn(env, video ? 'DEFAULT_VIDEO_PROVIDER_ORDER' : 'DEFAULT_PROVIDER_ORDER');
-  const order = [...new Set([...chosen, ...(video ? [FIRST_FOR_VIDEOS] : []), ...DEFAULT_ORDER])].filter((p) => MAKES[p].includes(kind));
+  const chosen = platformsIn(env, orderVariable(kind));
+  const order = [...new Set([...chosen, ...(video ? FIRST_FOR_VIDEOS : []), ...DEFAULT_ORDER])].filter((p) => MAKES[p].includes(kind));
   const disabled = platformsIn(env, video ? 'DISABLED_VIDEO_PROVIDERS' : 'DISABLED_PROVIDERS');
   return order.filter((p) => !disabled.includes(p));
 }
 
 /** Platforms this request may use, first choice first (cooldown not considered). */
-export function candidatesFor(req: RouteRequest, env: Record<string, string | undefined> = process.env): ProviderName[] {
-  const order = providerOrder(env, req.kind);
+export function candidatesFor(req: RouteRequest, env: Env = process.env): ProviderName[] {
+  const order = providerOrder(env, req.kind).filter((p) => !req.cannot?.includes(p));
   const choice = req.provider ?? 'auto';
   const list = choice === 'auto' ? order : [choice, ...order.filter((p) => p !== choice)];
-  return req.allowFallback === false || req.kind === 'video' ? list.slice(0, 1) : list;
+  if (req.allowFallback === false) return list.slice(0, 1);
+  if (req.kind !== 'video') return list;
+  return choice === 'auto' && list.length && takesCredits(list[0]) ? list.filter((p, i) => !i || !takesCredits(p)) : list.slice(0, 1);
 }
 
 /** "20:31" (local time), with the date when it is not today. */
@@ -134,19 +152,38 @@ function reasonZh(a: FailedAttempt): string {
   if (a.code === 'AUTH_REQUIRED') return `${who} 未登录或登录已失效`;
   if (a.code === 'RESTART_REQUIRED') return `生图工具更新后，这个客户端还没有重启，读不到 ${who} 的登录（完全退出客户端再打开即可）`;
   if (a.code === 'CAPTCHA_REQUIRED') return `${who} 出现人机验证`;
+  if (a.code === 'PEAK_HOURS_RESTRICTED') return `${who} 在高峰时段不让这个账号使用`;
+  if (a.code === 'REGION_UNSUPPORTED') return `${who} 在当前地区不能用`;
   return `${who} 失败（${a.code}）`;
 }
 
-function giveUp(attempts: FailedAttempt[]): RouteError {
+function giveUp(attempts: FailedAttempt[], kind?: MediaKind): RouteError {
   const all = (code: string) => attempts.every((a) => a.code === code);
-  if (all('QUOTA_EXCEEDED')) return new RouteError('ALL_QUOTAS_EXCEEDED', attempts);
-  if (all('AUTH_REQUIRED')) return new RouteError('ALL_AUTH_REQUIRED', attempts);
-  return new RouteError('ALL_PROVIDERS_UNAVAILABLE', attempts);
+  if (all('QUOTA_EXCEEDED')) return new RouteError('ALL_QUOTAS_EXCEEDED', attempts, kind);
+  if (all('AUTH_REQUIRED')) return new RouteError('ALL_AUTH_REQUIRED', attempts, kind);
+  return new RouteError('ALL_PROVIDERS_UNAVAILABLE', attempts, kind);
+}
+
+/**
+ * The platforms in the order in which they are tried. In an automatic choice those that ran out of quota a moment ago go
+ * to the back of the line. They stay in it, so when nothing else works (or all are cooling down) they are simply tried
+ * for real. `skipped`: why the usual first ones have to wait.
+ */
+export function lineUp(req: RouteRequest, state: QuotaState, env: Env = process.env, at = Date.now()): { candidates: ProviderName[]; skipped: string[] } {
+  const candidates = candidatesFor(req, env);
+  const cooldown = cooldownMs(env);
+  const entry = (p: ProviderName) => state[quotaKey(p, req.kind)];
+  const left = (p: ProviderName) => cooldownLeft(entry(p), at, cooldown);
+  const ready = candidates.filter((p) => left(p) === 0);
+  if ((req.provider ?? 'auto') !== 'auto' || !ready.length || ready.length === candidates.length) return { candidates, skipped: [] };
+  const skipped = candidates.slice(0, candidates.indexOf(ready[0])).map((p) =>
+    `${PROVIDER_LABEL[p]} 在 ${clockZh(Date.parse(entry(p)!.exceededAt), at)} 已达到额度上限，仍在冷却期（剩余约 ${Math.ceil(left(p) / 60_000)} 分钟）`);
+  return { candidates: [...ready, ...candidates.filter((p) => !ready.includes(p))], skipped };
 }
 
 export async function routeGenerate(req: RouteRequest, deps: RouterDeps): Promise<RoutedResult> {
-  const env = deps.env ?? process.env;
   const now = deps.now ?? Date.now;
+  const video = req.kind === 'video';
   const say = (m: string) => {
     log.info(m);
     deps.onProgress?.(m);
@@ -155,54 +192,39 @@ export async function routeGenerate(req: RouteRequest, deps: RouterDeps): Promis
   // One snapshot for both the routing decision and its explanation. Another process
   // may clear the entry at any time, even between consecutive synchronous reads.
   const state = deps.quota.read();
-  let candidates = candidatesFor(req, env);
-
-  // Auto mode: platforms that ran out of quota a moment ago go to the back of the line. They stay
-  // in it, so when nothing else works (or all are cooling down) they are simply tried for real.
-  const skipped: string[] = [];
-  if ((req.provider ?? 'auto') === 'auto' && candidates.length > 1) {
-    const cooldown = cooldownMs(env);
-    const left = (p: ProviderName) => cooldownLeft(state[p], started, cooldown);
-    const ready = candidates.filter((p) => left(p) === 0);
-    if (ready.length && ready.length < candidates.length) {
-      for (const p of candidates.slice(0, candidates.indexOf(ready[0]))) {
-        const at = clockZh(Date.parse(state[p]!.exceededAt), started);
-        skipped.push(`${PROVIDER_LABEL[p]} 在 ${at} 已达到额度上限，仍在冷却期（剩余约 ${Math.ceil(left(p) / 60_000)} 分钟）`);
-      }
-      candidates = [...ready, ...candidates.filter((p) => !ready.includes(p))];
-      if (skipped.length) say(`${skipped.join('；')}，先用 ${PROVIDER_LABEL[candidates[0]]}`);
-    }
-  }
+  const { candidates, skipped } = lineUp(req, state, deps.env, started);
+  if (skipped.length) say(`${skipped.join('；')}，先用 ${PROVIDER_LABEL[candidates[0]]}`);
 
   const failed: FailedAttempt[] = [];
   for (const [i, provider] of candidates.entries()) {
-    const previous = state[provider];
+    const key = quotaKey(provider, req.kind);
     let result: GenerateResult;
     try {
       result = await deps.run(provider);
     } catch (error) {
       const code = error instanceof ProviderError ? error.code : 'INTERNAL_ERROR';
-      const attempt: FailedAttempt = { provider, code, error, at: now(), previous };
-      if (error instanceof ProviderError && code === 'QUOTA_EXCEEDED') {
-        attempt.retryHint = error.retryHint;
-        // A limit on videos says nothing about pictures.
-        if (req.kind !== 'video') await deps.quota.mark(provider, { exceededAt: new Date(attempt.at).toISOString(), ...(error.retryHint ? { retryHint: error.retryHint } : {}) });
+      const { retryHint, charged } = Object(error) as Partial<ProviderError>;
+      const attempt: FailedAttempt = { provider, code, error, at: now(), previous: state[key] };
+      if (code === 'QUOTA_EXCEEDED') {
+        attempt.retryHint = retryHint;
+        await deps.quota.mark(key, { exceededAt: new Date(attempt.at).toISOString(), ...(retryHint ? { retryHint } : {}) });
       }
       failed.push(attempt);
-      if (!SWITCH_ON.has(code)) {
-        if (failed.length === 1) throw error;
-        throw new RouteError('FALLBACK_FAILED', failed, error);
-      }
       const next = candidates[i + 1];
+      // Whoever may have been paid, or has perhaps begun with it, is not replaced.
+      if (!SWITCH_ON.has(code) || (video && next && charged !== 'no')) {
+        if (failed.length === 1) throw error;
+        throw new RouteError('FALLBACK_FAILED', failed, req.kind, error);
+      }
       if (next) say(`${reasonZh(attempt)}，切换到 ${PROVIDER_LABEL[next]}`);
       continue;
     }
 
-    if (req.kind !== 'video') await deps.quota.clear(provider);
+    await deps.quota.clear(key);
     // A platform skipped for cooldown but used in the end is not a reason to mention.
     const reasons = failed.length ? failed.map(reasonZh) : skipped;
     const fallbackReason = reasons.length ? reasons.join('；') : undefined;
-    const notes = [fallbackReason && `${fallbackReason}，已自动切换为 ${PROVIDER_LABEL[provider]} 完成生图`, result.notes].filter(Boolean).join('; ');
+    const notes = [fallbackReason && `${fallbackReason}，已自动切换为 ${PROVIDER_LABEL[provider]} 完成${video ? '视频' : '生图'}`, result.notes].filter(Boolean).join('; ');
     return {
       ...result,
       durationMs: now() - started,
@@ -214,5 +236,5 @@ export async function routeGenerate(req: RouteRequest, deps: RouterDeps): Promis
   }
 
   if (failed.length === 1) throw failed[0].error;
-  throw giveUp(failed);
+  throw giveUp(failed, req.kind);
 }

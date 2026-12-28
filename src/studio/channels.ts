@@ -2,11 +2,12 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { browserIdFor, neverSignedIn, profileDirFor, setConnection, signedInBefore } from '../browser/profiles.js';
+import { browserIdFor, isConnected, neverSignedIn, OPTIONAL, profileDirFor, setConnection, signedInBefore } from '../browser/profiles.js';
 import { loginLocks, runExclusiveAll } from '../browser/queue.js';
 import { acquireSharedSession, releaseSharedSession } from '../browser/session.js';
 import { describeError } from '../errors.js';
 import { selectorsFor } from '../providers/config.js';
+import { FlowMemory } from '../providers/flow-state.js';
 import { DEFAULT_ORDER as ALL, MAKES, providerOrder } from '../providers/router.js';
 import { PROVIDER_LABEL } from '../providers/types.js';
 import { checkLogin, quotaCooldowns } from '../runner.js';
@@ -34,6 +35,7 @@ async function clearLogin(channel: Channel): Promise<void> {
       if (!session.profileDir || !session.keeperPid) throw new InvalidInputError(EXTERNAL_BROWSER);
       await session.context.clearCookies();
       setConnection(channel, session.profileDir, siteOf(channel), false);
+      if (channel === 'flow') await new FlowMemory().save({ projectUrl: undefined, credits: undefined }); // of that account
     } finally {
       releaseSharedSession(session);
     }
@@ -69,10 +71,14 @@ export class Channels {
     return browser && browser !== 'cdp' ? profileDirFor(browser) : null;
   }
 
-  private neverUsed = (id: Channel): boolean => neverSignedIn(id, this.profileOf(id), siteOf(id));
+  /** Nobody is signed in: its window has never been open, or (Flow and Muse) the site has signed the user out. */
+  private unused = (id: Channel): boolean => {
+    const profile = this.profileOf(id);
+    return !!profile && (neverSignedIn(id, profile, siteOf(id)) || !isConnected(id, profile, siteOf(id)));
+  };
 
   private loginOf(id: Channel, last: Seen[Channel]): Pick<ChannelView, 'login' | 'checkedAt' | 'needsConnection'> {
-    if (this.neverUsed(id)) return { login: 'logged_out', ...(id === 'muse' ? { needsConnection: true } : {}) };
+    if (this.unused(id)) return { login: 'logged_out', ...(OPTIONAL.includes(id) ? { needsConnection: true } : {}) };
     // What was seen in another browser says nothing about this one.
     if (!last || (last.browser ?? this.program) !== this.browserOf(id)) return { login: 'unknown' };
     return { login: last.login, checkedAt: last.checkedAt };
@@ -87,7 +93,7 @@ export class Channels {
     const seen = this.store.read();
     const env = routeEnv();
     const enabled = { image: providerOrder(env), video: providerOrder(env, 'video') };
-    const cooldown = quotaCooldowns(ALL);
+    const cooldown = { image: quotaCooldowns(ALL), video: quotaCooldowns(ALL, 'video') };
     return ALL.map((id) => ({
       id,
       label: PROVIDER_LABEL[id],
@@ -95,7 +101,8 @@ export class Channels {
       on: Object.fromEntries(MAKES[id].map((kind) => [kind, enabled[kind].includes(id)])),
       enabled: enabled.image.includes(id),
       ...this.loginOf(id, seen[id]),
-      cooldown: cooldown[id],
+      cooldown: cooldown.image[id],
+      videoCooldown: cooldown.video[id],
       busy: this.busy.get(id),
       problem: this.problemOf(id),
     }));
@@ -198,5 +205,5 @@ export class Channels {
     child.once('close', ended);
   }
 
-  stamp = () => [this.store.stamp(), ...ALL.filter(this.neverUsed)].join('-');
+  stamp = () => [this.store.stamp(), ...ALL.filter(this.unused)].join('-');
 }

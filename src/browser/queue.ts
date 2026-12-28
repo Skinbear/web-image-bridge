@@ -10,7 +10,7 @@ import path from 'node:path';
 import { PROVIDERS } from '../providers/types.js';
 import { cancellable } from '../utils/cancel.js';
 import { APP_HOME, createLogger } from '../utils/logger.js';
-import { pidAlive, readLock, withFileLock } from '../utils/file-lock.js';
+import { markWaiting, pidAlive, readLock, withFileLock, type LockInfo } from '../utils/file-lock.js';
 import { platformOf } from './profiles.js';
 
 const log = createLogger('queue');
@@ -18,10 +18,10 @@ const LOCK_DIR = path.join(APP_HOME, 'run', 'locks');
 
 const queues = new Map<string, { tail: Promise<void>; size: number }>();
 
-export interface HeldLock {
+const lockFile = (key: string) => path.join(LOCK_DIR, `${key}.lock`);
+
+export interface HeldLock extends LockInfo {
   key: string;
-  pid: number;
-  at: string;
 }
 
 /** Locks currently held by live processes. */
@@ -35,7 +35,7 @@ export function heldLocks(): HeldLock[] {
   const out: HeldLock[] = [];
   for (const f of files) {
     const l = readLock(path.join(LOCK_DIR, f));
-    if (l && pidAlive(l.pid)) out.push({ key: f.replace(/\.lock$/, ''), pid: l.pid, at: l.at });
+    if (l && pidAlive(l.pid)) out.push({ key: f.replace(/\.lock$/, ''), ...l });
   }
   return out;
 }
@@ -52,6 +52,11 @@ export function locksOn(browserId: string): HeldLock[] {
   });
 }
 
+/** The task with these locks has no page in the browser: it waits until the browser can be started again in another mode. */
+export function waitForBrowser(keys: readonly string[], waiting: boolean): void {
+  for (const key of keys) markWaiting(lockFile(key), waiting);
+}
+
 /**
  * Lock key for a provider task. Default: one lock per provider (different providers run in
  * parallel, each in its own browser). WIB_SERIAL=1: one lock for everything (strictly serial).
@@ -65,9 +70,12 @@ export const videosOf = (provider: string): string => `${provider}-video`;
 /** Pictures that are scaled in the browser of this provider. */
 export const previewsOf = (provider: string): string => `${provider}-preview`;
 
+/** Whatever is done on the page of a provider until a request has been sent: withSubmitLock. */
+export const submitOf = (provider: string): string => `${provider}-submit`;
+
 /** The locks of everything that uses a provider's login, in the order in which to take them (the longest wait first). */
 export function loginLocks(provider: string): string[] {
-  return [...new Set([videosOf(provider), provider].map(lockKeyFor))];
+  return [...new Set([videosOf(provider), provider, submitOf(provider)].map(lockKeyFor))];
 }
 
 export function serialMode(): boolean {
@@ -93,7 +101,7 @@ export async function runExclusive<T>(key: string, task: () => Promise<T>, onWai
   try {
     await cancellable(() => prev, signal);
     queued = false;
-    return await withFileLock(path.join(LOCK_DIR, `${key}.lock`), task, Infinity, (pid) => {
+    return await withFileLock(lockFile(key), task, Infinity, (pid) => {
       const msg = `Queued: another ${key} task is running (pid ${pid ?? '?'}), waiting...`;
       log.info(msg);
       onWait?.(msg);
@@ -107,6 +115,17 @@ export async function runExclusive<T>(key: string, task: () => Promise<T>, onWai
     if (queued) void prev.then(leave);
     else leave();
   }
+}
+
+/**
+ * The short lock of a provider whose pictures and videos are made in the same place: opening the page, choosing the
+ * options, handing over files, reading the price and the click that sends the request. Take it inside the lock of the
+ * task (`flow`, `flow-video`), never the other way round, and leave it as soon as the request has been sent. Whatever
+ * waits for a result does not hold it, so a video that takes minutes does not hold up a picture.
+ */
+export function withSubmitLock<T>(provider: string, task: () => Promise<T>, onWait?: (msg: string) => void, signal?: AbortSignal): Promise<T> {
+  // With one lock for everything, the task holds it already.
+  return serialMode() ? task() : runExclusive(submitOf(provider), task, onWait, signal);
 }
 
 /** Hold several locks. Always in the same order, or two tasks could wait for each other. */

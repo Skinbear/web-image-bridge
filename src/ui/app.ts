@@ -1,8 +1,8 @@
 /** State and actions that all parts of the page share. */
 import { createContext } from 'preact';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { MAX_REFERENCES, PROVIDER_LABEL } from '../providers/types.js';
-import type { Channel, ChannelChoice, ChannelView, GenerateRequest, ImageView, Job, Kind, OpName, Ops, StudioState } from '../studio/types.js';
+import { flowImageModel, flowVideoModel, MAX_REFERENCES, PROVIDER_LABEL, type FlowVideoModel } from '../providers/types.js';
+import type { Channel, ChannelChoice, ChannelView, FlowVideos, GenerateRequest, ImageView, Job, Kind, OpName, Ops, StudioState } from '../studio/types.js';
 import { failure, OpError, type Host } from './host.js';
 export { MAX_REFERENCES, PROVIDER_LABEL as CHANNEL };
 export { isActive } from '../studio/types.js';
@@ -32,13 +32,14 @@ export interface Draft {
   choices?: Partial<Record<Channel, Pick<Draft, 'mode' | 'reasoning'>>>;
   /** Of a video. */
   durationSec?: number;
+  flowVideoModel?: FlowVideoModel;
   references: ImageView[];
   count: number;
 }
 const EMPTY: Draft = { kind: 'text', prompt: '', provider: 'auto', references: [], count: 1 };
 const DRAFT_KEY: Record<Kind, string> = { image: 'web-image-studio:draft', video: 'web-image-studio:draft-video' };
 /** Of a video, in seconds. The first and the last are those of VIDEO_SECONDS. */
-export const LENGTHS = [4, 5, 6, 8, 10, 12, 15, 20, 25, 30];
+export const LENGTHS = [3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30];
 
 /** On a canvas: a job (progress, results or failure) or one picture or video of the library. */
 export type Shown = { job: string; index: number; detail?: boolean } | { image: ImageView } | null;
@@ -107,6 +108,7 @@ function keepState(old: StudioState | null, next: StudioState): StudioState {
     channels: keepAll(old.channels, next.channels),
     prompts: keepAll(old.prompts, next.prompts),
     settings: keep(old.settings, next.settings),
+    flow: keep(old.flow, next.flow),
   };
 }
 
@@ -161,12 +163,12 @@ function useStudioState(host: Host) {
         });
         if (gone) return;
         try {
-          const next = await host.call('state', { muse: true, ...(rev ? { since: rev, waitMs: 25_000 } : {}) });
+          const next = await host.call('state', { muse: true, flow: true, ...(rev ? { since: rev, waitMs: 25_000 } : {}) });
           if (gone) return;
           setState((old) => {
             if (!old || old.rev !== next.rev) return keepState(old, next);
             // Cooldowns and the update notice expire without a file change.
-            const channels = old.channels.some((c) => c.cooldown) ? keepAll(old.channels, next.channels) : old.channels;
+            const channels = old.channels.some((c) => c.cooldown || c.videoCooldown) ? keepAll(old.channels, next.channels) : old.channels;
             const update = old.update?.done ? keep(old.update, next.update) : old.update;
             return channels === old.channels && update === old.update ? old : { ...old, channels, update };
           });
@@ -356,7 +358,7 @@ export function useStudio(host: Host) {
         return true;
       },
       /** Put the choices of an earlier picture or video back into the form of its workbench. */
-      async reuse(from: Pick<GenerateRequest, 'kind' | 'prompt' | 'provider' | 'aspectRatio' | 'durationSec' | 'references' | 'mode' | 'reasoning' | 'allowFallback'>) {
+      async reuse(from: Pick<GenerateRequest, 'kind' | 'prompt' | 'provider' | 'aspectRatio' | 'durationSec' | 'references' | 'mode' | 'model' | 'reasoning' | 'allowFallback'>) {
         const ids = from.references ?? [];
         // Library results are newest first. "First picture" in the prompt must keep its meaning.
         const items = ids.length ? (await run('list_images', { ids }))?.items ?? [] : [];
@@ -368,8 +370,9 @@ export function useStudio(host: Host) {
         const seconds = from.durationSec && Math.min(LENGTHS.at(-1)!, Math.max(LENGTHS[0], Math.round(from.durationSec)));
         setDraft(kind, {
           prompt, aspectRatio, references, provider: from.provider ?? 'auto',
-          ...(kind === 'video' ? { durationSec: seconds } : {
-            ...pickerValues(from), allowFallback: from.allowFallback, kind: ids.length ? 'image' : 'text',
+          ...(kind === 'video' ? { durationSec: seconds, flowVideoModel: flowVideoModel(from.model) } : {
+            ...pickerValues(from), ...(from.provider === 'flow' ? { mode: flowImageModel(from.model) } : {}),
+            allowFallback: from.allowFallback, kind: ids.length ? 'image' : 'text',
           }),
         });
         setTab(kind);
@@ -431,10 +434,16 @@ export function useReady(): App & { state: StudioState } {
 /** Error reports also serve the command line. A page has buttons for those steps. */
 export const hints = (recovery: readonly string[]) => recovery.filter((l) => !/终端运行|PowerShell|CLI|config\/|timeout_ms/.test(l));
 
-/** Muse is an addition: until the user has signed in to it, the other channels do the work. */
+/** Flow and Muse are additions: until the user has signed in to them, the other channels do the work. */
 export const isUsable = (c: ChannelView, kind: Kind) => !!c.on[kind] && !c.needsConnection;
 /** muse.ai */
 export const siteName = (c: ChannelView) => c.site.replace(/^https?:\/\/([^/]+).*$/, '$1');
+
+/** What a video of Flow takes, for whoever is about to make one. */
+export function creditsNote({ most, left }: FlowVideos): string {
+  if (!most) return '每段视频都要用账号里的积分，现在的设置不允许（环境变量 FLOW_MAX_CREDITS_PER_CALL 和 FLOW_ALLOW_VIDEO_SPEND）。';
+  return `每段视频都要用账号里的积分，提交前会先看网页上的报价，超过 ${most} 积分就不提交。${left === undefined ? '' : `上次查到还剩 ${left} 积分。`}`;
+}
 
 export function ago(time: number): string {
   const date = new Date(time);

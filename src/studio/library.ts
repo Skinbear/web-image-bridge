@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RoutedResult } from '../providers/router.js';
-import type { GenerateOptions } from '../providers/types.js';
+import { PROVIDERS, type GenerateOptions } from '../providers/types.js';
 import { detectImageExt, imageSize, sanitizeBaseName, writeUnique } from '../utils/image.js';
 import { InvalidInputError } from '../utils/input.js';
 import { APP_HOME } from '../utils/logger.js';
@@ -21,7 +21,7 @@ export const STUDIO_DIR = path.join(APP_HOME, 'studio');
 const IMPORT_FOLDER = 'imported';
 const IMAGE_FILE = /\.(png|jpe?g|webp|gif|avif)$/i;
 /** File names chosen by Saver. */
-const AUTO_NAME = /^(chatgpt|gemini|muse)-\d{8}-\d{6}-/;
+const AUTO_NAME = new RegExp(`^(${PROVIDERS.join('|')})-\\d{8}-\\d{6}-`);
 const SCAN_LIMIT = 5000;
 
 interface Index {

@@ -1,5 +1,5 @@
 /** Data and operations shared by the studio service and its pages. No Node runtime dependencies. */
-import type { ImageModels, LoginState, MediaKind, ProviderName } from '../providers/types.js';
+import type { FlowImageModel, FlowVideoModel, ImageModels, LoginState, MediaKind, ProviderName } from '../providers/types.js';
 
 export type Channel = ProviderName;
 export type ChannelChoice = 'auto' | Channel;
@@ -87,8 +87,12 @@ export interface GenerateRequest {
   /** Omit for the channel default. An empty string explicitly follows the web picker. */
   mode?: string;
   reasoning?: Reasoning;
+  /** Only for a named Flow request. Other channels use mode. */
+  model?: FlowImageModel | FlowVideoModel;
   /** Without effect: pages up to 0.5.3 send it. */
   polish?: boolean;
+  /** An automatic choice may be a channel whose videos take credits (Flow). Pages up to 0.11.1 know of none, so there it never is. */
+  paid?: boolean;
   /** Library ids. For a video also of clips. */
   references?: string[];
   /** Independent results: one job each. */
@@ -103,6 +107,8 @@ export interface JobError {
   reason: string;
   platforms?: string[];
   recovery: string[];
+  /** What has become of the credits, for a video that takes some. */
+  credits?: string;
 }
 
 export interface Job {
@@ -113,7 +119,7 @@ export interface Job {
   startedAt?: number;
   finishedAt?: number;
   status: JobStatus;
-  request: Omit<GenerateRequest, 'count'>;
+  request: Omit<GenerateRequest, 'count' | 'paid'>;
   stage?: JobStage;
   /** Platform at work, and in the end the one that made the image. */
   provider?: Channel;
@@ -121,6 +127,12 @@ export interface Job {
   images: string[];
   fallbackReason?: string;
   error?: JobError;
+  /** The video takes credits. It is this job of src/jobs, which goes on when the service ends. */
+  videoJob?: string;
+  /** It has failed here, but may still come: `resume_job` fetches it. */
+  open?: boolean;
+  /** Cancelled: what has become of the credits. */
+  note?: string;
 }
 
 export const isActive = (job: Job) => job.status === 'queued' || job.status === 'running';
@@ -139,11 +151,13 @@ export interface ChannelView {
   enabled: boolean;
   /** Last known state; "unknown" before the first check. */
   login: LoginStatus;
-  /** Muse only: it takes no part in the automatic choice before the first login. Pages up to 0.9.0 show it as "未连接". */
+  /** Flow and Muse only: they take no part in the automatic choice before the first login. Pages up to 0.9.0 show it as "未连接". */
   needsConnection?: boolean;
   checkedAt?: number;
-  /** Quota ran out a moment ago: a readable sentence. */
+  /** The quota for pictures ran out a moment ago: a readable sentence. */
   cooldown?: string;
+  /** The same for videos. */
+  videoCooldown?: string;
   /** What is going on with this channel right now. */
   busy?: 'checking' | 'login' | 'logout';
   /** The last check or login that did not work out. */
@@ -186,6 +200,16 @@ export interface SettingsPatch {
   enabledForVideo?: Partial<Record<Channel, boolean>>;
 }
 
+/** The videos of Flow are unlike all others: what the user has to know before making one. */
+export interface FlowVideos {
+  /** The credits that one of them may take. 0: none is made. */
+  most: number;
+  /** What was left on the account when somebody last looked. */
+  left?: number;
+  /** Where they are saved. */
+  folder: string;
+}
+
 /** New versions of the program (updates.ts). */
 export interface UpdateView {
   /** Version on GitHub, when it is newer than the one that runs. */
@@ -217,6 +241,10 @@ export interface StudioState {
   channels: ChannelView[];
   /** Makes the videos that name no channel. Services up to 0.10.1 do not say, there it is the first that is on. */
   videoChannel?: Channel;
+  /** The same for a video that is made from a clip, which not every channel takes. */
+  clipChannel?: Channel;
+  /** Only for pages that know Flow. */
+  flow?: FlowVideos;
   settings: StudioSettings;
   prompts: SavedPrompt[];
   browser: string;
@@ -232,9 +260,10 @@ export type ImageSize = 'thumb' | 'view' | 'full';
 export interface ReadOps {
   /**
    * `since` + `waitMs`: answer when something changed, or after the wait. `muse`: the page knows Muse and
-   * videos. Pages up to 0.6.0 do not (a copy in Claude's sidebar may be one) and get what they can show.
+   * videos, `flow`: it knows Flow. Pages up to 0.6.0 and up to 0.11.1 do not (a copy in Claude's sidebar may be one)
+   * and get what they can show.
    */
-  state: [{ since?: string; waitMs?: number; muse?: boolean }, StudioState];
+  state: [{ since?: string; waitMs?: number; muse?: boolean; flow?: boolean }, StudioState];
   list_images: [LibraryQuery, LibraryPage];
   /** Opens the channel's site in the background to see whether it is signed in. */
   check_login: [{ provider?: Channel }, ChannelView[]];
@@ -246,6 +275,8 @@ export interface ReadOps {
 export interface WriteOps {
   generate: [GenerateRequest, Job[]];
   cancel_job: [{ id: string }, null];
+  /** Goes back to a video that was paid for and not received (`Job.open`). Never sends anything. */
+  resume_job: [{ id: string }, null];
   delete_jobs: [{ ids: string[] }, null];
   import_images: [{ files: { name: string; data: string }[] }, ImageView[]];
   update_images: [{ ids: string[]; favorite?: boolean; tags?: string[]; addTags?: string[]; name?: string }, ImageView[]];
@@ -255,13 +286,17 @@ export interface WriteOps {
   save_prompt: [{ id?: string; kind?: Kind; title?: string; text: string; aspectRatio?: string }, SavedPrompt];
   delete_prompts: [{ ids: string[] }, null];
   save_settings: [SettingsPatch, StudioSettings];
+  /** For pictures and for videos. */
   clear_cooldown: [{ provider: Channel }, null];
   /** Opens a visible browser window in which the user signs in. */
   login: [{ provider: Channel }, null];
   /** Signs out on this computer only, in the browser profile of this channel. */
   logout: [{ provider: Channel }, null];
-  /** Shows the file in its folder, plays it in the user's own program, shows the output folder, or the studio in the browser. */
-  open: [{ target: 'image' | 'player' | 'folder' | 'studio'; id?: string }, null];
+  /**
+   * Shows the file in its folder, plays it in the user's own program, shows the output folder (`videosOf`: that of the
+   * videos of this channel), or the studio in the browser.
+   */
+  open: [{ target: 'image' | 'player' | 'folder' | 'studio'; id?: string; videosOf?: Channel }, null];
   /** Installs the newest version. `state` tells how far it is. `reopen`: then opens the studio in the browser. */
   update: [{ reopen?: boolean }, null];
 }
@@ -272,6 +307,6 @@ export type OpName = keyof Ops;
 /** MCP: the first list belongs to query_web_image_studio, the second to update_web_image_studio. */
 export const READ_OPS = ['state', 'list_images', 'check_login', 'list_models', 'check_update'] as const satisfies readonly (keyof ReadOps)[];
 export const WRITE_OPS = [
-  'generate', 'cancel_job', 'delete_jobs', 'import_images', 'update_images', 'delete_images', 'scan_folder',
+  'generate', 'cancel_job', 'resume_job', 'delete_jobs', 'import_images', 'update_images', 'delete_images', 'scan_folder',
   'save_prompt', 'delete_prompts', 'save_settings', 'clear_cooldown', 'login', 'logout', 'open', 'update',
 ] as const satisfies readonly (keyof WriteOps)[];

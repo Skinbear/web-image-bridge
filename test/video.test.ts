@@ -1,5 +1,6 @@
 import './setup.js';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,9 +11,10 @@ import { ProviderError, PROVIDERS, VIDEO_LIMITS } from '../src/providers/types.j
 import { checkVideo, normalizeOptions } from '../src/runner.js';
 import { ImageSaver, videoMarkdown } from '../src/utils/image.js';
 import { InvalidInputError } from '../src/utils/input.js';
-import { LongCalls } from '../src/utils/long-calls.js';
+import { CancelledError } from '../src/utils/cancel.js';
+import { LongCalls, type LongResult, type Task } from '../src/utils/long-calls.js';
 import { promptRule } from '../src/utils/settings.js';
-import { detectVideoExt, validateVideo, videoInfo, VideoSaver } from '../src/utils/video.js';
+import { detectVideoExt, Mp4Saver, mp4Problem, pieceProblem, probeVideo, validateVideo, videoInfo, VideoSaver } from '../src/utils/video.js';
 import { mp4 } from './media.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-video-'));
@@ -52,6 +54,66 @@ test('saving a video: its own name, never over another file, its facts, a link f
   assert.match(videoMarkdown(file, '红色\n纸船'), /^\[[^\]]*红色 纸船[^\]]*\]\(<[^<>]+boat\.mp4>\)$/, 'a link: chats show no player');
 });
 
+const KB = 1024;
+
+test('a clip that has cost credits is saved only when it is whole, byte for byte', () => {
+  const whole = mp4({ bytes: 60 * KB });
+  for (const clip of [whole, mp4({ bytes: 60 * KB, headerLast: true }), mp4({ bytes: 60 * KB, brand: 'qt  ' })]) assert.equal(mp4Problem(clip), undefined);
+  // What a player has loaded begins like the whole file.
+  for (const clip of [whole.subarray(0, -1), whole.subarray(0, 55 * KB), mp4({ bytes: 60 * KB, headerLast: true }).subarray(0, 60 * KB)]) assert.match(mp4Problem(clip) ?? '', /cut off after \d+ bytes/);
+  assert.match(mp4Problem(whole.subarray(-55 * KB)) ?? '', /not an MP4/, 'a piece from the middle');
+  assert.match(mp4Problem(mp4({ bytes: 49 * KB })) ?? '', /too small/);
+  assert.match(mp4Problem(Buffer.from('<html>'.repeat(20 * KB))) ?? '', /not an MP4/);
+  assert.match(mp4Problem(Buffer.concat([whole.subarray(0, 24), Buffer.alloc(60 * KB)])) ?? '', /cut off/, 'nothing but zeros after its first box');
+
+  const saver = new Mp4Saver(path.join(dir, 'paid'), 'flow', 'a boat', 'boat');
+  assert.throws(() => saver.save(whole.subarray(0, 55 * KB)), /Invalid video data: cut off/);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'paid')), []);
+  assert.deepEqual(fs.readFileSync(saver.save(whole)!), whole);
+});
+
+test('the answer of a server is the whole file, or an error', () => {
+  assert.equal(pieceProblem(200, { 'content-length': '100' }, 100), undefined);
+  assert.equal(pieceProblem(200, {}, 100), undefined, 'not every server says how long it is');
+  assert.equal(pieceProblem(200, { 'content-length': '60', 'content-encoding': 'gzip' }, 100), undefined, 'the length of what was sent, not of the file');
+  assert.match(pieceProblem(206, { 'content-range': 'bytes 0-99/5000', 'content-length': '100' }, 100)!, /206.*bytes 0-99\/5000/);
+  assert.match(pieceProblem(200, { 'content-range': 'bytes 0-99/5000' }, 100)!, /0-99/);
+  assert.match(pieceProblem(200, { 'content-length': '100' }, 60)!, /60 of 100/);
+  for (const status of [204, 302, 403, 404, 500]) assert.match(pieceProblem(status, {}, 100)!, new RegExp(String(status)));
+});
+
+test('facts about a clip come from ffprobe where it is installed, else from the header', async (t) => {
+  const file = path.join(dir, 'facts.mp4');
+  fs.writeFileSync(file, mp4({ bytes: 60 * KB, seconds: 8 }));
+  const { PATH } = process.env;
+  t.after(() => { process.env.PATH = PATH; });
+  const header = { bytes: fs.statSync(file).size, width: 1280, height: 720, durationSec: 8 };
+  process.env.PATH = '';
+  assert.deepEqual(await probeVideo(file), header);
+  // One that does not work, and one that lies in the folder of whoever has started the program.
+  const broken = path.join(dir, 'bin');
+  fs.mkdirSync(broken);
+  fs.writeFileSync(path.join(broken, process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe'), 'not a program', 'utf-8');
+  for (const found of [broken, '.', path.relative(process.cwd(), broken)]) {
+    process.env.PATH = found;
+    assert.deepEqual(await probeVideo(file), header, found);
+  }
+  process.env.PATH = PATH;
+  const real = path.join(dir, 'real.mp4');
+  const make = (...args: string[]) => spawnSync('ffmpeg', [
+    '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=24:duration=4', '-f', 'lavfi', '-i', 'sine=duration=4', '-c:v', 'mpeg4', '-c:a', 'aac', ...args, real,
+  ], { windowsHide: true, encoding: 'utf-8' });
+  if (make().status !== 0 || spawnSync('ffprobe', ['-version'], { windowsHide: true }).status !== 0) return t.diagnostic('no ffmpeg here: its part is not tested');
+  assert.deepEqual(await probeVideo(real), { bytes: fs.statSync(real).size, width: 640, height: 360, durationSec: 4, fps: 24, hasAudio: true });
+  // In one piece, for a player on the web, and in many pieces.
+  for (const flags of [[], ['-movflags', '+faststart'], ['-movflags', 'frag_keyframe+empty_moov']]) {
+    assert.equal(make(...flags).status, 0);
+    const bytes = fs.readFileSync(real);
+    assert.equal(mp4Problem(bytes), undefined, flags.join(' '));
+    assert.match(mp4Problem(bytes.subarray(0, bytes.length - 100)) ?? '', /cut off/, flags.join(' '));
+  }
+});
+
 test('input of a video: length, clips as references, and a waiting time of its own', () => {
   const clip = path.join(dir, 'reference.mp4');
   fs.writeFileSync(clip, mp4({ fill: 3 }));
@@ -63,7 +125,7 @@ test('input of a video: length, clips as references, and a waiting time of its o
   assert.equal(normalizeOptions({ ...base }, { timeoutMs: 60_000 }).timeoutMs, 60_000);
   assert.equal('durationSec' in normalizeOptions({ ...base, kind: 'image' }), false);
   for (const invalid of [
-    { kind: 'video', durationSec: 3 }, { kind: 'video', durationSec: 31 }, { kind: 'video', durationSec: 4.5 }, { kind: 'video', durationSec: NaN },
+    { kind: 'video', durationSec: 2 }, { kind: 'video', durationSec: 31 }, { kind: 'video', durationSec: 4.5 }, { kind: 'video', durationSec: NaN },
     { durationSec: 5 }, { kind: 'image', durationSec: 5 },
     { referenceImages: [clip] }, { kind: 'video', referenceImages: [path.join(dir, 'missing.mp4')] },
   ] as const) {
@@ -87,6 +149,14 @@ test('what a channel cannot make is said at once, with the one that can', () => 
   assert.equal(refused({ aspectRatio: '1:1', clips: 1 }), undefined, 'the clip decides, whatever is asked for');
   for (const many of [{ pictures: 6 }, { clips: 2 }]) assert.match(refused(many)!, /^Gemini 生成视频时，最多用 5 张参考图和 1 段参考视频[\s\S]*改用 Muse/);
   assert.equal(refused({ aspectRatio: '3:2', pictures: 8, clips: 2 }, 'muse'), undefined, 'Muse is asked in words');
+  // Nobody is sent to a channel that takes credits, or to one that cannot make it, either.
+  assert.match(refused({ clips: 1 }, 'flow')!, /^Flow 生成视频时只能用图片当参考[\s\S]*改用 Muse 或 Gemini 生成/);
+  assert.match(refused({ clips: 1, aspectRatio: '1:1', pictures: 6 }, 'flow')!, /^Flow 只能生成 16:9 或 9:16[\s\S]*改用 Muse 生成/);
+  assert.match(refused({ durationSec: 20 }, 'flow')!, /^Flow 的视频时长应为 3 到 15 秒[\s\S]*改用 Muse 生成/);
+  const short = refused({ durationSec: 3 }, 'muse')!;
+  assert.match(short, /^Muse 的视频时长应为 4 到 30 秒/);
+  assert.doesNotMatch(short, /改用 (Gemini|Flow)/);
+  assert.equal(refused({ durationSec: 20 }), undefined, 'Gemini decides by itself, and says so in the result');
 });
 
 test('a failed video is explained as a video, with what the channel said', () => {
@@ -151,6 +221,68 @@ test('a call that outlasts the client goes on, and the same call fetches its res
   assert.equal(made, 3);
   await assert.rejects(calls.call('never', work, quiet, cancelled.signal), { name: 'AbortError' });
   assert.equal(made, 3, 'an already canceled request must not start a video');
+});
+
+test('a call that is over leaves an id: with it the video is waited for, fetched again, or cancelled', async () => {
+  const quiet = () => undefined;
+  const calls = new LongCalls<string>(20);
+  let finish!: (file: string) => void;
+  let task!: Task;
+  const work = (_report: unknown, given: Task) => {
+    task = given;
+    return new Promise<string>((resolve, reject) => {
+      finish = resolve;
+      given.signal.addEventListener('abort', () => reject(given.signal.reason));
+    });
+  };
+  const idOf = async (call: Promise<LongResult<string>> | undefined) => {
+    const now = await call;
+    assert.ok(now && !now.done);
+    return now.id;
+  };
+  const own = await idOf(calls.call('a', work, quiet));
+  assert.equal(calls.join('unknown', quiet), undefined);
+  assert.equal(await idOf(calls.join(own, quiet, undefined, 1)), own);
+  // The id of a job goes on being valid when this process has ended, so it is the one that is told. Both find it.
+  task.alias('job');
+  assert.equal(await idOf(calls.join(own, quiet)), 'job');
+  task.alias();
+  assert.equal(await idOf(calls.join('job', quiet)), own, 'another channel has taken over, without a job');
+  const heard: string[] = [];
+  const waiting = calls.join('job', (message) => heard.push(message));
+  finish('a.mp4');
+  assert.deepEqual(await waiting, { done: true, result: 'a.mp4' });
+  for (const id of [own, 'job']) assert.deepEqual(await calls.join(id, quiet), { done: true, result: 'a.mp4' }, 'the answer can be lost on its way');
+  assert.deepEqual(await calls.cancel(own), { id: own, result: 'a.mp4' }, 'too late to cancel it');
+
+  // Cancelled: whoever waits hears it, and the same words are a new wish.
+  const next = await idOf(calls.call('a', work, quiet));
+  assert.notEqual(next, own);
+  const interrupted = assert.rejects(calls.join(next, quiet, undefined, 60_000)!, CancelledError);
+  assert.deepEqual([await calls.cancel(next), await calls.cancel(next)], [{ id: next }, undefined]);
+  await interrupted;
+  assert.notEqual(await idOf(calls.call('a', work, quiet)), next);
+
+  // A failure is told once. Afterwards the job has to be asked, which may still find the video.
+  await assert.rejects(calls.call('b', async (_report, { alias }) => {
+    alias('lost');
+    throw new Error('no video so far');
+  }, quiet), /no video so far/);
+  assert.equal(calls.join('lost', quiet), undefined);
+});
+
+test('one key, one video, also for a channel that knows nothing of keys', async () => {
+  const quiet = () => undefined;
+  let made = 0;
+  const calls = new LongCalls<number>(20);
+  const work = async () => ++made;
+  const once = { once: 'shot-1' };
+  for (let i = 0; i < 2; i++) assert.deepEqual(await calls.call('a', work, quiet, undefined, once), { done: true, result: 1 });
+  await assert.rejects(calls.call('b', work, quiet, undefined, once), /已经用在另一个视频上/);
+  assert.deepEqual(await calls.call('b', work, quiet), { done: true, result: 2 });
+  // What has failed made nothing: the key is free for a request that has been corrected.
+  await assert.rejects(calls.call('c', async () => { throw new Error('wrong length'); }, quiet, undefined, { once: 'shot-2' }), /wrong length/);
+  assert.deepEqual(await calls.call('d', work, quiet, undefined, { once: 'shot-2' }), { done: true, result: 3 });
 });
 
 test('an unclaimed video remains available even after a long pause between calls', async (t) => {

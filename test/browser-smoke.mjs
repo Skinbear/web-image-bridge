@@ -205,12 +205,12 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
     const info = await status();
     assert.match(JSON.parse(await cli('config', '--json')).promptRule, /已关闭.*原话一字不改/);
     // Videos have a default platform of their own.
-    assert.match(await cli('config', '--video-provider', 'Gemini'), /^provider +auto [^]*^videos +gemini \(switched on: gemini, muse\)$/m);
-    await assert.rejects(cli('config', '--video-provider', 'chatgpt'), /expected auto\|muse\|gemini/);
+    assert.match(await cli('config', '--video-provider', 'Gemini'), /^provider +auto [^]*^videos +gemini \(switched on: gemini, flow, muse\)$/m);
+    await assert.rejects(cli('config', '--video-provider', 'chatgpt'), /expected auto\|flow\|muse\|gemini/);
     assert.equal(JSON.parse(await cli('config', '--json')).preferredVideoProvider, 'gemini');
-    assert.match(await cli('config', '--video-provider', 'auto'), /^videos +auto \(switched on: muse, gemini\)$/m);
+    assert.match(await cli('config', '--video-provider', 'auto'), /^videos +auto \(switched on: flow, muse, gemini\)$/m);
     assert.equal(info.appHome, path.join(home, '.web-image-bridge'));
-    assert.deepEqual(info.sharedBrowser, { chatgpt: 'never used', gemini: 'never used', muse: 'never used' });
+    assert.deepEqual(info.sharedBrowser, { chatgpt: 'never used', gemini: 'never used', flow: 'never used', muse: 'never used' });
     isolated = true;
     // What the browser would do with a file that nobody takes. Never the real folder of whoever runs this test.
     const stray = path.join(home, 'stray');
@@ -383,7 +383,7 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
     assert.match(JSON.parse(off.content[0].text).summary, /已登录.*已停用生图/);
 
     await client.close();
-    assert.deepEqual((await status()).sharedBrowser, { chatgpt: 'not running', gemini: 'not running', muse: 'never used' });
+    assert.deepEqual((await status()).sharedBrowser, { chatgpt: 'not running', gemini: 'not running', flow: 'never used', muse: 'never used' });
     const service = path.join(home, '.web-image-bridge', 'run', 'studio.json');
     assert.ok(fs.existsSync(service));
     await cli('stop');
