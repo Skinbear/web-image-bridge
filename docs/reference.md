@@ -464,4 +464,6 @@ npm run smoke:browser
 2. 运行 `node scripts/package-release.mjs` 在 `output/release` 生成并校验安装包。也可以在 Actions 中手动运行 **Build and release** 试构建。
 3. 为发布提交创建与版本号一致的附注标签（如 `v0.12.1`）并推送。GitHub Actions 在 Windows 上测试、编译和打包，验证包内 MCP 服务后，将 ZIP 和 SHA-256 校验文件发布到 Releases。标签说明用作发布说明。
 
+如标签已推送但发布失败，在 `main` 上手动运行 **Build and release**，填写原标签 `release_tag` 即可重新构建并发布该版本。留空只做试构建。
+
 macOS 可以在克隆后运行 `node scripts/setup.mjs` 使用同一个菜单，尚未实测。代码结构和约定见 [AGENTS.md](../AGENTS.md)。
