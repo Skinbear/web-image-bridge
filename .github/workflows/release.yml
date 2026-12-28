@@ -1,0 +1,68 @@
+name: Build and release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --include=dev --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - name: Compile and verify the release ZIP
+        run: node scripts/package-release.mjs
+      - name: Test the packaged MCP server with runtime dependencies only
+        shell: pwsh
+        run: |
+          $zip = Get-Item output/release/*.zip
+          $check = Join-Path $env:RUNNER_TEMP 'release-check'
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $check
+          Set-Location -LiteralPath (Join-Path $check 'web-image-bridge')
+          npm ci --omit=dev --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run smoke:mcp
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-package
+          path: |
+            output/release/*.zip
+            output/release/*.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-package
+      - name: Publish verified files to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          zip="web-image-bridge-${GITHUB_REF_NAME#v}.zip"
+          sha256sum --check "$zip.sha256"
+          gh release create "$GITHUB_REF_NAME" "$zip" "$zip.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --notes-from-tag \
+            --title "web-image-bridge $GITHUB_REF_NAME"

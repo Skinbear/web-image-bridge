@@ -16,20 +16,22 @@ import { parseArgs } from 'node:util';
 import { build } from 'esbuild';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const { outDir } = parseArgs({ options: { outDir: { type: 'string', default: 'dist' } } }).values;
+const { outDir, portable } = parseArgs({ options: { outDir: { type: 'string', default: 'dist' }, portable: { type: 'boolean' } } }).values;
 const out = path.resolve(root, outDir);
 const ui = path.join(root, 'src', 'ui');
 
 const tsc = path.join(path.dirname(createRequire(import.meta.url).resolve('typescript/package.json')), 'bin', 'tsc');
-const { status } = spawnSync(process.execPath, [tsc, '-p', path.join(root, 'tsconfig.json'), '--outDir', out], { stdio: 'inherit' });
+const { status } = spawnSync(process.execPath, [tsc, '-p', path.join(root, 'tsconfig.json'), '--outDir', out, ...(portable ? ['--sourceMap', 'false'] : [])], { stdio: 'inherit' });
 if (status !== 0) process.exit(status ?? 1);
 
 const { version } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf-8'));
+// The browser tab and both embedded pages use the same mark without an extra HTTP route.
+const brand = 'data:image/webp;base64,' + fs.readFileSync(path.join(ui, 'brand.webp')).toString('base64');
 const bundle = async (entry, format) => {
   const { outputFiles } = await build({
     entryPoints: [path.join(ui, entry)], tsconfig: path.join(ui, 'tsconfig.json'), format,
     bundle: true, minify: true, write: false, target: 'es2022', charset: 'utf8', legalComments: 'none', loader: { '.css': 'text' },
-    define: { PAGE_VERSION: JSON.stringify(version) },
+    define: { PAGE_VERSION: JSON.stringify(version), BRAND_ICON: JSON.stringify(brand) },
   });
   return outputFiles[0].text;
 };
@@ -37,10 +39,10 @@ const [studio, claude] = await Promise.all([bundle('main.tsx', 'esm'), bundle('c
 const page = (name) => fs.readFileSync(path.join(ui, name), 'utf-8');
 fs.mkdirSync(path.join(out, 'ui'), { recursive: true });
 fs.writeFileSync(path.join(out, 'ui', 'studio.js'), studio, 'utf-8');
-fs.writeFileSync(path.join(out, 'ui', 'index.html'), page('index.html'), 'utf-8');
+fs.writeFileSync(path.join(out, 'ui', 'index.html'), page('index.html').replace('href="brand.webp"', `href="${brand}"`), 'utf-8');
 // A replacement function: "$&" and the like in the program must stay as they are.
 const inline = `<script>${claude.replaceAll('</script', '<\\/script')}</script>`;
 fs.writeFileSync(path.join(out, 'ui', 'claude.html'), page('claude.html').replace('<script src="claude.js"></script>', () => inline), 'utf-8');
 
 // DeepSeek Harness runs plugins inside its own program: studio/client.js starts the service with this Node.
-fs.writeFileSync(path.join(out, 'node-path.txt'), process.execPath, 'utf-8');
+if (!portable) fs.writeFileSync(path.join(out, 'node-path.txt'), process.execPath, 'utf-8');

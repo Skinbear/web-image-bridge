@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/images/logo.webp" width="90" alt="">
+<img src="docs/images/logo.webp" width="108" alt="web-image-bridge">
 
 # web-image-bridge
 
@@ -47,7 +47,7 @@
 cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Git.Git --source winget) & set PATH=%PATH%;%ProgramFiles%\Git\cmd& (if exist web-image-bridge\.git (git -C web-image-bridge pull --ff-only) else git clone https://github.com/Skinbear/web-image-bridge.git) & web-image-bridge\install.bat install"
 ```
 
-也可[下载 ZIP](https://github.com/Skinbear/web-image-bridge/archive/refs/heads/main.zip)，解压后双击 `install.bat`，选择「一键安装」。
+也可在 [Releases](https://github.com/Skinbear/web-image-bridge/releases/latest) 下载 `web-image-bridge-版本号.zip`，解压后双击 `install.bat`，选择「一键安装」。
 
 安装程序会为检测到的客户端自动配置 MCP，支持 ChatGPT 桌面版（Codex 本地会话）、Antigravity、Kimi Code、Claude 桌面版、Claude Code 和 DeepSeek Harness。其他支持本地 MCP 的客户端可[手动接入](docs/reference.md#手动接入-mcp-客户端)。
 

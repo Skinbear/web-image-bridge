@@ -54,6 +54,11 @@ async function exercise(page) {
   const click = (name) => page.getByRole('button', { name, exact: true }).click();
   await page.setViewportSize({ width: 1320, height: 860 });
   await page.goto(site);
+  const icon = await page.locator('link[rel="icon"]').getAttribute('href');
+  assert.match(icon, /^data:image\/webp;base64,/);
+  const mark = page.locator('.brand img');
+  assert.equal(await mark.getAttribute('src'), icon);
+  await mark.evaluate((img) => img.decode());
   const prompt = '画一幅水彩插画。橘猫坐在窗台上看雨，身旁有一盆绿植和一杯热茶。';
   await page.locator('#wib-prompt').fill(prompt);
   await page.locator('#wib-provider').selectOption('flow');

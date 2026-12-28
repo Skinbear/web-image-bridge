@@ -10,6 +10,8 @@ import generationStyles from './generation.css';
 import { UpdateNotice } from './update.js';
 import { Workbench } from './workbench.js';
 
+declare const BRAND_ICON: string;
+
 const TABS: readonly (readonly [Tab, string, IconName])[] = [
   ['library', '素材库', 'library'], ['image', '图片工作台', 'image'], ['video', '视频工作台', 'film'], ['favorites', '收藏', 'star'], ['settings', '设置', 'settings'],
 ];
@@ -44,7 +46,7 @@ function Studio({ host }: { host: Host }) {
     <HostContext.Provider value={host}><AppContext.Provider value={app}>
       <div class="app">
         <header class="top">
-          <div class="brand"><Icon name="draw" size={20} />生图工作室</div>
+          <div class="brand"><img src={BRAND_ICON} width={36} height={36} alt="" draggable={false} />生图工作室</div>
           <nav aria-label="页面">
             {TABS.map(([t, label, icon]) => <button type="button" key={t} aria-label={label} aria-current={t === tab ? 'page' : undefined} onClick={() => go(t)}><Icon name={icon} />{label}</button>)}
           </nav>

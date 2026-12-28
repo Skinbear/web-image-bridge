@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { sourceToRecycle, stampRelease } from '../scripts/lib/source.mjs';
+import { hasPrebuiltBundle, sourceToRecycle, stampBundle, stampRelease } from '../scripts/lib/source.mjs';
 
 // Run the real menu against a disposable installation, fake CLI and isolated client directories.
 function fixture(t, loginOk = false) {
@@ -512,6 +512,30 @@ test('setup: uninstall protects custom image and video folders inside otherwise 
   delete env.WEB_IMAGE_OUTPUT_DIR;
   assert.equal(run('uninstall', '--yes', '--remove-data').status, 1);
   for (const file of images) assert.equal(fs.readFileSync(file, 'utf-8'), 'keep');
+});
+
+test('setup: a fresh release ZIP installs runtime dependencies and uses the local Node without compiling', (t) => {
+  const { root, home, run, mockCommand } = fixture(t, true);
+  fs.writeFileSync(path.join(root, 'package-lock.json'), '{}', 'utf-8');
+  fs.writeFileSync(path.join(home, 'placeholder'), 'fixture', 'utf-8');
+  mockCommand('npm', `
+    import fs from 'node:fs';
+    if (process.argv[2] !== 'ci' || !process.argv.includes('--omit=dev')) process.exit(1);
+    fs.mkdirSync('node_modules');
+  `);
+  stampBundle(root);
+  assert.equal(hasPrebuiltBundle(root), true);
+  const server = path.join(root, 'dist', 'mcp-server.js');
+  fs.writeFileSync(server, 'changed', 'utf-8');
+  assert.equal(hasPrebuiltBundle(root), false);
+  fs.writeFileSync(server, '', 'utf-8');
+  fs.writeFileSync(path.join(root, 'package-lock.json'), '{"changed":true}', 'utf-8');
+  assert.equal(hasPrebuiltBundle(root), false);
+  fs.writeFileSync(path.join(root, 'package-lock.json'), '{}', 'utf-8');
+  const result = run('install', '--login', 'none', '--connect', 'none', '--no-shortcut');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(fs.readFileSync(path.join(root, 'dist', 'node-path.txt'), 'utf-8'), process.execPath);
+  assert.equal(hasPrebuiltBundle(root), false);
 });
 
 test('setup: a failed or incomplete build keeps dist, a successful build replaces it', (t) => {

@@ -133,7 +133,6 @@ input[role=switch]:checked::after { transform: translateX(14px); }
 /* Frame */
 .top { display: flex; align-items: center; gap: 22px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
 .brand { flex: none; display: flex; align-items: center; gap: 10px; padding-right: 24px; border-right: 1px solid var(--line); font-size: 17px; font-weight: 650; }
-.brand .icon { box-sizing: content-box; padding: 6px; border-radius: 11px; color: var(--on-accent); background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 74%, white), var(--accent) 70%); }
 .top nav { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
 .top nav button { display: flex; align-items: center; justify-content: center; gap: 7px; flex: none; height: 36px; padding: 0 12px; border: 0; border-radius: 9px; background: none; color: var(--ink-2); }
 .top nav button:hover { background: var(--soft); color: var(--ink); }
