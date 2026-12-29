@@ -44,11 +44,11 @@
 适用于 **Windows 10 / 11**，需安装 Edge、Chrome 或 Brave。打开 PowerShell，粘贴以下命令并回车。再运行一次就是更新。
 
 ```powershell
-irm https://raw.githubusercontent.com/Skinbear/web-image-bridge/main/install.ps1 -OutFile "$env:TEMP\wib-install.ps1"; if ($?) { powershell -ExecutionPolicy Bypass -File "$env:TEMP\wib-install.ps1" }
+irm https://raw.githubusercontent.com/Skinbear/web-image-bridge/main/install.ps1 | iex
 ```
 
 <details>
-<summary>使用命令提示符（cmd），或上面的地址打不开</summary>
+<summary>使用命令提示符（cmd），或上面的命令用不了</summary>
 
 ```powershell
 cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Git.Git --source winget) & set PATH=%PATH%;%ProgramFiles%\Git\cmd& (if exist web-image-bridge\.git (git -C web-image-bridge pull --ff-only) else git clone https://github.com/Skinbear/web-image-bridge.git) & web-image-bridge\install.bat install"

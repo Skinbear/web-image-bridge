@@ -435,7 +435,7 @@ node dist\cli.js video -P flow -p "红色纸船漂在湖面上" --resolution 360
 | DeepSeek Harness 左侧栏没有「生图工作室」 | 完全退出 DeepSeek Harness 再打开；仍没有时，再选一次「接入 AI 客户端」，它会检查并修好插件 |
 | 浏览器里的工作室显示「这个页面已经过期」 | 从菜单重新打开。页面地址只能用一次，不能收藏成书签 |
 | 安装时提示 `destination path '$HOME\web-image-bridge;' already exists` | 旧版命令在命令提示符中会创建名称错误的文件夹。改用 [README 中的一键安装命令](../README.md#一键安装)，可自动清理该文件夹。 |
-| 一键安装时 `irm` 报错或一直没有反应 | 当前网络打不开 `raw.githubusercontent.com`。设置代理后重试，或改用 [README](../README.md#一键安装) 里折叠的 `cmd` 命令 |
+| 一键安装时 `irm` 报错、一直没有反应，或被安全软件拦截 | 多半是当前网络打不开 `raw.githubusercontent.com`，设置代理后重试。仍不行或被拦截时，改用 [README](../README.md#一键安装) 里折叠的 `cmd` 命令，它不下载脚本 |
 | 移动了安装文件夹 | 在新位置运行 `install.bat`，选「重新安装 / 修复」 |
 | 客户端提示工具超时 | 图片或视频通常仍会保存，先看输出目录再重试 |
 | 视频等了几分钟还没好 | 一般要 1～5 分钟，同时做几段会更久，Gemini 忙的时候可能要十几分钟。可以先做别的，做好后会出现在素材库里 |

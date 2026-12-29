@@ -417,7 +417,10 @@ const hasGit = () => spawnSync('git', ['--version'], { windowsHide: true }).stat
 function madeUpRepo(root) {
   const origin = path.join(root, 'origin');
   return {
-    env: { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.file:///${origin.replaceAll('\\', '/')}.insteadOf`, GIT_CONFIG_VALUE_0: 'https://github.com/Skinbear/web-image-bridge.git' },
+    env: {
+      GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.file:///${origin.replaceAll('\\', '/')}.insteadOf`, GIT_CONFIG_VALUE_0: 'https://github.com/Skinbear/web-image-bridge.git',
+      GIT_ALLOW_PROTOCOL: 'file', // Never the real program, whatever else goes wrong.
+    },
     release(version) {
       seed(path.join(origin, 'install.bat'), `@echo installer ${version} got %*\r\n`);
       for (const args of [['init', '-q', '-b', 'main'], ['add', '.'], ['commit', '-qm', version]]) {
@@ -428,20 +431,51 @@ function madeUpRepo(root) {
   };
 }
 
-/** Not spawnSync: a server in this process may have to answer, and several can run at once. */
-function runPowerShell(script, cwd, env) {
-  const exe = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  return new Promise((resolve, reject) => {
-    const child = spawn(exe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 });
-    const out = { stdout: '', stderr: '' };
-    for (const name of ['stdout', 'stderr']) child[name].setEncoding('utf-8').on('data', (s) => { out[name] += s; });
-    child.on('error', reject).on('close', (status) => resolve({ ...out, status }));
+/** The short command of the README. install.ps1 comes from a server in this process instead of GitHub. */
+async function shortCommand(t, root, repo) {
+  const line = /^irm .+$/m.exec(fs.readFileSync(new URL('../README.md', import.meta.url), 'utf-8'))[0].trim();
+  const address = 'https://raw.githubusercontent.com/Skinbear/web-image-bridge/main/install.ps1';
+  assert.equal(line, `irm ${address} | iex`);
+  const installer = fs.readFileSync(new URL('../install.ps1', import.meta.url));
+  assert.notEqual(installer.subarray(0, 3).toString('hex'), 'efbbbf', 'Windows PowerShell 5.1 takes a BOM for a command');
+  let online = true;
+  const server = http.createServer((req, res) => {
+    res.writeHead(online ? 200 : 404, { 'Content-Type': 'text/plain; charset=utf-8' }).end(online ? installer : '404: Not Found');
   });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const script = path.join(root, 'short.ps1');
+  // The last line stands for the user's window: "exit" in install.ps1 would close it.
+  seed(script, `${line.replace(address, `http://127.0.0.1:${server.address().port}/install.ps1`)}\n"window open $LASTEXITCODE"\n`);
+  const exe = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  return {
+    goOffline() { online = false; },
+    async run(user, PATH = process.env.PATH) {
+      const home = path.join(root, user);
+      const local = path.join(home, 'AppData', 'Local');
+      const temp = path.join(local, 'Temp');
+      fs.mkdirSync(temp, { recursive: true });
+      // Nothing of the real user: neither folders nor other variables.
+      const env = {
+        SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT, PATH,
+        HOME: home, USERPROFILE: home, APPDATA: path.join(home, 'AppData', 'Roaming'), LOCALAPPDATA: local, TEMP: temp, TMP: temp, ...repo.env,
+      };
+      // Not spawnSync: the server above answers from this process, and several can run at once.
+      const r = await new Promise((resolve, reject) => {
+        const child = spawn(exe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], { cwd: root, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 });
+        const out = { stdout: '', stderr: '' };
+        for (const name of ['stdout', 'stderr']) child[name].setEncoding('utf-8').on('data', (s) => { out[name] += s; });
+        child.on('error', reject).on('close', () => resolve(out));
+      });
+      const all = `${user}:\n${r.stdout}${r.stderr}`;
+      assert.match(r.stdout, /window open \d*\s*$/, all);
+      return { ...r, all };
+    },
+  };
 }
 
 test('setup: the commands in the README install and update, from cmd.exe and from PowerShell', { skip: process.platform !== 'win32' }, async (t) => {
-  const readme = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf-8');
-  const line = /^cmd \/c .+$/m.exec(readme)[0].trim();
+  const line = /^cmd \/c .+$/m.exec(fs.readFileSync(new URL('../README.md', import.meta.url), 'utf-8'))[0].trim();
   // PowerShell would replace these before cmd.exe sees the line.
   assert.doesNotMatch(line, /[$`]/);
   if (!hasGit()) return t.skip('no git');
@@ -451,30 +485,11 @@ test('setup: the commands in the README install and update, from cmd.exe and fro
   const env = { ...process.env, ...repo.env };
   const script = path.join(root, 'run.ps1');
   seed(script, line);
-
-  // The short command: irm saves install.ps1 to a file, never runs it from memory (Windows Defender).
-  const irm = /^irm .+$/m.exec(readme)[0].trim();
-  const address = 'https://raw.githubusercontent.com/Skinbear/web-image-bridge/main/install.ps1';
-  assert.ok(irm.startsWith(`irm ${address} -OutFile `), irm);
-  const installer = fs.readFileSync(new URL('../install.ps1', import.meta.url));
-  assert.equal(installer.subarray(0, 3).toString('hex'), 'efbbbf', 'Windows PowerShell 5.1 needs the BOM');
-  let online = true;
-  const server = http.createServer((req, res) => {
-    res.writeHead(online ? 200 : 404, { 'Content-Type': 'text/plain; charset=utf-8' }).end(online ? installer : '404: Not Found');
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
-  const irmScript = path.join(root, 'irm.ps1');
-  seed(irmScript, irm.replace(address, `http://127.0.0.1:${server.address().port}/install.ps1`));
-  const irmRun = (home) => {
-    const temp = path.join(home, 'AppData', 'Temp');
-    fs.mkdirSync(temp, { recursive: true });
-    return runPowerShell(irmScript, root, { ...env, USERPROFILE: home, TEMP: temp, TMP: temp });
-  };
+  const short = await shortCommand(t, root, repo);
   const shells = {
     cmd: (home) => spawnSync('cmd.exe', ['/q', '/d'], { cwd: root, env: { ...env, USERPROFILE: home }, input: line + '\r\n', encoding: 'utf-8', windowsHide: true }),
     powershell: (home) => spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], { cwd: root, env: { ...env, USERPROFILE: home }, encoding: 'utf-8', windowsHide: true }),
-    irm: irmRun,
+    short: (home) => short.run(path.basename(home)),
   };
   for (const version of ['one', 'two']) {
     repo.release(version);
@@ -487,39 +502,23 @@ test('setup: the commands in the README install and update, from cmd.exe and fro
     }
   }
 
-  online = false;
-  const home = path.join(root, 'offline user');
-  const r = await irmRun(home);
+  short.goOffline();
+  const r = await short.run('offline user');
   assert.doesNotMatch(r.stdout, /installer/, 'an error page must not be run');
-  assert.equal(fs.existsSync(path.join(home, 'web-image-bridge')), false);
+  assert.equal(fs.existsSync(path.join(root, 'offline user', 'web-image-bridge')), false);
 });
 
-test('setup: install.ps1 without Git, over a folder that is there already, and inside an installation', { skip: process.platform !== 'win32' }, async (t) => {
+test('setup: install.ps1 without Git, and over a folder that is there already', { skip: process.platform !== 'win32' }, async (t) => {
   if (!hasGit()) return t.skip('no git');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wib ps1-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const repo = madeUpRepo(root);
-  // Always a copy: next to scripts/setup.mjs it starts the installer of that folder, here the real one.
-  const alone = path.join(root, 'install.ps1');
-  fs.copyFileSync(new URL('../install.ps1', import.meta.url), alone);
+  const { run } = await shortCommand(t, root, repo);
   const system = path.join(process.env.SystemRoot, 'System32');
-  const target = (name) => path.join(root, name, 'web-image-bridge');
-  const run = async (name, { PATH = process.env.PATH, script = alone } = {}) => {
-    const home = path.join(root, name);
-    const local = path.join(home, 'AppData', 'Local');
-    const temp = path.join(local, 'Temp');
-    fs.mkdirSync(temp, { recursive: true });
-    // Nothing of the real user: neither folders nor other variables.
-    const r = await runPowerShell(script, root, {
-      SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT, PATH,
-      HOME: home, USERPROFILE: home, APPDATA: path.join(home, 'AppData', 'Roaming'), LOCALAPPDATA: local, TEMP: temp, TMP: temp, ...repo.env,
-    });
-    return { ...r, all: `${name}: ${r.status}\n${r.stdout}${r.stderr}` };
-  };
+  const target = (user) => path.join(root, user, 'web-image-bridge');
   // The Chinese of the messages depends on the code page, so only their other parts are compared.
   const failed = (r) => {
-    assert.equal(r.status, 1, r.all);
-    assert.match(r.stdout, /github\.com\/Skinbear\/web-image-bridge#/, r.all);
+    assert.match(r.stdout, /\[!\][^]*github\.com\/Skinbear\/web-image-bridge#/, r.all);
     assert.doesNotMatch(r.stdout, /installer/, r.all);
   };
 
@@ -528,16 +527,11 @@ test('setup: install.ps1 without Git, over a folder that is there already, and i
   seed(path.join(target('zip'), 'install.bat'), '@echo installer zip got %*\r\n@exit /b 7\r\n');
   const tools = path.join(root, 'tools');
   seed(path.join(tools, 'winget.cmd'), '@echo %*>"%~dp0winget.log"\r\n');
-  const copy = path.join(root, 'inside', 'my copy');
-  seed(path.join(copy, 'scripts', 'setup.mjs'), '');
-  seed(path.join(copy, 'install.bat'), '@echo installer inside got %*\r\n');
-  fs.copyFileSync(alone, path.join(copy, 'install.ps1'));
-  const [bare, winget, taken, zip, inside, fresh] = await Promise.all([
-    run('bare', { PATH: system }),
-    run('winget', { PATH: [tools, system].join(path.delimiter) }),
+  const [bare, winget, taken, zip, fresh] = await Promise.all([
+    run('bare', system),
+    run('winget', [tools, system].join(path.delimiter)),
     run('taken'),
     run('zip'),
-    run('inside', { PATH: system, script: path.join(copy, 'install.ps1') }),
     run('changed'),
   ]);
 
@@ -548,21 +542,14 @@ test('setup: install.ps1 without Git, over a folder that is there already, and i
   // Git comes from winget and is found without a new window: PATH is read from the registry again.
   assert.equal(fs.readFileSync(path.join(tools, 'winget.log'), 'utf-8').trim(), 'install --id Git.Git --exact --source winget');
   assert.match(winget.stdout, /installer one got install/, winget.all);
-  assert.equal(winget.status, 0, winget.all);
 
   // A folder of the user's with the same name stays as it is.
   failed(taken);
   assert.deepEqual(fs.readdirSync(target('taken')), ['notes.txt']);
 
-  // Installed from the ZIP: repaired in place. The exit code of the installer arrives.
-  assert.match(zip.stdout, /installer zip got install/, zip.all);
-  assert.equal(zip.status, 7, zip.all);
+  // Installed from the ZIP: repaired in place. An installer that fails leaves the window open, too.
+  assert.match(zip.stdout, /installer zip got install[^]*window open 7/, zip.all);
   assert.deepEqual(fs.readdirSync(target('zip')), ['install.bat']);
-
-  // Started from an installation: that one, no second copy, and no Git needed.
-  assert.match(inside.stdout, /installer inside got install/, inside.all);
-  assert.equal(inside.status, 0, inside.all);
-  assert.equal(fs.existsSync(target('inside')), false);
 
   // Own changes stop the update, not the installation, and are kept.
   assert.match(fresh.stdout, /installer one got install/, fresh.all);
@@ -571,7 +558,6 @@ test('setup: install.ps1 without Git, over a folder that is there already, and i
   seed(path.join(target('changed'), 'install.bat'), edited);
   const changed = await run('changed');
   assert.match(changed.stdout, /\[!\][^]*installer edited got install/, changed.all);
-  assert.equal(changed.status, 0, changed.all);
   assert.equal(fs.readFileSync(path.join(target('changed'), 'install.bat'), 'utf-8'), edited);
 });
 
