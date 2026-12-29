@@ -18,12 +18,12 @@ import { build } from 'esbuild';
 import { CHATGPT_MIN_VERSION } from './lib/sidebars.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const { outDir, portable } = parseArgs({ options: { outDir: { type: 'string', default: 'dist' }, portable: { type: 'boolean' } } }).values;
+const { outDir } = parseArgs({ options: { outDir: { type: 'string', default: 'dist' } } }).values;
 const out = path.resolve(root, outDir);
 const ui = path.join(root, 'src', 'ui');
 
 const tsc = path.join(path.dirname(createRequire(import.meta.url).resolve('typescript/package.json')), 'bin', 'tsc');
-const { status } = spawnSync(process.execPath, [tsc, '-p', path.join(root, 'tsconfig.json'), '--outDir', out, ...(portable ? ['--sourceMap', 'false'] : [])], { stdio: 'inherit' });
+const { status } = spawnSync(process.execPath, [tsc, '-p', path.join(root, 'tsconfig.json'), '--outDir', out], { stdio: 'inherit' });
 if (status !== 0) process.exit(status ?? 1);
 
 const { version } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf-8'));
@@ -49,4 +49,4 @@ fs.writeFileSync(path.join(out, 'ui', 'claude.html'), page('claude.html').replac
 fs.writeFileSync(path.join(out, 'ui', 'sidebar.html'), browserPage.replace('<script type="module" src="/ui/studio.js"></script>', inline(sidebar)), 'utf-8');
 
 // DeepSeek Harness runs plugins inside its own program: studio/client.js starts the service with this Node.
-if (!portable) fs.writeFileSync(path.join(out, 'node-path.txt'), process.execPath, 'utf-8');
+fs.writeFileSync(path.join(out, 'node-path.txt'), process.execPath, 'utf-8');

@@ -41,13 +41,20 @@
 
 ## 一键安装
 
-适用于 **Windows 10 / 11**，需安装 Edge、Chrome 或 Brave。打开 PowerShell 或命令提示符，粘贴以下命令并回车。
+适用于 **Windows 10 / 11**，需安装 Edge、Chrome 或 Brave。打开 PowerShell，粘贴以下命令并回车。再运行一次就是更新。
+
+```powershell
+irm https://raw.githubusercontent.com/Skinbear/web-image-bridge/main/install.ps1 -OutFile "$env:TEMP\wib-install.ps1"; if ($?) { powershell -ExecutionPolicy Bypass -File "$env:TEMP\wib-install.ps1" }
+```
+
+<details>
+<summary>使用命令提示符（cmd），或上面的地址打不开</summary>
 
 ```powershell
 cmd /c "cd /d %USERPROFILE% & (where git >nul 2>nul || winget install -e --id Git.Git --source winget) & set PATH=%PATH%;%ProgramFiles%\Git\cmd& (if exist web-image-bridge\.git (git -C web-image-bridge pull --ff-only) else git clone https://github.com/Skinbear/web-image-bridge.git) & web-image-bridge\install.bat install"
 ```
 
-也可在 [Releases](https://github.com/Skinbear/web-image-bridge/releases/latest) 下载 `web-image-bridge-版本号.zip`，解压后双击 `install.bat`，选择「一键安装」。
+</details>
 
 安装程序会为检测到的客户端自动配置 MCP，支持 ChatGPT 桌面版（Codex 本地会话）、Antigravity、Kimi Code、Claude 桌面版、Claude Code 和 DeepSeek Harness。其他支持本地 MCP 的客户端可[手动接入](docs/reference.md#手动接入-mcp-客户端)。
 
@@ -84,16 +91,6 @@ ChatGPT 桌面版、Antigravity App 和 DeepSeek Harness 会自动接入[生图�
 </picture>
 
 截图使用示例数据，模型和积分以实际页面为准。
-
-</details>
-
-<details>
-<summary>命令行示例（在安装目录运行）</summary>
-
-```powershell
-node dist\cli.js gen -p "一只坐在窗边看雨的橘猫，水彩插画"
-node dist\cli.js video -P gemini -p "红色纸船漂在清晨的湖面上，镜头缓慢推近"
-```
 
 </details>
 

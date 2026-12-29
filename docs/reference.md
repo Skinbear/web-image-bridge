@@ -184,9 +184,7 @@ Claude Code 首次接入调用 `claude mcp add`，重新接入时保留现有本
 
 Claude 左侧栏里的页面由 Claude 保存，卸载程序删不掉它。可以让 Claude 取消固定并删除，卸载时会问你要不要这样做。
 
-从 [Releases](https://github.com/Skinbear/web-image-bridge/releases/latest) 下载 `web-image-bridge-版本号.zip`，解压后双击 `install.bat`。首次安装会校验预编译文件，只下载运行依赖。可用 PowerShell 的 `Get-FileHash` 核对同名 `.sha256` 文件中的校验值。
-
-源码安装、修复和更新会先在临时目录编译。编译失败或缺少 CLI、MCP 入口时保留旧 `dist`。已经更新的源码和依赖不会自动回滚，再更新一次就会接着完成。从工作室更新时，日志保存在 `%USERPROFILE%\.web-image-bridge\logs\update.log`。
+安装、修复和更新会先在临时目录编译。编译失败或缺少 CLI、MCP 入口时保留旧 `dist`。已经更新的源码和依赖不会自动回滚，再更新一次就会接着完成。从工作室更新时，日志保存在 `%USERPROFILE%\.web-image-bridge\logs\update.log`。
 
 ## 提示词润色
 
@@ -437,6 +435,7 @@ node dist\cli.js video -P flow -p "红色纸船漂在湖面上" --resolution 360
 | DeepSeek Harness 左侧栏没有「生图工作室」 | 完全退出 DeepSeek Harness 再打开；仍没有时，再选一次「接入 AI 客户端」，它会检查并修好插件 |
 | 浏览器里的工作室显示「这个页面已经过期」 | 从菜单重新打开。页面地址只能用一次，不能收藏成书签 |
 | 安装时提示 `destination path '$HOME\web-image-bridge;' already exists` | 旧版命令在命令提示符中会创建名称错误的文件夹。改用 [README 中的一键安装命令](../README.md#一键安装)，可自动清理该文件夹。 |
+| 一键安装时 `irm` 报错或一直没有反应 | 当前网络打不开 `raw.githubusercontent.com`。设置代理后重试，或改用 [README](../README.md#一键安装) 里折叠的 `cmd` 命令 |
 | 移动了安装文件夹 | 在新位置运行 `install.bat`，选「重新安装 / 修复」 |
 | 客户端提示工具超时 | 图片或视频通常仍会保存，先看输出目录再重试 |
 | 视频等了几分钟还没好 | 一般要 1～5 分钟，同时做几段会更久，Gemini 忙的时候可能要十几分钟。可以先做别的，做好后会出现在素材库里 |
@@ -465,10 +464,10 @@ npm run smoke:browser
 
 ### 发布版本
 
-1. 同步更新 `package.json`、`package-lock.json` 和 `dsh-plugin/package.json` 的版本号。把新增文件加入 Git，运行 `node scripts/stamp-release.mjs`，一并提交 `scripts/release.sha256`。
-2. 运行 `node scripts/package-release.mjs` 在 `output/release` 生成并校验安装包。也可以在 Actions 中手动运行 **Build and release** 试构建。
-3. 为发布提交创建与版本号一致的附注标签（如 `v0.12.1`）并推送。GitHub Actions 在 Windows 上测试、编译和打包，验证包内 MCP 服务后，将 ZIP 和 SHA-256 校验文件发布到 Releases。标签说明用作发布说明。
+用户安装和更新的都是 `main` 分支上的源码，在自己的电脑上编译。推送到 `main` 就是发布，不使用 GitHub Releases 和 Actions。
 
-如标签已推送但发布失败，在 `main` 上手动运行 **Build and release**，填写原标签 `release_tag` 即可重新构建并发布该版本。留空只做试构建。
+1. 同步更新 `package.json`、`package-lock.json` 和 `dsh-plugin/package.json` 的版本号。版本号变大，已安装的用户才会收到更新提示。
+2. 运行 `npm run typecheck`、`npm test`，构建后运行 `npm run smoke:mcp` 和 `npm run smoke:browser`。
+3. 把新增文件加入 Git，运行 `node scripts/stamp-release.mjs`，一并提交 `scripts/release.sha256`，然后推送。
 
 macOS 可以在克隆后运行 `node scripts/setup.mjs` 使用同一个菜单，尚未实测。代码结构和约定见 [AGENTS.md](../AGENTS.md)。

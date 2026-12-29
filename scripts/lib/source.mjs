@@ -1,19 +1,18 @@
-/** Verify the source and the optional precompiled release. Works before npm ci. */
+/** Only a complete, unchanged distribution may go to the recycle bin. Works before npm ci. */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const stamp = path.join('scripts', 'release.sha256');
-const bundleStamp = path.join('dist', 'prebuilt.sha256');
 const stat = (file) => fs.lstatSync(file, { throwIfNoEntry: false });
 const git = (root, ...args) => execFileSync('git', args, {
   cwd: root, encoding: 'utf-8', windowsHide: true, timeout: 15_000, stdio: ['ignore', 'pipe', 'pipe'],
 });
 
-function fingerprint(root, files, skip = stamp) {
+function fingerprint(root, files) {
   const hash = createHash('sha256');
-  const excluded = path.join(root, skip);
+  const excluded = path.join(root, stamp);
   for (const name of files.map((s) => s.replaceAll(path.sep, path.posix.sep)).sort()) {
     const file = path.join(root, name);
     if (file === excluded) continue;
@@ -26,23 +25,6 @@ function fingerprint(root, files, skip = stamp) {
 export function stampRelease(root) {
   const files = git(root, 'ls-files', '-z').split('\0').filter(Boolean);
   fs.writeFileSync(path.join(root, stamp), fingerprint(root, files) + '\n', 'utf-8');
-}
-
-/** Only a freshly extracted release may skip the compiler. Repairs and updates rebuild locally. */
-export function stampBundle(root) {
-  const digest = treeFingerprint(root, bundleStamp);
-  if (!digest) throw new Error('Incomplete release directory');
-  fs.writeFileSync(path.join(root, bundleStamp), digest + '\n', 'utf-8');
-}
-
-export function hasPrebuiltBundle(root) {
-  try {
-    const manifest = path.join(root, bundleStamp);
-    if (!stat(manifest)?.isFile() || stat(path.join(root, '.git')) || stat(path.join(root, 'node_modules'))) return false;
-    return treeFingerprint(root, bundleStamp) === fs.readFileSync(manifest, 'utf-8').trim();
-  } catch {
-    return false;
-  }
 }
 
 function cleanClone(root) {
@@ -69,10 +51,6 @@ export function sourceToRecycle(root, home) {
   if (!/^[a-f0-9]{64}$/.test(expected)) return false;
   const repo = stat(path.join(root, '.git'));
   if (repo && (!repo.isDirectory() || !cleanClone(root))) return false;
-  return treeFingerprint(root, stamp) === expected;
-}
-
-function treeFingerprint(root, skip) {
   const files = [];
   function visit(dir) {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -88,5 +66,5 @@ function treeFingerprint(root, skip) {
     }
     return true;
   }
-  return visit(root) ? fingerprint(root, files, skip) : null;
+  return visit(root) && fingerprint(root, files) === expected;
 }

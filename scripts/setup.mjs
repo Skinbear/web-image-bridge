@@ -21,7 +21,7 @@ import * as apps from './lib/apps.mjs';
 import * as clients from './lib/clients.mjs';
 import { installPlugin, pluginState, removePlugin } from './lib/dsh-plugin.mjs';
 import { antigravityApp, chatgptSidebarSupported, desktopSidebar } from './lib/sidebars.mjs';
-import { hasPrebuiltBundle, sourceToRecycle } from './lib/source.mjs';
+import { sourceToRecycle } from './lib/source.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST = path.join(ROOT, 'dist');
@@ -550,10 +550,10 @@ const removeShortcut = () => apps.powershell(`${DESKTOP_PS} if (Test-Path -Liter
 // actions
 // ---------------------------------------------------------------------------
 
-function installDeps(runtimeOnly = false) {
+function installDeps() {
   if (depsReady()) return ok('依赖已是最新'), true;
   say(dim('正在下载依赖，通常需要 1～3 分钟……'));
-  const cmd = `npm ci ${runtimeOnly ? '--omit=dev' : '--include=dev'} --no-audit --no-fund --loglevel=error`;
+  const cmd = 'npm ci --include=dev --no-audit --no-fund --loglevel=error';
   if (!shell(cmd)) {
     warn(`从 npm 官方源下载失败，改用国内镜像 ${NPM_MIRROR} 重试……`);
     if (!shell(`${cmd} --registry=${NPM_MIRROR}`)) {
@@ -669,12 +669,8 @@ async function doPolish(preset) {
 async function doInstall(opt = {}) {
   step('1/4 检查环境');
   ok(`Node.js ${process.versions.node}`);
-  const prebuilt = built() && hasPrebuiltBundle(ROOT);
-  step(prebuilt ? '2/4 安装运行依赖' : '2/4 安装依赖并编译');
-  if (!installDeps(prebuilt)) return false;
-  if (prebuilt) fs.writeFileSync(path.join(DIST, 'node-path.txt'), process.execPath, 'utf-8');
-  else if (!build()) return false;
-  if (!checkBrowser()) return false;
+  step('2/4 安装依赖并编译');
+  if (!installDeps() || !build() || !checkBrowser()) return false;
   if (updateNotes().run) noteUpdate({ run: undefined }); // Repairs an update that did not work out.
   const saved = settings().promptPolish;
   // "On" suits those who do not know the setting. It can be changed at any time.
