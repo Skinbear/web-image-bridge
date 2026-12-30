@@ -131,11 +131,13 @@
 
 ### 被当成异常活动时
 
-Google 会检查操作是不是人在进行。为了少触发，本工具固定用一个项目，一次只做一段视频，两次提交之间隔 10～30 秒。出现 `RECAPTCHA_UNUSUAL_ACTIVITY` 时会立刻停下，**不要连续重试**，否则限制会更久：
+Flow 报告异常活动时，当次错误是 `RECAPTCHA_UNUSUAL_ACTIVITY`。本机会暂停向 Flow 提交图片和视频，后续被拦下的任务显示 `FLOW_PAUSED`。它们没有发出生成请求，也不会自动换渠道。查价也会暂停，因为查价时可能要上传参考图。已提交的视频仍可用「取回视频」、`video-status` 或 `get_media_task` 取回。
 
-1. 先停用一段时间，再运行 `login -P flow`，在窗口里手动生成一次，确认网页本身能用。
-2. 检查代理：登录和生成要走同一个出口，不要来回切换。
-3. 仍然出现时，设置 `FLOW_VISIBILITY=offscreen`，只让 Flow 改用屏幕外的普通窗口。
+1. **先停止提交。** [Google 的帮助页](https://support.google.com/flow/answer/16353333?hl=en)建议等几分钟、关闭 VPN 或代理。也请检查可能修改网页的扩展。等待多久能恢复由网站决定。
+2. 手动打开 [Flow](https://flow.google.com/) 确认网页已恢复。需要用本工具的专用浏览器时，可在安装目录运行 `node dist\cli.js login -P flow`。已登录不代表可以提交。
+3. 确认后，打开「设置 → 渠道管理 → Flow」，点「恢复提交」并确认。也可以在安装目录运行 `node dist\cli.js flow-resume`。这只解除本机暂停，**不会重发旧任务**，也不会替你提交新任务。
+
+暂停记录保存在本机的 `~/.web-image-bridge/flow-pause.json`，由命令行、MCP 和工作室共用。重启、检查登录和清除额度冷却都不会解除暂停。`node dist\cli.js status --json` 中的 `flow.pausedAt` 表示当前暂停，`flow.recovery` 给出恢复步骤。
 
 ## Muse
 
@@ -239,6 +241,7 @@ node dist\cli.js video -P flow -p "红色纸船漂在湖面上" --resolution 360
 | `login [-P chatgpt\|gemini\|flow\|muse\|all]` | 打开浏览器手动登录或完成人机验证，关闭窗口即保存。登录全部时，每个平台的窗口依次打开，不需要的直接关掉 |
 | `status [--check] [-P chatgpt\|gemini\|flow\|muse\|all] [--json]` | 查看浏览器、目录和运行中的任务。加 `--check` 检查登录状态，以及 Flow 的常驻项目和剩余积分，加 `-P` 可只检查指定平台 |
 | `studio` | 在浏览器里打开生图工作室 |
+| `flow-resume` | 手动确认 Flow 网页恢复后，解除图片和视频的本机暂停。只允许新任务 |
 | `gen -p "提示词" [选项]` | 生图或改图 |
 | `video -p "提示词" [选项]` | 用 Flow、Muse 或 Gemini 生成视频。用 Flow 时要用积分 |
 | `video-status [--job 编号] [--no-wait] [--json]` | 取回 Flow 的视频，不会重新提交，也不会再扣积分。不写编号时列出最近 10 个任务 |
@@ -301,7 +304,7 @@ node dist\cli.js video -P flow -p "红色纸船漂在湖面上" --resolution 360
 | 用了只有 Flow 才有的选项 | 只用 Flow，不换平台。没有指定 Flow 时返回 `INVALID_INPUT` |
 | 在工作室里停用了某个渠道 | 哪里都不能用它：工作台会提示旧草稿重新选择，自动模式和自动切换会跳过它，CLI 和 MCP 点名它时返回 `INVALID_INPUT`。生图渠道和视频渠道都可以全部停用，这时要先启用一个才能生成 |
 | 超时、内容被拒、下载失败 | **不切换**，直接报错（图可能已经生成，换平台会重复消耗额度） |
-| Flow 报 `RECAPTCHA_UNUSUAL_ACTIVITY`、`SELECTOR_DRIFT`、`INSUFFICIENT_CREDITS` 或 `CREDIT_CAP_EXCEEDED` | **不切换，也不重试**，直接停下 |
+| Flow 报 `RECAPTCHA_UNUSUAL_ACTIVITY`、`FLOW_PAUSED`、`SELECTOR_DRIFT`、`INSUFFICIENT_CREDITS` 或 `CREDIT_CAP_EXCEEDED` | **不切换，也不重试**，直接停下 |
 | 生成视频 | 使用指定的渠道，不指定时使用视频默认渠道。没有设置默认时，按 Flow、Muse、Gemini 的顺序用第一个登录过的。不受图片的默认渠道、顺序和停用设置影响 |
 | Flow 做不了视频 | 只有未登录、额度用完、人机验证、高峰时段和地区限制，并且**明确没有扣积分**时，才换到登录过的 Muse 或 Gemini。点名用 Flow 时不换。已经扣了或可能扣了积分时，绝不换渠道重做 |
 
@@ -349,6 +352,8 @@ node dist\cli.js video -P flow -p "红色纸船漂在湖面上" --resolution 360
 | `query_web_image_studio` | 通过 `op`、`params` 读取工作室。用 `list_models` 和 `{provider}` 读取生图模型。ChatGPT、Gemini 返回网页菜单，Flow 返回支持的模型 ID，Muse 返回空列表。`check_update` 检查新版本 |
 | `update_web_image_studio` | 通过 `op`、`params` 操作工作室。`generate` 支持 `count`、`mode` 和 `reasoning`。指定 Flow 时用 `model` 选择图片或视频模型。传 `kind: "video"` 时生成视频，可加 `durationSec`（Flow 3～15，Muse 4～30）。Flow 的视频要用积分，只有指定 `provider: "flow"` 或加上 `paid: true` 时才会用它。`resume_job` 取回已经用过积分、还没收到的视频。`logout` 需要指定 `provider`，`update` 更新本程序 |
 
+Flow 暂停提交时，用 `query_web_image_studio` 的 `state` 操作传入 `{"muse":true,"flow":true}`，在 `channels` 中查看 Flow 的 `pausedAt`。仅当用户已手动确认网页恢复并明确要求解除暂停时，才用 `update_web_image_studio` 的 `resume_flow` 操作，传入刚看到的 `pausedAt`。如果期间又出现拦截，旧的确认会失效。恢复不会重新提交任何任务。
+
 使用 `save_settings` 和 `params: {"imageModels":{"flow":"nano-banana-2.1"}}` 可单独修改 Flow 的默认生图模型，其他渠道保持原样。模型名以 `list_models` 的结果为准。将对应值设为 `null` 时，ChatGPT 和 Gemini 恢复「跟随网页」，Flow 恢复 Nano Banana 3。
 
 `generate_web_image` 接受最多 8000 个字符的非空提示词和最多 10 张参考图（Flow 14 张）。路径请用绝对路径。`timeout_ms` 范围为 30000～900000。结果包含文件路径、实际使用的平台、耗时和图片尺寸。默认只返回 JSON，`return_preview: true` 时会尝试附带第一张图的 JPEG 缩略图。
@@ -377,7 +382,7 @@ node dist\cli.js video -P flow -p "红色纸船漂在湖面上" --resolution 360
 | `PROXY_SERVER` | 如 `http://127.0.0.1:7890`；不设置时使用系统代理 |
 | `BROWSER_PATH` / `BROWSER_CHANNEL` | 指定浏览器程序路径，或指定 `msedge`、`chrome`、`brave`。Beta、Dev 等其他版本请用程序路径 |
 | `BROWSER_VISIBILITY` | `headless`（默认）、`offscreen`、`minimized`、`visible` |
-| `CHATGPT_VISIBILITY` / `GEMINI_VISIBILITY` / `FLOW_VISIBILITY` / `MUSE_VISIBILITY` | 只对某个平台设置显示模式。Flow 反复提示异常活动时，可以设 `FLOW_VISIBILITY=offscreen` |
+| `CHATGPT_VISIBILITY` / `GEMINI_VISIBILITY` / `FLOW_VISIBILITY` / `MUSE_VISIBILITY` | 只对某个平台设置显示模式。更改显示模式不会解除 Flow 的提交暂停 |
 | `SHOW_BROWSER` | `1` 时显示浏览器窗口（调试用） |
 | `BROWSER_CDP_URL` | 连接你自己开启了远程调试的浏览器，所有平台共用它。请使用专用资料并在那个浏览器里手动登录。状态输出隐藏 URL 中的凭据、路径和查询参数 |
 | `BROWSER_IDLE_CLOSE_MS` | 空闲多少毫秒后关闭后台浏览器，默认 300000，Flow 是 120000。旧名字 `BROWSER_IDLE_MS` 仍然有效 |
@@ -399,6 +404,7 @@ node dist\cli.js video -P flow -p "红色纸船漂在湖面上" --resolution 360
 | `CREDIT_CAP_EXCEEDED` | Flow 的报价超过上限，或者读不到报价。没有提交，也没有扣积分。换更短的时长或更低的清晰度，或调大 `FLOW_MAX_CREDITS_PER_CALL` |
 | `INSUFFICIENT_CREDITS` | Flow 账号的剩余积分不够，没有提交 |
 | `RECAPTCHA_UNUSUAL_ACTIVITY` | Google 把操作当成了异常活动。**不要重试**，见[被当成异常活动时](#被当成异常活动时) |
+| `FLOW_PAUSED` | 因先前的异常活动提示，本机停止了这次任务，没有发出生成请求。见[恢复提交](#被当成异常活动时) |
 | `PEAK_HOURS_RESTRICTED` | 高峰时段（大约 UTC 14 点到 17 点），Flow 不让没有会员的账号使用 |
 | `REGION_UNSUPPORTED` | Flow 在你现在的地区不能用。检查代理的出口地区和 Google 账号所属的地区 |
 | `AGENT_UI_UNSUPPORTED` | 这个 Flow 项目只有 Agent 界面，没有手动选择模型的控件。在输入框里关掉 Agent，或换一个项目 |

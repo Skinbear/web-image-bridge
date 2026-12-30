@@ -151,7 +151,7 @@ try {
   const update = tools.find((t) => t.name === 'update_web_image_studio');
   const ops = (tool) => tool?.inputSchema?.properties?.op?.enum ?? [];
   check('query_web_image_studio only reads', query?.annotations?.readOnlyHint === true && JSON.stringify(ops(query)) === JSON.stringify(['state', 'list_images', 'check_login', 'list_models', 'check_update', 'images']), ops(query).join(', '));
-  check('update_web_image_studio is marked as changing things', update?.annotations?.readOnlyHint === false && ['generate', 'delete_images', 'save_settings', 'login', 'logout', 'update'].every((op) => ops(update).includes(op)), ops(update).join(', '));
+  check('update_web_image_studio is marked as changing things', update?.annotations?.readOnlyHint === false && ['generate', 'delete_images', 'save_settings', 'resume_flow', 'login', 'logout', 'update'].every((op) => ops(update).includes(op)), ops(update).join(', '));
 
   // 3. invalid arguments are rejected before any browser work
   const t0 = Date.now();

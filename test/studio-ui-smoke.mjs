@@ -78,6 +78,12 @@ async function exercise(page) {
         Object.assign(state.jobs.find((j) => j.id === params.id), { status: 'running', stage: 'drawing', open: undefined, error: undefined });
         return null;
       }
+      if (op === 'resume_flow') {
+        const flow = state.channels.find((c) => c.id === 'flow');
+        assert.equal(params.pausedAt, flow.pausedAt);
+        delete flow.pausedAt;
+        return null;
+      }
       if (op === 'update' || op === 'open') return null;
       if (op === 'save_settings') {
         const { enabled = {}, enabledForVideo = {}, imageModels = {}, ...rest } = params;
@@ -725,8 +731,12 @@ async function exercise(page) {
   await flowRow.getByText(/视频积分支出已关闭/).waitFor();
   state.flow = { most: 30, left: 1050, folder: 'My Videos' };
   delete state.channels[2].videoCooldown;
+  const pausedAt = new Date().toISOString();
+  state.channels[2].pausedAt = pausedAt;
+  state.imageChannel = 'flow';
   await settings({});
   await flowRow.getByText(/视频每段上限 30 积分/).waitFor();
+  await flowRow.getByText('已暂停提交', { exact: true }).waitFor();
   assert.equal(await flowRow.getByText(/冷却剩余/).count(), 0);
   for (const width of [400, 700, 1280]) {
     await page.setViewportSize({ width, height: 1100 });
@@ -740,6 +750,24 @@ async function exercise(page) {
   }
   await page.setViewportSize({ width: 1280, height: 840 });
   await page.emulateMedia({ colorScheme: 'light' });
+  await button('图片工作台').click();
+  await provider.selectOption('auto');
+  assert.ok(await button('Flow 已暂停提交').isDisabled());
+  await provider.selectOption('chatgpt');
+  assert.equal(await button('Flow 已暂停提交').count(), 0);
+  await button('视频工作台').click();
+  await provider.selectOption('flow');
+  assert.ok(await button('Flow 已暂停提交').isDisabled());
+  await button('管理渠道').click();
+  const resume = page.getByRole('dialog', { name: '恢复 Flow 提交？' });
+  await button('恢复提交', flowRow).click();
+  await button('取消', resume).click();
+  assert.equal(state.channels[2].pausedAt, pausedAt);
+  await button('恢复提交', flowRow).click();
+  await button('确认恢复', resume).click();
+  await button('恢复提交', flowRow).waitFor({ state: 'detached' });
+  assert.deepEqual(writes.at(-1), { op: 'resume_flow', params: { pausedAt } });
+  delete state.imageChannel;
   await button('视频工作台').click();
   await provider.selectOption('auto');
   // The form still holds a clip, which Flow does not take.
@@ -815,12 +843,33 @@ async function exercise(page) {
   assert.equal(await page.locator('#wib-mode').inputValue(), 'nano-banana-2.1');
   assert.equal(await page.locator('#wib-reasoning').count(), 0);
   await page.locator('#wib-mode').selectOption('nano-banana-2-lite');
+  await button('4 张').click();
   await button('开始生成').click();
   assert.equal(writes.at(-1).params.model, 'nano-banana-2-lite');
   assert.equal(writes.at(-1).params.mode, undefined);
   assert.equal(writes.at(-1).params.paid, undefined);
 
-  await button('设置').click();
+  // A refusal or a task stopped locally must never offer a one-click retry.
+  state.channels[2].pausedAt = new Date().toISOString();
+  await button('取消第 4 张').waitFor();
+  for (const [i, job] of state.jobs.slice(0, 4).reverse().entries()) {
+    job.status = 'failed';
+    job.error = { code: i ? 'FLOW_PAUSED' : 'RECAPTCHA_UNUSUAL_ACTIVITY', reason: i ? '本机已拦下这个任务。' : 'Flow 报告了异常活动。', recovery: ['请手动确认网页已恢复正常。'] };
+  }
+  state.rev = String(+state.rev + 1);
+  await button('第 1 张，异常活动，查看详情').waitFor();
+  assert.equal(await canvas.getByRole('button', { name: /未提交，查看详情/ }).count(), 3);
+  await button('第 1 张，异常活动，查看详情').click();
+  await button('查看渠道', canvas).waitFor();
+  assert.equal(await button('再试一次', canvas).count(), 0);
+  assert.equal(await button('修改后再试', canvas).count(), 0);
+  assert.ok(await button('Flow 已暂停提交').isDisabled());
+  await button('返回本批图片').click();
+  await button('第 2 张，未提交，查看详情').click();
+  await canvas.getByText('本机已拦下这个任务。').waitFor();
+  assert.equal(await button('再试一次', canvas).count(), 0);
+  await button('查看渠道', canvas).click();
+  await button('恢复提交', flowRow).waitFor();
   // Extra sites need only one row each and the rest of settings stays reachable.
   for (let i = 0; i < 8; i++) state.channels.push({ id: 'extra' + i, label: '示例 ' + i, on: { image: true }, login: 'logged_in' });
   await settings({});

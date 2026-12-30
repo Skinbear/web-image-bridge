@@ -315,7 +315,7 @@ describe('Flow', () => {
   });
 
   it('is never replaced after a failure that another channel would only hide', async () => {
-    for (const code of ['CREDIT_CAP_EXCEEDED', 'INSUFFICIENT_CREDITS', 'RECAPTCHA_UNUSUAL_ACTIVITY', 'SELECTOR_DRIFT', 'AGENT_UI_UNSUPPORTED', 'FEATURE_UNAVAILABLE', 'REFUSED', 'TIMEOUT'] as const) {
+    for (const code of ['CREDIT_CAP_EXCEEDED', 'INSUFFICIENT_CREDITS', 'RECAPTCHA_UNUSUAL_ACTIVITY', 'FLOW_PAUSED', 'SELECTOR_DRIFT', 'AGENT_UI_UNSUPPORTED', 'FEATURE_UNAVAILABLE', 'REFUSED', 'TIMEOUT'] as const) {
       for (const kind of ['image', 'video'] as const) {
         const t = setup({ flow: { code, charged: 'no' }, chatgpt: 'ok', muse: 'ok', gemini: 'ok' }, {}, { ...ALL, DEFAULT_PROVIDER_ORDER: 'flow' });
         const e = await t.goFail({ kind });
@@ -341,6 +341,17 @@ describe('Flow', () => {
     const text = formatErrorReport(describeError(e));
     assert.match(text, /^\[QUOTA_EXCEEDED\][\s\S]*积分：没有扣除[\s\S]*Flow：额度已耗尽[\s\S]*Muse：额度已耗尽/);
     assert.doesNotMatch(text, /生图/);
+  });
+
+  it('an earlier login failure never adds retry instructions after Flow stops the route', async () => {
+    for (const code of ['RECAPTCHA_UNUSUAL_ACTIVITY', 'FLOW_PAUSED'] as const) {
+      const t = setup({ chatgpt: 'AUTH_REQUIRED', flow: code, gemini: 'ok' }, {}, { ...ALL, DEFAULT_PROVIDER_ORDER: 'chatgpt,flow,gemini' });
+      const report = describeError(await t.goFail());
+      assert.deepEqual(t.calls, ['chatgpt', 'flow']);
+      assert.equal(report.code, code);
+      assert.match(report.recovery.join(' '), /恢复提交.*flow-resume/);
+      assert.doesNotMatch(report.recovery.join(' '), /login -P|重新生图|再试/);
+    }
   });
 
   it('a named channel, and a user who wants no switching, get nobody else for a video', async () => {

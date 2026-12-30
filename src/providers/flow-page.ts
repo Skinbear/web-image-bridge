@@ -12,6 +12,7 @@ import { detectImageExt } from '../utils/image.js';
 import { InvalidInputError } from '../utils/input.js';
 import type { Logger } from '../utils/logger.js';
 import type { FlowControl, ProviderConfig, Workbench } from './config.js';
+import { flowPause } from './flow-pause.js';
 import { anyVisible, firstVisible, jitter, sleep } from './locators.js';
 import { PROVIDER_ERROR_CODES, ProviderError, type MediaKind, type ProviderErrorCode } from './types.js';
 
@@ -160,6 +161,7 @@ export class FlowPage {
 
   private async dialogProblem(): Promise<ProviderError | undefined> {
     const dialog = await this.dialog();
+    if (dialog && codeOf(dialog.text, this.flow) === 'RECAPTCHA_UNUSUAL_ACTIVITY') return trouble('RECAPTCHA_UNUSUAL_ACTIVITY', 'unusual activity', dialog.text);
     return dialog && trouble('PROMPT_NOT_FOUND', `"${dialog.name}" is open in front of the page`, dialog.text);
   }
 
@@ -427,7 +429,7 @@ export class FlowPage {
   }
 
   /** Hands over a picture. `frame`: 0 for the first, 1 for the last one. The site keeps it among the files of the project. */
-  async attach(file: string, frame?: 0 | 1): Promise<void> {
+  async attach(file: string, frame: 0 | 1 | undefined, requestedAt: number): Promise<void> {
     const { buffer, ext, mimeType } = await readPicture(file);
     // By this name it is found again in the list, and nobody learns what the file is called here.
     const name = `wib-${randomBytes(5).toString('hex')}`;
@@ -442,6 +444,7 @@ export class FlowPage {
     await this.press(upload, 'the button that uploads a file');
     const dialog = await chooser;
     if (!dialog) throw trouble('UPLOAD_FAILED', 'no file dialog opened');
+    flowPause.check(requestedAt);
     await dialog.setFiles({ name: `${name}.${ext}`, mimeType, buffer });
 
     const started = Date.now();
@@ -452,7 +455,10 @@ export class FlowPage {
       const chips = await this.all('chip');
       if (await chips.count() > before && !await this.find('chipBusy', 0, chips.nth(before))) break;
       const complaint = await this.complaint(old);
-      if (complaint) throw trouble('UPLOAD_FAILED', `the site did not take the file: ${complaint}`, complaint);
+      if (complaint) {
+        const unusual = codeOf(complaint, this.flow) === 'RECAPTCHA_UNUSUAL_ACTIVITY';
+        throw trouble(unusual ? 'RECAPTCHA_UNUSUAL_ACTIVITY' : 'UPLOAD_FAILED', `the site did not take the file: ${complaint}`, complaint);
+      }
       if (Date.now() - started > this.cfg.timeouts.uploadMs) throw trouble('UPLOAD_FAILED', `the file did not arrive within ${this.cfg.timeouts.uploadMs} ms`);
       const item = (await this.all('asset')).filter({ hasText: name }).first();
       if (await item.isVisible().catch(() => false)) {
@@ -537,7 +543,8 @@ export class FlowPage {
   }
 
   async complaint(old: ReadonlySet<string>): Promise<string | undefined> {
-    return (await this.toasts()).find(({ text, bad }) => bad && !old.has(text))?.text;
+    const fresh = (await this.toasts()).filter(({ text, bad }) => bad && !old.has(text));
+    return (fresh.find(({ text }) => codeOf(text, this.flow) === 'RECAPTCHA_UNUSUAL_ACTIVITY') ?? fresh[0])?.text;
   }
 
   /** What is left on the account, from its panel. Everything else there is left alone. */

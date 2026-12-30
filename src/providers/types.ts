@@ -191,6 +191,8 @@ export interface GenerateVideoResult {
 }
 
 export interface RunHooks {
+  /** When the user requested this work, before any queues or fallback attempts. */
+  requestedAt?: number;
   /** A specific studio selection must succeed before spending image quota. */
   requireSelection?: boolean;
   onProgress?: (message: string) => void;
@@ -221,8 +223,10 @@ export const PROVIDER_ERROR_CODES = [
   /** Costs more than allowed, or the page does not say how much. */
   'CREDIT_CAP_EXCEEDED',
   'INSUFFICIENT_CREDITS',
-  /** Google takes the request for one of a robot. Trying again makes it worse. */
+  /** Flow reported unusual activity. */
   'RECAPTCHA_UNUSUAL_ACTIVITY',
+  /** Stopped locally after an earlier warning. No new request was sent. */
+  'FLOW_PAUSED',
   /** A control that the task needs is not on the page: going on would be guessing. */
   'SELECTOR_DRIFT',
   'AGENT_UI_UNSUPPORTED',

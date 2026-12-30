@@ -8,6 +8,7 @@ import {
 } from './providers/types.js';
 import { selectorsFor } from './providers/config.js';
 import { FlowProvider } from './providers/flow.js';
+import { flowPause } from './providers/flow-pause.js';
 import { checkFlowImage, checkFlowVideo, flowBudget, flowProjectOf, planFlowVideo } from './providers/flow-rules.js';
 import { FlowMemory, type FlowCredits } from './providers/flow-state.js';
 import { createProvider } from './providers/index.js';
@@ -22,7 +23,7 @@ import { liveRunInfo } from './browser/broker.js';
 import { giveFiles } from './browser/cdp.js';
 import { browserIdFor, isConnected, neverSignedIn, OPTIONAL, profileDirFor, setConnection } from './browser/profiles.js';
 import { visibilityForProvider } from './browser/visibility.js';
-import { cliCommand, describeError, RESTART_CLIENT } from './errors.js';
+import { cliCommand, describeError, flowRecovery, RESTART_CLIENT } from './errors.js';
 import { JobManager, type JobTimes, type VideoDriver } from './jobs/manager.js';
 import { errorOf, JobStore, resultOf, type VideoJob } from './jobs/store.js';
 import { recordGenerated } from './studio/library.js';
@@ -375,6 +376,7 @@ export async function generate(
   hooks: RunHooks = {},
   run: RunOptions = {},
 ): Promise<GeneratedResult> {
+  const requestedAt = hooks.requestedAt ?? Date.now();
   const { opts, route, env, saved } = planned(request, input);
   const { kind } = opts;
   const video = kind === 'video';
@@ -386,7 +388,7 @@ export async function generate(
     onProgress: hooks.onProgress,
     run: async (provider) => {
       // It queues by itself, and its default folder is another one.
-      if (video && takesCredits(provider)) return attempt(provider, kind, hooks, run, () => runJob(flowRequest(opts, input.outputDir), hooks, run));
+      if (video && takesCredits(provider)) return attempt(provider, kind, hooks, run, () => runJob(flowRequest(opts, input.outputDir), { ...hooks, requestedAt }, run));
       first ??= provider;
       const model = modelForAttempt(provider, first, input, saved);
       const place = video ? videosOf(provider) : provider;
@@ -399,8 +401,11 @@ export async function generate(
           checkSwitchedOn({ provider, kind });
           const options = { ...fitting, ...model };
           // Leaving withProviderPage closes the page, which ends whatever a cancelled provider still waits for.
-          return attempt(provider, kind, hooks, run, () => withProviderPage(provider, lockKeyFor(place), run, (page, session) =>
-            cancellable(() => createProvider(provider).generate(session.context, page, options, hooks), signal)));
+          return attempt(provider, kind, hooks, run, () => {
+            if (provider === 'flow') flowPause.check(requestedAt);
+            return withProviderPage(provider, lockKeyFor(place), run, (page, session) =>
+              cancellable(() => createProvider(provider).generate(session.context, page, options, { ...hooks, requestedAt }), signal));
+          });
         },
         hooks.onProgress,
         signal,
@@ -423,7 +428,10 @@ export function videoJobs(driver: VideoDriver, run: RunOptions = {}, times?: Job
   return new JobManager({
     store: new JobStore(), driver, times,
     // The user may have switched it off while the job was waiting for another one.
-    allowed: () => checkSwitchedOn({ provider, kind: 'video' }),
+    allowed: (requestedAt) => {
+      checkSwitchedOn({ provider, kind: 'video' });
+      if (provider === 'flow') flowPause.check(requestedAt);
+    },
     withPage: (key, work) => withProviderPage(provider, key, run, work),
   });
 }
@@ -437,7 +445,7 @@ export const closeJobs = async (): Promise<void> => flow?.close();
 /** Until the video is there. The caller hears which job it is, and can come back to it after this process has ended. */
 async function runJob(request: GenerateVideoOptions, hooks: RunHooks, run: RunOptions): Promise<GenerateResult> {
   hooks.signal?.throwIfAborted();
-  const { jobId } = await flowJobs(run).start(request, { onProgress: told(hooks) });
+  const { jobId } = await flowJobs(run).start(request, { onProgress: told(hooks), requestedAt: hooks.requestedAt });
   hooks.onJob?.(jobId);
   return endOfJob(jobId, hooks, run);
 }
@@ -484,7 +492,7 @@ const videosOfJob = ({ savedFiles }: VideoJob) =>
 export async function quoteVideo(request: RouteRequest, input: GenerationInput, hooks: RunHooks = {}, run: RunOptions = {}): Promise<GenerateVideoResult> {
   const { opts, route, env } = planned(request, { ...input, kind: 'video' });
   const [provider] = lineUp(route, new FileQuotaStore().read(), env).candidates;
-  if (takesCredits(provider)) return flowJobs(run).quote(flowRequest(opts, input.outputDir), { signal: hooks.signal, onProgress: told(hooks) });
+  if (takesCredits(provider)) return flowJobs(run).quote(flowRequest(opts, input.outputDir), { ...hooks, onProgress: told(hooks) });
   checkVideo(provider, videoWish(opts));
   return { provider, actualProvider: provider, savedFiles: [], durationMs: 0, estimatedCredits: 0, charged: 'no', notes: `a video of ${PROVIDER_LABEL[provider]} takes no credits` };
 }
@@ -691,13 +699,17 @@ async function scaleImage(page: Page, source: { index?: number; data?: string; m
 }
 
 /** Flow's project, what is left on the account and what may be spent. A sentence: what is wrong with the settings. */
-export type FlowInfo = { project: string | null; credits?: FlowCredits; maxCreditsPerCall: number; allowVideoSpend: boolean } | string;
+export type FlowInfo = { project: string | null; credits?: FlowCredits; maxCreditsPerCall: number; allowVideoSpend: boolean; pausedAt?: string; recovery?: string[] } | string;
 export function flowInfo(): FlowInfo {
   try {
     const { maxCredits, allowVideoSpend } = flowBudget();
     // As they were last seen (FlowProvider.checkLogin).
     const { projectUrl, credits } = new FlowMemory().read();
-    return { project: flowProjectOf() ?? projectUrl ?? null, ...(credits ? { credits } : {}), maxCreditsPerCall: maxCredits, allowVideoSpend };
+    const { pausedAt } = flowPause;
+    return {
+      project: flowProjectOf() ?? projectUrl ?? null, ...(credits ? { credits } : {}), maxCreditsPerCall: maxCredits, allowVideoSpend,
+      ...(pausedAt ? { pausedAt, recovery: flowRecovery() } : {}),
+    };
   } catch (e) {
     return describeError(e).reason;
   }
@@ -770,6 +782,7 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
   else if (enabled.some((p) => fix[p])) pictures += '请在终端运行对应的修复命令，如需登录或验证，请手动完成后关闭窗口。';
   else pictures += '请先登录已启用的生图渠道。';
   if (restart) pictures = `${restart}${parts.join('；')}。`;
+  if (status.flow && flowPause.pausedAt) pictures += 'Flow 因异常活动已暂停提交图片和视频。请先手动确认网页恢复，再到工作室的渠道管理里恢复提交。';
   const summary = videoLogin ? `${pictures}生成视频需要登录 ${namesZh(videoNames, '或')}（只在用户要视频时才需要）：${videoLogin}` : pictures;
   return {
     browser: {

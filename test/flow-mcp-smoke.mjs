@@ -68,6 +68,21 @@ test('Flow through the MCP server', { timeout: 300_000 }, async (t) => {
       assert.equal(site.made.length, before + 1);
     });
 
+    await step(t, 'a Flow rejection stops new MCP images and videos even when login is still good', async () => {
+      const before = site.made.length;
+      site.quirks.answer = { status: 403, reason: 'PUBLIC_ERROR_UNUSUAL_ACTIVITY', toast: '我们发现了一些异常活动。' };
+      const rejected = await picture('one last boat', { provider: 'flow' });
+      assert.match(rejected, /^\[RECAPTCHA_UNUSUAL_ACTIVITY\][\s\S]*恢复提交[\s\S]*flow-resume/);
+      const checked = await call('check_media_auth', { provider: 'flow' });
+      assert.equal(checked.status.flow, 'logged_in');
+      assert.ok(checked.flow.pausedAt);
+      assert.match(checked.summary, /暂停提交/);
+      const next = await picture('a different boat', { provider: 'flow', allow_fallback: true });
+      assert.match(next, /^\[FLOW_PAUSED\].*未提交生成请求/);
+      const blocked = await video('no second request', { provider: 'flow', wait_seconds: 45 });
+      assert.match(blocked, /^\[FLOW_PAUSED\][\s\S]*积分：没有扣除/);
+      assert.equal(site.made.length, before + 1);
+    });
     assert.deepEqual([ai.noise, site.created], [[], 0], 'nothing but answers on stdout');
   } finally {
     await ai.close();

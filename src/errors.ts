@@ -33,6 +33,13 @@ export function cliCommand(args: string): string {
 /** After an update. Claude Desktop goes on running when its window is closed. */
 export const RESTART_CLIENT = '完全退出这个客户端再打开（Claude 要从右下角托盘图标退出，只关窗口不行）';
 
+/** A login check cannot tell whether Google will accept another submission. */
+export const flowRecovery = (): string[] => [
+  '先停用一段时间，检查 VPN、代理和可能修改网页的扩展。请手动打开 Flow，确认网页已恢复正常。',
+  '确认后，在生图工作室的「设置 → 渠道管理 → Flow」点「恢复提交」。只允许新任务，旧任务不会重发。',
+  `也可以由用户在终端运行 ${cliCommand('flow-resume')} 解除本机暂停。`,
+];
+
 const LOGS_DIR = path.join(APP_HOME, 'logs');
 
 const PROVIDER_FIRST = new RegExp(`^(${PROVIDERS.join('|')})\\b`);
@@ -150,7 +157,8 @@ function describeRouteError(e: RouteError): ErrorReport {
     case 'FALLBACK_FAILED': {
       // The last platform failed for a reason of its own: that is the error to act on.
       const last = describeError(e.cause, e.attempts.at(-1)?.provider);
-      return { charged: base.charged, ...last, platforms, recovery: [...last.recovery, ...fixes] };
+      const stopped = last.code === 'RECAPTCHA_UNUSUAL_ACTIVITY' || last.code === 'FLOW_PAUSED';
+      return { charged: base.charged, ...last, platforms, recovery: stopped ? last.recovery : [...last.recovery, ...fixes] };
     }
   }
 }
@@ -318,16 +326,14 @@ export function describeError(e: unknown, providerHint?: string): ErrorReport {
           recovery: ['在网页右上角的头像菜单里查看剩余积分，等积分恢复后再试，或换成更省积分的设置。', ...elsewhere],
         };
       case 'RECAPTCHA_UNUSUAL_ACTIVITY':
+      case 'FLOW_PAUSED':
         return {
           ...base,
           code: e.code,
-          reason: `Google 把 ${who} 上的这次操作当成了异常活动（reCAPTCHA），已经停下。不要重试，连续重试会让限制更久。`,
-          recovery: [
-            `先停用一段时间，再在终端运行 ${login} ，在窗口里手动生成一次，确认网页本身能用。`,
-            `检查代理：登录和生成要走同一个出口，不要来回切换。`,
-            VISIBILITY_TIP(p, again),
-            ...elsewhere,
-          ],
+          reason: e.code === 'FLOW_PAUSED'
+            ? 'Flow 之前报告了异常活动，本机已拦下这个任务，未提交生成请求。不要重试或自动换渠道。'
+            : 'Google Flow 报告了异常活动。本机已暂停提交新的图片和视频任务。不要重试或自动换渠道。',
+          recovery: [...(jobId ? comeBack(jobId, projectUrl) : []), ...flowRecovery()],
         };
       case 'SELECTOR_DRIFT':
         return {

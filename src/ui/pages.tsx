@@ -64,7 +64,7 @@ function ChannelRow({ channel, patch, change }: {
   channel: ChannelView; patch: SettingsPatch; change: (p: SettingsPatch) => void;
 }) {
   const { run, login, state, ask } = useReady();
-  const { id, busy, label, cooldown, videoCooldown } = channel;
+  const { id, busy, label, cooldown, videoCooldown, pausedAt } = channel;
   const { settings } = state;
   const credits = VIDEO_LIMITS[id]?.credits && !channel.needsConnection ? state.flow : undefined;
   const kinds = KINDS.filter((k) => k in channel.on);
@@ -115,10 +115,19 @@ function ChannelRow({ channel, patch, change }: {
         图片不用积分 · {credits.most ? `视频每段上限 ${credits.most} 积分` : '视频积分支出已关闭'}
         {credits.left !== undefined && ` · 上次余额 ${credits.left} 积分`}
       </p>}
+      {pausedAt && <div class="row">
+        <p class="note" data-warn role="status">Flow 报告了异常活动，图片和视频已暂停提交。请先手动打开 Flow，确认网页已恢复正常。</p>
+        <Button disabled={!!busy} onClick={() => void ask({
+          title: '恢复 Flow 提交？',
+          text: '请确认你已手动检查过 Flow 网页。恢复后可以提交新的图片和视频任务，之前停止的任务不会重发。',
+          ok: '确认恢复',
+          work: () => run('resume_flow', { pausedAt }, '已恢复 Flow 提交，旧任务不会重发'),
+        })}>恢复提交</Button>
+      </div>}
       {(cooldown || videoCooldown) && <div class="row">
         {cooldown && <p class="note" data-warn>图片 · {cooldown}</p>}
         {videoCooldown && <p class="note" data-warn>视频 · {videoCooldown}</p>}
-        <Button onClick={() => run('clear_cooldown', { provider: id }, '已解除，下次会先试这个渠道')}>额度已恢复</Button></div>}
+        <Button onClick={() => run('clear_cooldown', { provider: id }, pausedAt ? '已清除额度记录，提交仍暂停' : '已解除，下次会先试这个渠道')}>额度已恢复</Button></div>}
       {channel.problem && <p class="note" role="status" data-bad>{channel.problem}</p>}
     </li>
   );

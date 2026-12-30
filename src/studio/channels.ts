@@ -7,6 +7,7 @@ import { loginLocks, runExclusiveAll } from '../browser/queue.js';
 import { acquireSharedSession, releaseSharedSession } from '../browser/session.js';
 import { describeError } from '../errors.js';
 import { selectorsFor } from '../providers/config.js';
+import { flowPause } from '../providers/flow-pause.js';
 import { FlowMemory } from '../providers/flow-state.js';
 import { DEFAULT_ORDER as ALL, MAKES, providerOrder } from '../providers/router.js';
 import { PROVIDER_LABEL } from '../providers/types.js';
@@ -103,6 +104,7 @@ export class Channels {
       ...this.loginOf(id, seen[id]),
       cooldown: cooldown.image[id],
       videoCooldown: cooldown.video[id],
+      ...(id === 'flow' ? { pausedAt: flowPause.pausedAt } : {}),
       busy: this.busy.get(id),
       problem: this.problemOf(id),
     }));

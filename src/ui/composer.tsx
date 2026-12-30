@@ -108,6 +108,7 @@ export function Composer({ kind }: { kind: Kind }) {
   const withClip = video && references.some((r) => r.kind === 'video');
   const auto = video ? enabled.find((c) => c.id === ((withClip && state.clipChannel) || state.videoChannel)) ?? enabled[0] : only;
   const channel = unavailable ? undefined : draft.provider !== 'auto' ? selected : auto;
+  const paused = (channel ?? (draft.provider === 'auto' && !video ? enabled.find((c) => c.id === state.imageChannel) : undefined))?.pausedAt;
   const showModels = !video && !unavailable && (channel ? hasModelPicker(channel.id) : enabled.some((c) => hasModelPicker(c.id)));
   const mode = showModels && draft.provider !== 'auto' ? draft.mode ?? settings.imageModels?.[draft.provider] : undefined;
   const reasoning = !showModels || draft.provider === 'auto' || draft.provider === 'flow' || automaticModel(draft.provider, mode) ? undefined : draft.reasoning;
@@ -129,6 +130,7 @@ export function Composer({ kind }: { kind: Kind }) {
   const missing = state.update?.step ? '请等待更新完成'
     : !enabled.length ? `请先启用${CHANNELS[kind]}`
     : unavailable ? '请重新选择渠道'
+    : paused ? 'Flow 已暂停提交'
     : channel?.needsConnection ? `请先登录 ${channel.label}`
     : video && limits.credits && !creditInfo?.most ? '视频积分支出已关闭'
     : badRatio ? '请检查画面比例'
@@ -202,6 +204,7 @@ export function Composer({ kind }: { kind: Kind }) {
             <Button icon="settings" onClick={() => app.go('settings')}>去设置</Button>
           </div>
         ) : unavailable ? <p class="note" data-warn role="status">该渠道已停用，请重新选择渠道。</p>
+          : paused ? <p class="note" data-warn role="status">Flow 报告了异常活动，已暂停提交。手动确认网页恢复后，可在「管理渠道」里恢复提交。</p>
           : channel?.login === 'logged_out' && <ChannelLogin channel={channel} />}
         {creditInfo && <p class="note" data-warn role="status">{creditsNote(creditInfo)}</p>}
         {video && !unavailable && draft.provider === 'flow' && <FlowVideoPicker value={videoModel} />}

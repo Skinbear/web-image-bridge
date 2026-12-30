@@ -158,6 +158,8 @@ export interface ChannelView {
   cooldown?: string;
   /** The same for videos. */
   videoCooldown?: string;
+  /** New images and videos are stopped until a user confirms recovery. Independent of login and quota. */
+  pausedAt?: string;
   /** What is going on with this channel right now. */
   busy?: 'checking' | 'login' | 'logout';
   /** The last check or login that did not work out. */
@@ -239,6 +241,8 @@ export interface StudioState {
   /** Results and reference images of `jobs`, by id. */
   images: Record<string, ImageView>;
   channels: ChannelView[];
+  /** First choice for an automatic picture, before per-request constraints. */
+  imageChannel?: Channel;
   /** Makes the videos that name no channel. Services up to 0.10.1 do not say, there it is the first that is on. */
   videoChannel?: Channel;
   /** The same for a video that is made from a clip, which not every channel takes. */
@@ -288,6 +292,8 @@ export interface WriteOps {
   save_settings: [SettingsPatch, StudioSettings];
   /** For pictures and for videos. */
   clear_cooldown: [{ provider: Channel }, null];
+  /** Acknowledge the warning the user saw. No jobs are submitted or replayed. */
+  resume_flow: [{ pausedAt: string }, null];
   /** Opens a visible browser window in which the user signs in. */
   login: [{ provider: Channel }, null];
   /** Signs out on this computer only, in the browser profile of this channel. */
@@ -308,5 +314,5 @@ export type OpName = keyof Ops;
 export const READ_OPS = ['state', 'list_images', 'check_login', 'list_models', 'check_update'] as const satisfies readonly (keyof ReadOps)[];
 export const WRITE_OPS = [
   'generate', 'cancel_job', 'resume_job', 'delete_jobs', 'import_images', 'update_images', 'delete_images', 'scan_folder',
-  'save_prompt', 'delete_prompts', 'save_settings', 'clear_cooldown', 'login', 'logout', 'open', 'update',
+  'save_prompt', 'delete_prompts', 'save_settings', 'clear_cooldown', 'resume_flow', 'login', 'logout', 'open', 'update',
 ] as const satisfies readonly (keyof WriteOps)[];

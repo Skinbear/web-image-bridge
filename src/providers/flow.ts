@@ -16,6 +16,7 @@ import { ImageSaver, validateImage } from '../utils/image.js';
 import { InvalidInputError } from '../utils/input.js';
 import { BaseProvider } from './base.js';
 import { FlowPage, matches, readPicture, trouble, type Setup } from './flow-page.js';
+import { flowPause } from './flow-pause.js';
 import { bestFreeSize, exactSize, FlowResults, type Wish } from './flow-results.js';
 import { checkFlowImage, checkFlowVideo, flowProjectOf, flowProjectUrl, planFlowVideo } from './flow-rules.js';
 import { FlowMemory, type FlowCredits } from './flow-state.js';
@@ -37,7 +38,7 @@ interface Desk {
   ui: FlowPage;
   results: FlowResults;
   /** What has been set up in it, and is sent next. */
-  wish?: Wish;
+  wish?: Wish & { requestedAt: number };
 }
 
 export class FlowProvider extends BaseProvider implements VideoDriver {
@@ -132,7 +133,7 @@ export class FlowProvider extends BaseProvider implements VideoDriver {
   // ----- a request ---------------------------------------------------------------------
 
   /** Everything up to the click. Costs nothing. */
-  private async setUp(page: Page, setup: Setup, prompt: string, files: { path: string; frame?: 0 | 1 }[], projectUrl?: string, onProgress?: Progress): Promise<Prepared> {
+  private async setUp(page: Page, requestedAt: number, setup: Setup, prompt: string, files: { path: string; frame?: 0 | 1 }[], projectUrl?: string, onProgress?: Progress): Promise<Prepared> {
     const desk = this.desk(page);
     const { ui, results } = desk;
     for (const { path } of files) await readPicture(path);
@@ -145,12 +146,12 @@ export class FlowProvider extends BaseProvider implements VideoDriver {
     await ui.removeFiles();
     for (const [i, { path, frame }] of files.entries()) {
       onProgress?.(`Uploading picture ${i + 1} of ${files.length}`);
-      await ui.attach(path, frame);
+      await ui.attach(path, frame, requestedAt);
     }
     await ui.typePrompt(prompt);
     const baselineMediaKeys = await results.baseline();
     const estimatedCredits = await ui.check(setup, model);
-    desk.wish = { kind: setup.kind, prompt, count: setup.count, before: baselineMediaKeys, ids: [] };
+    desk.wish = { requestedAt, kind: setup.kind, prompt, count: setup.count, before: baselineMediaKeys, ids: [] };
     const settings = [model, setup.resolution, setup.ratio, ...(setup.seconds ? [`${setup.seconds} s`] : []), `x${setup.count}`].join(', ');
     onProgress?.(`Ready to send (${settings}): ${estimatedCredits ?? 'unknown'} credits`);
     return { projectUrl: project, estimatedCredits, baselineMediaKeys, notes: settings };
@@ -163,7 +164,9 @@ export class FlowProvider extends BaseProvider implements VideoDriver {
     } catch (caught) {
       let e = caught instanceof Error ? caught : new Error(String(caught));
       if (page.isClosed() || e instanceof CancelledError || e instanceof InvalidInputError) throw e;
-      if (await this.detectCaptcha(page)) {
+      if (e instanceof ProviderError && e.code === 'FLOW_PAUSED') throw Object.assign(e, { kind });
+      // A specific rejection must never become a generic challenge that permits fallback.
+      if (!(e instanceof ProviderError && e.code === 'RECAPTCHA_UNUSUAL_ACTIVITY') && await this.detectCaptcha(page)) {
         const { charged } = e as ProviderError;
         e = Object.assign(new ProviderError('CAPTCHA_REQUIRED', 'flow: the site shows a human-verification page'), charged ? { charged } : {});
       }
@@ -188,13 +191,14 @@ export class FlowProvider extends BaseProvider implements VideoDriver {
       try {
         const setup: Setup = { kind: 'image', models: [model], ratio: aspectRatio, resolution: resolution === '1k' ? '1K' : '2K', count };
         const files = (opts.referenceImages ?? []).map((path) => ({ path }));
-        const { projectUrl, wish } = await withSubmitLock(this.name, async () => {
-          const ready = await this.setUp(page, setup, prompt, files, undefined, progress);
+        const requestedAt = hooks.requestedAt ?? started;
+        const { projectUrl, wish } = await withSubmitLock(this.name, () => flowPause.guard(requestedAt, async () => {
+          const ready = await this.setUp(page, requestedAt, setup, prompt, files, undefined, progress);
           const { estimatedCredits: price } = ready;
           if (price !== 0) throw trouble('CREDIT_CAP_EXCEEDED', `nothing was sent, ${price ? `a picture takes ${price} credits here` : 'the page does not say that a picture is free'}`);
           const wish = this.desk(page).wish!;
           return { ...ready, wish: { ...wish, ids: await results.send(wish) } };
-        }, progress, hooks.signal);
+        }), progress, hooks.signal);
         progress('Prompt submitted, waiting for the picture...');
         const keys = await this.waitForPictures(results, wish, opts.timeoutMs ?? this.cfg.timeouts.generateMs, projectUrl, progress);
         progress(`Got ${keys.length} picture(s), downloading`);
@@ -257,14 +261,14 @@ export class FlowProvider extends BaseProvider implements VideoDriver {
 
   // ----- videos, see VideoDriver -------------------------------------------------------
 
-  prepare(page: Page, request: Readonly<GenerateVideoOptions>, { onProgress }: Pick<RunHooks, 'onProgress' | 'signal'>): Promise<Prepared> {
-    return this.explained(page, 'video', async () => {
+  prepare(page: Page, request: Readonly<GenerateVideoOptions>, { onProgress, requestedAt = Date.now() }: RunHooks): Promise<Prepared> {
+    return this.explained(page, 'video', () => flowPause.guard(requestedAt, async () => {
       checkFlowVideo(request);
       const { files, ...plan } = planFlowVideo(request);
       if (request.resolution === '4k') await this.needUltra(page);
       const { aspectRatio: ratio = '16:9', count = 1, prompt, projectUrl } = request;
-      return this.setUp(page, { kind: 'video', ...plan, ratio, count }, prompt, files, projectUrl, onProgress);
-    });
+      return this.setUp(page, requestedAt, { kind: 'video', ...plan, ratio, count }, prompt, files, projectUrl, onProgress);
+    }));
   }
 
   /** Who cannot have 4K has to hear it before the video is paid for. */
@@ -282,7 +286,7 @@ export class FlowProvider extends BaseProvider implements VideoDriver {
   send(page: Page): Promise<string[]> {
     return this.explained(page, 'video', async () => {
       const { results, wish } = this.desk(page);
-      const ids = await results.send(wish!);
+      const ids = await flowPause.guard(wish!.requestedAt, () => results.send(wish!));
       await this.memory.save({ credits: undefined }); // They are fewer now.
       return ids;
     });
@@ -312,7 +316,7 @@ export class FlowProvider extends BaseProvider implements VideoDriver {
 
   readonly downloads: VideoDriver['downloads'] = [
     (page, key, { options: { resolution = '720p' } }, spend) =>
-      this.desk(page).results.fromMenu(key, (sizes) => exactSize(sizes, resolution, resolution === '4k' ? spend : undefined)),
+      this.desk(page).results.fromMenu(key, (sizes) => exactSize(sizes, resolution, resolution === '4k' && !flowPause.pausedAt ? spend : undefined)),
     (page, key, { options: { resolution = '720p' } }) => this.desk(page).results.fromMenu(key, (sizes) => bestFreeSize(sizes, resolution)),
     async (page, key) => {
       const { results } = this.desk(page);

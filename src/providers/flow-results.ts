@@ -10,6 +10,7 @@ import { armDownload, fetchWhole, type ArmedDownload } from '../browser/download
 import type { Look } from '../jobs/manager.js';
 import type { Held } from './base.js';
 import { codeOf, matches, numberIn, squash, type FlowPage, type Label } from './flow-page.js';
+import { flowPause } from './flow-pause.js';
 import { sleep } from './locators.js';
 import { ProviderError, type Charged, type MediaKind, type ProviderErrorCode } from './types.js';
 
@@ -152,6 +153,8 @@ class NotOffered extends Error {}
 export class FlowResults {
   /** The prompts of finished cards, by their first key. '' when a card shows none. */
   private readonly prompts = new Map<string, string>();
+  /** A failed card can stay visible while another result of the same request is still pending. */
+  private reportedActivity = false;
   /** The page as it was when a download failed. */
   debugDir?: string;
 
@@ -273,17 +276,25 @@ export class FlowResults {
       const { ready, pending, failed } = cardsOf(all, wish, promptOf);
       return ready.length > 0 || pending || failed.length > 0 || all.some(({ keys }) => keys.some((key) => wish.before.includes(key)));
     });
-    for (const card of cardsOf(cards, wish, promptOf).unknown.slice(0, 8)) {
+    // A different job may already be preparing its files. Pause before looking up any other cards' prompts.
+    const initial = cardsOf(cards, wish, promptOf);
+    const failed = this.firstFailure(initial.failed);
+    const problem = failed && this.failure(failed.error);
+    if (problem?.code === 'RECAPTCHA_UNUSUAL_ACTIVITY' && !this.reportedActivity) {
+      this.reportedActivity = true;
+      await flowPause.pause();
+    }
+    for (const card of initial.unknown.slice(0, 8)) {
       if (cardsOf(cards, wish, promptOf).ready.length >= wish.count) break;
       if (promptOf(card) === undefined) await this.readPrompt(card.keys[0]);
     }
-    const { ready, pending, failed: [failed], unknown } = cardsOf(cards, wish, promptOf);
+    const { ready, pending, unknown } = cardsOf(cards, wish, promptOf);
     // Nobody can say what these show. As many as were asked for, and nothing else is there: they are ours.
     const found = ready.length || pending || failed || unknown.length > wish.count ? ready : unknown;
     return {
       ready: found.slice(0, wish.count).map(({ keys }) => keys[0]),
       busy: pending || (!found.length && !failed),
-      ...(failed ? { failed: this.failure(failed.error) } : {}),
+      ...(problem ? { failed: problem } : {}),
     };
   }
 
@@ -329,6 +340,10 @@ export class FlowResults {
 
   // ----- sending -----------------------------------------------------------------------
 
+  private firstFailure(failures: Card[]): Card | undefined {
+    return failures.find((card) => codeOf(card.error, this.ui.flow) === 'RECAPTCHA_UNUSUAL_ACTIVITY') ?? failures[0];
+  }
+
   /** What the site says instead of a result. `charged`: as far as this is known. */
   private failure(text: string, charged?: Charged, otherwise: ProviderErrorCode = 'NO_IMAGES'): ProviderError {
     const { flow } = this.ui;
@@ -343,7 +358,7 @@ export class FlowResults {
    * The one click that sends the request, and what follows it. Returns the ids of the results, as far as the site tells
    * them. An error with `charged: 'no'` is a refusal. After any other one nobody knows whether something is being made.
    */
-  async send(wish: Wish): Promise<string[]> {
+  async send(wish: Wish & { requestedAt: number }): Promise<string[]> {
     const { ui, page } = this;
     const button = await ui.sendButton();
     await this.away();
@@ -368,7 +383,7 @@ export class FlowResults {
       const status = response.status();
       const problem = /PUBLIC_ERROR_[A-Z_]+/.exec(text)?.[0] ?? (status === 429 ? 'REQUESTS_THROTTLED (HTTP 429)' : status >= 400 ? `HTTP ${status}` : '');
       if (problem) {
-        answer.problem ||= problem;
+        if (!answer.problem || codeOf(problem, ui.flow) === 'RECAPTCHA_UNUSUAL_ACTIVITY') answer.problem = problem;
         // A gateway that has lost patience does not know what happens behind it.
         answer.certain ||= status < 500;
       } else {
@@ -385,24 +400,34 @@ export class FlowResults {
     try {
       const { stableMs, submitMs } = ui.cfg.timeouts;
       const started = Date.now();
+      // A previously accepted picture or video may have failed while this form was being prepared.
+      flowPause.check(wish.requestedAt);
       await button.click({ timeout: 10_000 });
       let pendingSince = 0;
       let drawn = false;
       for (;; await sleep(250)) {
         const now = Date.now();
         // The page draws the cards before it has an answer.
-        const { pending, failed: [failed] } = cardsOf(await this.cards(), wish);
+        const [cards, complaint, dialog] = await Promise.all([this.cards(), ui.complaint(old), ui.dialog()]);
+        const { pending, failed: failures } = cardsOf(cards, wish);
+        const failed = this.firstFailure(failures);
         pendingSince = pending ? pendingSince || now : 0;
         drawn ||= pending;
         const settled = answer.at > 0 && now - answer.at >= stableMs && ![...requests.values()].includes(false);
         const taken = settled && (answer.ids.size > 0 || (drawn && !answer.problem));
+        // The page can leave a placeholder up while the only warning is a brief message.
+        const warning = [failed?.error, complaint, dialog?.text].find((text) => text && codeOf(text, ui.flow) === 'RECAPTCHA_UNUSUAL_ACTIVITY');
+        if (warning) throw this.failure(warning, refused() ? 'no' : undefined);
+        // A generic message or a pending placeholder must not hide the explicit rejection of our POST.
+        if (answer.problem && codeOf(answer.problem, ui.flow) === 'RECAPTCHA_UNUSUAL_ACTIVITY') {
+          if (!settled && now - started < submitMs) continue;
+          throw this.failure(answer.problem, settled && refused() ? 'no' : undefined);
+        }
         if (pending) {
           if (taken || now - pendingSince >= PENDING_MS) break;
           continue;
         }
         if (failed) throw this.failure(failed.error, refused() ? 'no' : undefined);
-        const complaint = await ui.complaint(old);
-        const dialog = await ui.dialog();
         const said = dialog ? `${dialog.name}: ${dialog.text}` : complaint;
         // The request never began, unless it broke a rule while it was being worked on.
         const known = codeOf(said ?? answer.problem, ui.flow);

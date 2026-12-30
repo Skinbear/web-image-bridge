@@ -14,6 +14,7 @@ test('the studio with Google Flow', { timeout: 300_000 }, async (t) => {
   const { callStudio, ensureStudio, stopStudio } = await import('../dist/studio/client.js');
   const { openSession, resolveBrowser } = await import('../dist/browser/session.js');
   const { runExclusive } = await import('../dist/browser/queue.js');
+  const { flowPause } = await import('../dist/providers/flow-pause.js');
   const { stopSharedBrowser } = await import('../dist/browser/broker.js');
 
   const state = () => callStudio('state', { muse: true, flow: true });
@@ -60,6 +61,29 @@ test('the studio with Google Flow', { timeout: 300_000 }, async (t) => {
       await callStudio('generate', { kind: 'video', provider: 'auto', prompt: 'an old page' });
       const [job] = await jobs('old page', ended);
       assert.deepEqual([job.request.provider, job.error?.code, site.made.length], ['gemini', 'AUTH_REQUIRED', before]);
+    });
+
+    await step(t, 'one rejected submission stops the entire Flow batch before the next upload, across restarts', async () => {
+      const before = site.made.length;
+      const uploads = site.uploads.length;
+      const ref = (await state()).jobs.find((j) => j.images.length).images[0];
+      site.quirks.answer = { status: 403, reason: 'PUBLIC_ERROR_UNUSUAL_ACTIVITY', toast: '我们发现了一些异常活动。' };
+      await callStudio('generate', { provider: 'flow', prompt: 'the remaining boats', count: 4, references: [ref] });
+      const stopped = await jobs('stopped', ended, 4);
+      assert.deepEqual(stopped.map((j) => j.error?.code).sort(), ['FLOW_PAUSED', 'FLOW_PAUSED', 'FLOW_PAUSED', 'RECAPTCHA_UNUSUAL_ACTIVITY']);
+      assert.deepEqual([site.made.length, site.uploads.length], [before + 1, uploads + 1]);
+      const { pausedAt } = flowPause;
+      assert.ok(pausedAt);
+      await startAgain();
+      const paused = async () => (await state()).channels.find((c) => c.id === 'flow').pausedAt;
+      assert.equal(await paused(), pausedAt);
+      await callStudio('clear_cooldown', { provider: 'flow' });
+      assert.equal(await paused(), pausedAt);
+      await assert.rejects(callStudio('resume_flow', { pausedAt: new Date(0).toISOString() }));
+      assert.equal(await paused(), pausedAt);
+      await callStudio('resume_flow', { pausedAt });
+      assert.equal(await paused(), undefined);
+      assert.deepEqual([site.made.length, site.uploads.length], [before + 1, uploads + 1], 'nothing is replayed');
     });
 
     const target = resolveBrowser();

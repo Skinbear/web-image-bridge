@@ -230,7 +230,9 @@ function Generation({ kind, jobs, thirds }: { kind: Kind; jobs: Job[]; thirds: b
         const label = `第 ${i + 1} ${UNIT[kind]}`;
         const image = state.images[job.images[0]];
         const failed = job.status === 'failed';
-        const reason = failed ? '生成失败' : job.status === 'canceled' ? '已取消' : job.images.length ? `${NOUN[kind]}已移除` : '已保存，未收录';
+        const reason = failed
+          ? job.error?.code === 'FLOW_PAUSED' ? '未提交' : job.error?.code === 'RECAPTCHA_UNUSUAL_ACTIVITY' ? '异常活动' : '生成失败'
+          : job.status === 'canceled' ? '已取消' : job.images.length ? `${NOUN[kind]}已移除` : '已保存，未收录';
         return (
           <div class="generation-tile" key={job.id} style={{ ...size, '--delay': `${-i * 1.3}s` }}>
             {isActive(job) ? <>
@@ -261,9 +263,10 @@ function Failure({ kind, job }: { kind: Kind; job: Job }) {
   const { error } = job;
   const { provider = 'auto' } = job.request;
   const enabled = app.state.channels.some((c) => c.on[kind] && (provider === 'auto' || c.id === provider));
+  const stopped = error?.code === 'RECAPTCHA_UNUSUAL_ACTIVITY' || error?.code === 'FLOW_PAUSED';
   /** Those that were tried. Nobody is told to sign in to a channel that had no part in it. */
   const asked = (c: ChannelView) => (error?.platforms ? error.platforms.some((p) => p.startsWith(c.label)) : c.id === (job.provider ?? provider));
-  const signIn = /AUTH|CAPTCHA|UNAVAILABLE/.test(error?.code ?? '') ? app.state.channels.filter((c) => asked(c) && ['logged_out', 'captcha_required'].includes(c.login)) : [];
+  const signIn = !stopped && /AUTH|CAPTCHA|UNAVAILABLE/.test(error?.code ?? '') ? app.state.channels.filter((c) => asked(c) && ['logged_out', 'captcha_required'].includes(c.login)) : [];
   return (
     <div class="card job" data-bad={job.status === 'failed' || undefined}>
       <h2>{job.status === 'canceled' ? '任务已取消' : `没有生成${NOUN[kind]}`}</h2>
@@ -276,8 +279,9 @@ function Failure({ kind, job }: { kind: Kind; job: Job }) {
       <div class="row">
         {signIn.map((c) => <Button key={c.id} icon="login" look="primary" disabled={!!c.busy} busy={c.busy === 'login'} onClick={() => app.login(c.id)}>{c.login === 'captcha_required' ? `去 ${c.label} 完成验证` : `登录 ${c.label}`}</Button>)}
         {job.open ? <Button icon="download" look={signIn.length ? undefined : 'primary'} onClick={() => app.run('resume_job', { id: job.id })}>取回视频</Button>
-          : enabled && <Button icon="again" onClick={() => app.generate(job.request)}>再试一次</Button>}
-        <Button icon="edit" onClick={() => app.reuse(job.request)}>修改后再试</Button>
+          : !stopped && enabled && <Button icon="again" onClick={() => app.generate(job.request)}>再试一次</Button>}
+        {stopped && <Button icon="settings" onClick={() => app.go('settings')}>查看渠道</Button>}
+        <Button icon="edit" onClick={() => app.reuse(job.request)}>{stopped ? '填回工作台' : '修改后再试'}</Button>
       </div>
     </div>
   );

@@ -236,7 +236,7 @@ function app() {
       const [file] = input.files;
       const upload = async () => {
         const answer = await post(`/upload?name=${encodeURIComponent(file.name)}`, file);
-        if (!answer.ok) return toast('上传失败：不支持此图片', 'error');
+        if (!answer.ok) return toast(state.quirks.uploadError ?? '上传失败：不支持此图片', 'error');
         library.unshift({ name: file.name, id: await answer.text() });
         list();
       };
@@ -298,7 +298,7 @@ function app() {
     const answer = await post('/make', new URLSearchParams({ 'f.req': JSON.stringify([[['MakeMedia', JSON.stringify([wish])]]]), at: 'token' }).toString());
     const words = await answer.text();
     if (answer.ok) await refresh();
-    local = local.filter((card) => !mine.includes(card));
+    if (!state.quirks.stalePending) local = local.filter((card) => !mine.includes(card));
     drawCards();
     if (!answer.ok && !state.quirks.silent) toast(state.quirks.answer?.toast ?? '出了点问题，请稍后重试', 'error');
     return words;

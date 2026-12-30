@@ -12,6 +12,7 @@
  *           [--mode t2v|frames|ingredients] [--first-frame a.png] [--last-frame b.png] [--ref-image c.png] [--count N] [--no-wait] ...
  *   video-status [--job ID] [--no-wait]    fetch a video of Flow that has been sent
  *   video-cancel --job ID
+ *   flow-resume                  allow new Flow submissions after a manual check
  *   config  [--provider auto|chatgpt|gemini|flow|muse] [--video-provider auto|flow|muse|gemini] [--polish on|off]   show / change saved settings
  *   studio                       open the studio page (library, workbenches, settings) in the browser
  *   inspect --provider chatgpt|gemini|muse [--video] [--url URL]
@@ -29,6 +30,7 @@ import { heldLocks, lockKeyFor, previewsOf, runExclusive, videosOf } from './bro
 import { anyVisible, simplifiedDom } from './providers/base.js';
 import { configFor, selectorGroups, selectorsFor, type ProviderConfig } from './providers/config.js';
 import { assertOfficialFlowUrl, flowProjectOf } from './providers/flow-rules.js';
+import { flowPause } from './providers/flow-pause.js';
 import { FlowMemory } from './providers/flow-state.js';
 import { survey } from './providers/survey.js';
 import {
@@ -51,6 +53,7 @@ const HELP = `web-image-bridge — make images with ChatGPT / Gemini / Flow / Mu
 Usage:
   web-image-bridge login   [${ANY}|all]   Open a visible browser to sign in; close the window when done (all: one after another)
   web-image-bridge status  [--check] [-P ${ANY}|all]   Show browser/profile info; --check probes the selected platforms
+  web-image-bridge flow-resume   After checking Flow manually, allow future submissions. Never replays queued tasks
   web-image-bridge gen     -p "prompt" [options]                Make an image
       -P, --provider NAME    ${PROVIDER_CHOICES.join('|')} (auto uses saved order, ChatGPT first by default; switches to another
                              platform when one is signed out, out of quota or asks for verification. Flow and Muse take
@@ -491,6 +494,9 @@ async function main(): Promise<void> {
       return cmdLogin(rest);
     case 'status':
       return cmdStatus(rest);
+    case 'flow-resume':
+      parseArgs({ args: rest, options: {} });
+      return out(await flowPause.resume() ? '已允许提交新的 Flow 任务。旧任务不会重发。' : 'Flow 当前没有暂停提交。');
     case 'gen':
     case 'generate':
       return cmdGen(rest, 'image');

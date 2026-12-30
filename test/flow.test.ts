@@ -9,6 +9,7 @@ import { idleTimeoutMs } from '../src/browser/broker.js';
 import { visibilityForProvider } from '../src/browser/visibility.js';
 import { describeError, formatErrorReport } from '../src/errors.js';
 import { selectorGroups, selectorsFor } from '../src/providers/config.js';
+import { FlowPause } from '../src/providers/flow-pause.js';
 import {
   assertOfficialFlowUrl, checkFlowImage, checkFlowVideo, checkPrice, flowBudget, flowPageOf, flowProjectOf, flowProjectUrl, planFlowVideo, priceProblem,
 } from '../src/providers/flow-rules.js';
@@ -227,7 +228,7 @@ test('every way in which Flow can fail says what to do and what it has cost', ()
   const report = (code: ProviderErrorCode, about: Partial<ProviderError> = {}) =>
     formatErrorReport(describeError(Object.assign(new ProviderError(code, `flow: ${code}`), { charged: 'no', ...about })));
   const codes = [
-    'CREDIT_CAP_EXCEEDED', 'INSUFFICIENT_CREDITS', 'RECAPTCHA_UNUSUAL_ACTIVITY', 'SELECTOR_DRIFT', 'AGENT_UI_UNSUPPORTED', 'PEAK_HOURS_RESTRICTED', 'REGION_UNSUPPORTED', 'FEATURE_UNAVAILABLE',
+    'CREDIT_CAP_EXCEEDED', 'INSUFFICIENT_CREDITS', 'RECAPTCHA_UNUSUAL_ACTIVITY', 'FLOW_PAUSED', 'SELECTOR_DRIFT', 'AGENT_UI_UNSUPPORTED', 'PEAK_HOURS_RESTRICTED', 'REGION_UNSUPPORTED', 'FEATURE_UNAVAILABLE',
   ] as const;
   const reasons = codes.map((code) => {
     for (const kind of ['image', 'video'] as const) assert.match(report(code, { kind }), new RegExp(`^\\[${code}\\] .*[\\u4e00-\\u9fff].*\\n积分：没有扣除。\\n恢复方法：\\n  1\\. `));
@@ -235,7 +236,12 @@ test('every way in which Flow can fail says what to do and what it has cost', ()
   });
   assert.equal(new Set(reasons).size, codes.length);
   for (const code of ['CREDIT_CAP_EXCEEDED', 'INSUFFICIENT_CREDITS', 'RECAPTCHA_UNUSUAL_ACTIVITY', 'SELECTOR_DRIFT'] as const) assert.match(report(code), /不要重试/, code);
-  assert.match(report('RECAPTCHA_UNUSUAL_ACTIVITY'), /同一个出口[\s\S]*FLOW_VISIBILITY=offscreen/);
+  for (const code of ['RECAPTCHA_UNUSUAL_ACTIVITY', 'FLOW_PAUSED'] as const) {
+    const message = report(code, { kind: 'video' });
+    assert.match(message, /不要重试[\s\S]*手动[\s\S]*恢复提交[\s\S]*旧任务不会重发[\s\S]*flow-resume/);
+    assert.doesNotMatch(message, /VISIBILITY|重新生成|也可以指定用/);
+  }
+  assert.match(report('FLOW_PAUSED'), /未提交生成请求/);
   assert.match(report('SELECTOR_DRIFT', { kind: 'video' }), /inspect -P flow --url "项目地址"/);
   assert.match(report('TIMEOUT', { kind: 'video', charged: 'maybe' }), /积分：可能已经扣除，不要重新提交/);
   assert.match(report('DOWNLOAD_FAILED', { kind: 'video', charged: 'yes' }), /积分：已经扣除，不要重新提交/);
@@ -358,6 +364,27 @@ test('the command line refuses what Flow cannot do before it starts a browser', 
   assert.match(info.fix, /login -P flow$/);
   assert.match(none.out, /^No video/);
   for (const name of ['profiles', 'jobs']) assert.equal(fs.existsSync(path.join(dir, '.web-image-bridge', name)), false, 'no browser was started, and no video');
+});
+
+test('CLI status, generation and price quotes share the Flow pause without opening a browser', { timeout: 60_000 }, async () => {
+  const pause = new FlowPause(path.join(dir, '.web-image-bridge', 'flow-pause.json'));
+  await pause.pause();
+  const [status, picture, quote, bad] = await Promise.all([
+    cli('status', '--json'), cli('gen', '-P', 'flow', '-p', 'x'), cli(...video('--dry-run')), cli('flow-resume', '--oops'),
+  ]);
+  const { flow } = JSON.parse(status.out);
+  assert.equal(flow.pausedAt, pause.pausedAt);
+  assert.match(flow.recovery.join(' '), /flow-resume/);
+  assert.equal(bad.code, 2);
+  for (const result of [picture, quote]) {
+    assert.equal(result.code, 1);
+    assert.match(result.err, /\[FLOW_PAUSED\].*未提交生成请求[\s\S]*积分：没有扣除/);
+    assert.doesNotMatch(result.err, /AUTH_REQUIRED|切换到/);
+  }
+  assert.equal(fs.existsSync(path.join(dir, '.web-image-bridge', 'profiles')), false);
+  assert.match((await cli('flow-resume')).out, /旧任务不会重发/);
+  assert.equal(pause.pausedAt, undefined);
+  assert.match((await cli('flow-resume')).out, /没有暂停/);
 });
 
 test('what the command line says about a video that was sent before', { timeout: 60_000 }, async () => {

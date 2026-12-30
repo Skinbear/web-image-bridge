@@ -15,6 +15,7 @@ const RULES = { title: '生成失败', text: '此提示可能违反了我们的�
 test('what goes wrong with Flow', { timeout: 300_000 }, async (t) => {
   const { site, outputDir, step, close } = await bench('refusal');
   const { FlowProvider } = await import('../dist/providers/flow.js');
+  const { flowPause } = await import('../dist/providers/flow-pause.js');
   const { generate, videoJobs, videoRequest } = await import('../dist/runner.js');
   const { describeError, formatErrorReport } = await import('../dist/errors.js');
   const { errorOf } = await import('../dist/jobs/store.js');
@@ -39,9 +40,30 @@ test('what goes wrong with Flow', { timeout: 300_000 }, async (t) => {
 
   try {
     site.addProject('web-image-bridge');
+    await step(t, 'a late warning from another task stops the current form before upload or click', async () => {
+      for (const [stage, files] of [['Uploading picture', [ref]], ['Ready to send', []]]) {
+        const before = [site.made.length, site.uploads.length];
+        let warning;
+        await assert.rejects(generate({ provider: 'flow', allowFallback: true }, {
+          prompt: 'a boat that must not be sent', outputDir, referenceImages: files,
+        }, {
+          onProgress(message) {
+            if (message.startsWith(stage)) warning = flowPause.pause();
+          },
+        }), { code: 'FLOW_PAUSED', charged: 'no' });
+        await warning;
+        assert.ok(warning);
+        assert.deepEqual([site.made.length, site.uploads.length], before);
+        await flowPause.resume();
+      }
+    });
     for (const [name, make, about, expected, sent] of [
       ['Google takes it for a robot', picture, { quirks: { answer: ROBOT } }, 'RECAPTCHA_UNUSUAL_ACTIVITY no', 1],
       ['the same, and the page says nothing', picture, { quirks: { silent: true, answer: ROBOT } }, 'RECAPTCHA_UNUSUAL_ACTIVITY no', 1],
+      ['the network warns but the page has a generic toast', picture, { quirks: { answer: { ...ROBOT, toast: '出了点问题' } } }, 'RECAPTCHA_UNUSUAL_ACTIVITY no', 1],
+      ['only the toast warns while the card still says pending', picture, { quirks: { stalePending: true, answer: { status: 403, toast: ROBOT.toast } }, options: { timeoutMs: 1500 } }, 'RECAPTCHA_UNUSUAL_ACTIVITY no', 1],
+      ['an upload is blocked before the prompt is sent', picture, { quirks: { refuseUpload: true, uploadError: ROBOT.toast }, options: { referenceImages: [ref] } }, 'RECAPTCHA_UNUSUAL_ACTIVITY no', 0],
+      ['a rejection on the result card after acceptance', picture, { renderMs: 2500, quirks: { answer: { ...RULES, text: '我们发现了一些异常活动。' } } }, 'RECAPTCHA_UNUSUAL_ACTIVITY no', 1],
       ['too many today', picture, { quirks: { answer: { status: 429, toast: '您已达到用量限额' } } }, 'QUOTA_EXCEEDED no', 1],
       ['against the rules, said on the card', picture, { quirks: { answer: RULES } }, 'REFUSED no', 1],
       ['it fails without a reason', picture, { quirks: { answer: { ...RULES, text: '出了点问题。' } } }, 'NO_IMAGES no', 1],
@@ -78,6 +100,17 @@ test('what goes wrong with Flow', { timeout: 300_000 }, async (t) => {
         assert.match(report, { no: /积分：没有扣除/, yes: /积分：.*已经扣除/, maybe: /积分：可能已经扣除，不要重新提交/ }[e.charged], report);
         if (rest.quirks?.stubborn) assert.match(e.reply, /请先确认新的条款/);
         if (rest.quirks?.drop) assert.match(report, /网络连接失败（ERR_/);
+        if (code === 'RECAPTCHA_UNUSUAL_ACTIVITY') {
+          const { pausedAt } = flowPause;
+          assert.ok(pausedAt);
+          const uploads = site.uploads.length;
+          const blocked = await picture({ referenceImages: [ref] });
+          const stopped = await video({ firstFrame: ref });
+          assert.equal(blocked.facts, 'FLOW_PAUSED no');
+          assert.equal(stopped.facts, 'FLOW_PAUSED no');
+          assert.deepEqual([site.made.length, site.uploads.length, flowPause.pausedAt], [before + sent, uploads, pausedAt]);
+          await flowPause.resume(pausedAt);
+        } else assert.equal(flowPause.pausedAt, undefined);
       });
     }
     assert.deepEqual([site.files, site.created], [[], 0]);

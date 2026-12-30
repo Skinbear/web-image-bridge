@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { afterCancel, describeError } from '../errors.js';
 import { resolveBrowser } from '../browser/session.js';
 import { heldLocks, serialMode } from '../browser/queue.js';
+import { flowPause } from '../providers/flow-pause.js';
 import { checkFlowImage, checkFlowVideo } from '../providers/flow-rules.js';
 import { FileQuotaStore, quotaKey, QUOTA_STATE_FILE } from '../providers/quota-state.js';
 import { DEFAULT_ORDER, MAKES, PROVIDER_CHOICES, takesCredits, videoChoices } from '../providers/router.js';
@@ -104,6 +105,7 @@ const PARAMS: { [K in OpName]: z.ZodType<Ops[K][0]> } = {
     enabledForVideo: z.partialRecord(videoChannel, z.boolean()).optional(),
   }),
   clear_cooldown: z.object({ provider: channel }),
+  resume_flow: z.object({ pausedAt: z.union([z.iso.datetime(), z.literal('unknown')]) }),
   login: z.object({ provider: channel }),
   logout: z.object({ provider: channel }),
   open: z.object({ target: z.enum(['image', 'player', 'folder', 'studio']), id: id.optional(), videosOf: videoChannel.optional() }),
@@ -149,7 +151,7 @@ export class Studio {
     const onAttempt: RunHooks['onAttempt'] = (channel, error) => this.attempted(channel, error);
     this.jobs = new JobQueue({
       file: path.join(dir, 'jobs.json'),
-      generate: (route, { id: idempotencyKey, batchId, request }, hooks) => {
+      generate: (route, { id: idempotencyKey, batchId, request, createdAt }, hooks) => {
         const references = this.references(request).map((i) => i.path);
         const { kind, prompt, aspectRatio, durationSec, mode, reasoning } = request;
         const input = {
@@ -158,7 +160,7 @@ export class Studio {
           ...(kind === 'video' ? { flowVideo: { model: flowVideoModel(request.model), ...(batchId ? { idempotencyKey } : {}) } }
             : { model: flowImageModel(request.model) }),
         };
-        return generate(route, input, { ...hooks, requireSelection: true, onAttempt }, { shared: true, parallel: batchId });
+        return generate(route, input, { ...hooks, requestedAt: createdAt, requireSelection: true, onAttempt }, { shared: true, parallel: batchId });
       },
       fetch: (videoJob, hooks) => fetchVideo(videoJob, { ...hooks, onAttempt }, { shared: true }),
       cancelVideo: async (videoJob) => {
@@ -285,7 +287,7 @@ export class Studio {
     const hash = (...parts: string[]) => createHash('sha1').update(parts.join('|')).digest('base64url').slice(0, 12);
     const libraryRev = hash(this.library.stamp(), this.prompts.stamp());
     // Files may also change in another process: a chat that draws, the setup menu, the CLI.
-    return { libraryRev, rev: hash(libraryRev, String(this.changes), this.channels.stamp(), fileStamp(SETTINGS_FILE), fileStamp(QUOTA_STATE_FILE), fileStamp(this.updates.file), this.keyOf('')) };
+    return { libraryRev, rev: hash(libraryRev, String(this.changes), this.channels.stamp(), fileStamp(SETTINGS_FILE), fileStamp(QUOTA_STATE_FILE), fileStamp(flowPause.file), fileStamp(this.updates.file), this.keyOf('')) };
   }
 
   private settings(): StudioSettings {
@@ -339,6 +341,7 @@ export class Studio {
       images: Object.fromEntries(shown.map((i) => [i.id, this.view(i)])),
       channels: this.channels.view().filter((c) => !unknown.includes(c.id)),
       ...(unknown.includes('flow') ? { videoChannel: this.videoChannel({}) } : {
+        imageChannel: firstChannel({ kind: 'image' }, this.browser.profileOf),
         videoChannel: this.videoChannel({ paid: true }), clipChannel: this.videoChannel({ paid: true, clips: true }), flow: this.flowVideos(),
       }),
       settings,
@@ -542,6 +545,11 @@ export class Studio {
     },
     clear_cooldown: async ({ provider }) => {
       for (const kind of MAKES[provider]) await new FileQuotaStore().clear(quotaKey(provider, kind));
+      this.changed();
+      return null;
+    },
+    resume_flow: async ({ pausedAt }) => {
+      await flowPause.resume(pausedAt);
       this.changed();
       return null;
     },

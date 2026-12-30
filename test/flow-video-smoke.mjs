@@ -11,6 +11,7 @@ import { bench, png } from './flow-site.mjs';
 test('videos of Flow', { timeout: 300_000 }, async (t) => {
   const { site, outputDir, state, cli, step, close } = await bench('video');
   const { FlowProvider } = await import('../dist/providers/flow.js');
+  const { flowPause } = await import('../dist/providers/flow-pause.js');
   const { videoJobs, videoRequest } = await import('../dist/runner.js');
   const jobs = videoJobs(new FlowProvider(), {}, { render: 20_000, look: 4000, poll: 200, gap: [0, 0], page: 30_000, long: 60_000 });
   const wish = (prompt, more = {}) => videoRequest({ prompt, outputDir, ...more });
@@ -46,18 +47,22 @@ test('videos of Flow', { timeout: 300_000 }, async (t) => {
       assert.match(notes, /omni-flash-1\.2, 360p, 16:9, 4 s, x1/);
     });
 
-    await step(t, '--no-wait sends it once, and another process fetches it', async () => {
+    await step(t, '--no-wait sends it once, and another process can fetch it even while new submissions are paused', async () => {
       const { out, err, code } = await cli('video', ...boat, '-f', 'boat', '--max-credits', '4', '--no-wait', '--json');
       assert.equal(code, 0, err);
       const { status, charged, jobId, projectUrl } = JSON.parse(out);
       assert.deepEqual([status, charged, projectUrl], ['running', 'yes', `${site.origin}/project/${site.projects[0].id}`]);
       assert.deepEqual(last(), { kind: 'video', type: 'ingredients', ratio: '16:9', model: 'Omni 1.2 Flash', size: '360p', seconds: 4, count: 1, prompt: 'a paper boat', files: [] });
+      await flowPause.pause();
       const later = await cli('video-status', '--job', jobId, '--json');
       assert.equal(later.code, 0, later.err);
       const result = JSON.parse(later.out);
       assert.deepEqual([result.status, result.jobId, result.estimatedCredits, result.savedFiles], ['done', jobId, 4, [path.join(outputDir, 'boat.mp4')]]);
       assert.ok(fs.readFileSync(result.savedFiles[0]).equals(newest()), 'byte for byte');
       assert.deepEqual([site.made.length, site.files], [1, ['360p']]);
+      assert.ok(flowPause.pausedAt, 'fetching an existing result does not lift the pause');
+      assert.equal((await cli('flow-resume')).code, 0);
+      assert.equal(flowPause.pausedAt, undefined);
       assert.match((await cli('video-status')).out, new RegExp(`^${jobId} .* done +charged: yes +a paper boat`));
     });
 
@@ -122,6 +127,26 @@ test('videos of Flow', { timeout: 300_000 }, async (t) => {
       delete process.env.FLOW_MAX_CREDITS_PER_CALL;
       succeeded(paid);
       assert.deepEqual([site.files, Object.values(paid.paidExtras)], [['4K paid'], [50]]);
+    });
+
+    await step(t, 'fetching an existing video during a pause never starts a paid 4K upgrade', async () => {
+      site.account = { credits: 1050, plan: 'ULTRA' };
+      site.files.length = 0;
+      const before = site.made.length;
+      process.env.FLOW_MAX_CREDITS_PER_CALL = '60';
+      try {
+        const { jobId } = await jobs.start(wish('already submitted', { resolution: '4k' }), { follow: false });
+        assert.equal(facts(await jobs.wait(jobId)), 'running yes');
+        await flowPause.pause();
+        await jobs.resume(jobId);
+        const fetched = await jobs.wait(jobId);
+        succeeded(fetched);
+        assert.deepEqual([site.made.length, site.files, fetched.paidExtras], [before + 1, ['1080p'], undefined]);
+        assert.ok(flowPause.pausedAt);
+      } finally {
+        delete process.env.FLOW_MAX_CREDITS_PER_CALL;
+        await flowPause.resume();
+      }
     });
 
     await step(t, 'the download of the page fails: the whole film comes from where the page plays it', async () => {

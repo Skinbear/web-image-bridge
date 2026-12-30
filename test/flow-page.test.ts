@@ -9,12 +9,45 @@ import { selectorsFor } from '../src/providers/config.js';
 import { codeOf, matches, numberIn, readPicture, squash, type Label } from '../src/providers/flow-page.js';
 import { bestFreeSize, cardsOf, costOf, exactSize, mediaKey, mentions, sizesOf, type Card, type Wish } from '../src/providers/flow-results.js';
 import { FlowMemory } from '../src/providers/flow-state.js';
+import { FlowPause } from '../src/providers/flow-pause.js';
+import { ProviderError } from '../src/providers/types.js';
 import { InvalidInputError } from '../src/utils/input.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-flow-page-'));
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
 const cfg = selectorsFor('flow');
 const flow = cfg.flow!;
+
+test('Flow pauses across clients, preserves the rejection and only permits fresh requests after manual recovery', async () => {
+  const file = path.join(dir, 'pause', 'flow-pause.json');
+  const first = new FlowPause(file);
+  const other = new FlowPause(file);
+  const queued = Date.now() - 100;
+  assert.equal(await first.resume(), false);
+  assert.equal(fs.existsSync(file), false);
+  const ordinary = new ProviderError('QUOTA_EXCEEDED', 'flow: too many');
+  await assert.rejects(first.guard(queued, async () => { throw ordinary; }), (e) => e === ordinary);
+  assert.equal(other.pausedAt, undefined);
+  const rejected = Object.assign(new ProviderError('RECAPTCHA_UNUSUAL_ACTIVITY', 'flow: unusual activity'), { charged: 'maybe' });
+  await assert.rejects(first.guard(queued, async () => { throw rejected; }), (e) => e === rejected && e.charged === 'maybe');
+  const when = other.pausedAt!;
+  assert.ok(Number.isFinite(Date.parse(when)));
+  const stopped = { code: 'FLOW_PAUSED', charged: 'no' };
+  await assert.rejects(other.guard(Date.now(), async () => assert.fail('must not prepare the page')), stopped);
+  assert.throws(() => other.check(Date.now() + 24 * 3600_000), stopped, 'does not expire');
+  await assert.rejects(other.resume(new Date(0).toISOString()), InvalidInputError);
+  assert.equal(first.pausedAt, when, 'a stale confirmation is ignored');
+  assert.equal(await other.resume(when), true);
+  assert.equal(first.pausedAt, undefined);
+  assert.throws(() => first.check(queued), stopped, 'old queued requests do not start on resume');
+  assert.equal(await first.guard(Date.now(), async () => 'new'), 'new');
+  for (const broken of ['{', '{"pausedAt":"2025-01-01"}', '{"pausedAt":null,"resumedAt":0}']) {
+    fs.writeFileSync(file, broken, 'utf-8');
+    assert.throws(() => other.check(Date.now()), stopped, 'corruption does not silently restore submissions');
+    assert.equal(other.pausedAt, 'unknown');
+    assert.equal(await other.resume('unknown'), true);
+  }
+});
 
 test('a price is one number, or none', () => {
   for (const [text, number] of [

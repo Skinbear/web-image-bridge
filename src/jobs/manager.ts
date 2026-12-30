@@ -31,7 +31,7 @@ import { isActive, isOpen, JobStore, type VideoJob } from './store.js';
 const log = createLogger('video-jobs');
 
 type Report = (message: string) => void;
-type Hooks = Pick<RunHooks, 'onProgress' | 'signal'>;
+type Hooks = Pick<RunHooks, 'onProgress' | 'signal' | 'requestedAt'>;
 
 /** The page once everything is set, before anything is sent. */
 export interface Prepared {
@@ -99,7 +99,7 @@ export interface JobDeps {
   store: JobStore;
   driver: VideoDriver;
   /** Throws when the user does not want such videos any more. Asked before the page is set up, never for one that was sent. */
-  allowed?: () => void;
+  allowed?: (requestedAt: number) => void;
   /** A page of its own in the browser of the driver, closed afterwards. The lock `key` is held. */
   withPage: <T>(key: string, work: (page: Page) => Promise<T>) => Promise<T>;
   times?: JobTimes;
@@ -155,21 +155,24 @@ export class JobManager {
   }
 
   /** What the page asks for right now. Nothing is sent, and a video that is being made does not hold it up. */
-  quote(request: GenerateVideoOptions, { onProgress, signal }: Hooks = {}): Promise<GenerateVideoResult> {
-    const { driver, withPage } = this.deps;
+  quote(request: GenerateVideoOptions, { onProgress, signal, requestedAt = Date.now() }: Hooks = {}): Promise<GenerateVideoResult> {
+    const { driver, withPage, allowed } = this.deps;
     const { provider } = driver;
     const started = Date.now();
     const key = lockKeyFor(submitOf(provider));
-    return runExclusive(key, () => withPage(key, async (page) => {
-      const { projectUrl, estimatedCredits, notes } = await within(this.times.long, 'setting up the page', () => driver.prepare(page, request, { onProgress, signal }), signal);
-      if (!isPrice(estimatedCredits)) checkPrice(estimatedCredits);
-      const problem = priceProblem(estimatedCredits, request.maxCredits);
-      const said = [notes, problem && `it would not be sent: ${problem}`].filter(Boolean).join('; ');
-      return {
-        provider, actualProvider: provider, savedFiles: [], durationMs: Date.now() - started, estimatedCredits, charged: 'no', projectUrl,
-        ...(said ? { notes: said } : {}),
-      };
-    }), onProgress, signal);
+    return runExclusive(key, async () => {
+      allowed?.(requestedAt);
+      return withPage(key, async (page) => {
+        const { projectUrl, estimatedCredits, notes } = await within(this.times.long, 'setting up the page', () => driver.prepare(page, request, { onProgress, signal, requestedAt }), signal);
+        if (!isPrice(estimatedCredits)) checkPrice(estimatedCredits);
+        const problem = priceProblem(estimatedCredits, request.maxCredits);
+        const said = [notes, problem && `it would not be sent: ${problem}`].filter(Boolean).join('; ');
+        return {
+          provider, actualProvider: provider, savedFiles: [], durationMs: Date.now() - started, estimatedCredits, charged: 'no', projectUrl,
+          ...(said ? { notes: said } : {}),
+        };
+      });
+    }, onProgress, signal);
   }
 
   /**
@@ -177,7 +180,7 @@ export class JobManager {
    * `idempotencyKey` never makes a second video, and without one a request joins an equal one that is still open.
    * `follow: false`: only until it has been sent. Whoever comes next fetches the video.
    */
-  async start(request: GenerateVideoOptions, { follow = true, onProgress }: { follow?: boolean; onProgress?: Report } = {}): Promise<VideoJob> {
+  async start(request: GenerateVideoOptions, { follow = true, onProgress, requestedAt = Date.now() }: { follow?: boolean; onProgress?: Report; requestedAt?: number } = {}): Promise<VideoJob> {
     if (request.dryRun) throw new Error('a dry run must not send anything: quote()');
     flowBudget(); // A limit that makes no sense is said before a page is opened.
     const { store, driver: { provider } } = this.deps;
@@ -202,7 +205,7 @@ export class JobManager {
       }
       const at = now();
       const job: VideoJob = {
-        jobId: newId(), kind: 'video', provider, status: 'queued', idempotencyKey, fingerprint, prompt, options, createdAt: at, updatedAt: at, charged: 'no', savedFiles: [],
+        jobId: newId(), kind: 'video', provider, status: 'queued', idempotencyKey, fingerprint, prompt, options, createdAt: new Date(requestedAt).toISOString(), updatedAt: at, charged: 'no', savedFiles: [],
       };
       await this.take(job.jobId, () => ({ ...job }), follow, onProgress);
       return job;
@@ -356,8 +359,13 @@ export class JobManager {
     const { driver, withPage } = this.deps;
     const { provider } = driver;
     const key = lockKeyFor(videosOf(provider));
+    // Report a pause immediately, even while the previous video is still being fetched.
+    if (job.charged === 'no') this.deps.allowed?.(Date.parse(job.createdAt));
     return runExclusive(key, async () => {
-      if (job.charged === 'no') await this.keepDistance(signal, onProgress);
+      if (job.charged === 'no') {
+        await this.keepDistance(signal, onProgress);
+        this.deps.allowed?.(Date.parse(job.createdAt));
+      }
       for (let tries = 1; ; tries++) {
         try {
           return await withPage(key, async (page) => {
@@ -389,10 +397,11 @@ export class JobManager {
 
   private async submit(page: Page, job: VideoJob, signal: AbortSignal, onProgress: Report): Promise<void> {
     const { driver, allowed } = this.deps;
-    allowed?.();
+    const requestedAt = Date.parse(job.createdAt);
+    allowed?.(requestedAt);
     this.update(job, { status: 'submitting' });
     const request = { prompt: job.prompt, ...job.options };
-    const { projectUrl, estimatedCredits, baselineMediaKeys, notes } = await within(this.times.long, 'setting up the page', () => driver.prepare(page, request, { onProgress, signal }), signal);
+    const { projectUrl, estimatedCredits, baselineMediaKeys, notes } = await within(this.times.long, 'setting up the page', () => driver.prepare(page, request, { onProgress, signal, requestedAt }), signal);
     this.update(job, { projectUrl, estimatedCredits, baselineMediaKeys, notes });
     checkPrice(estimatedCredits, job.options.maxCredits);
     signal.throwIfAborted();

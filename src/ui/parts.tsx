@@ -269,6 +269,7 @@ export function channelStatus(c: ChannelView, kind: Kind): { tone: 'ok' | 'warn'
   if (c.busy === 'logout') return { tone: 'idle', text: '正在退出…' };
   if (c.busy === 'checking') return { tone: 'idle', text: '正在检查…' };
   if (!c.on[kind]) return { tone: 'idle', text: '已停用' };
+  if (c.pausedAt) return { tone: 'warn', text: '已暂停提交' };
   // Who does without Flow or Muse has nothing to repair.
   if (c.login === 'logged_out') return { tone: c.needsConnection ? 'idle' : 'bad', text: '未登录' };
   if (c.login === 'captcha_required') return { tone: 'bad', text: '需要人机验证' };

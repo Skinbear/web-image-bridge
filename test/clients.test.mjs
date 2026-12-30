@@ -98,9 +98,9 @@ test('ChatGPT: real desktop plugin CLI installs and uninstalls alongside MCP in 
   const home = fs.mkdtempSync(path.join(dir, 'desktop plugin '));
   const codexHome = path.join(home, '.codex');
   const codexFile = path.join(codexHome, 'config.toml');
-  const env = { ...process.env, CODEX_HOME: codexHome, AGENTS_HOME: path.join(home, '.agents'),
+  const isolated = { CODEX_HOME: codexHome, AGENTS_HOME: path.join(home, '.agents'),
     HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, WIB_DESKTOP: home };
-  const opts = { env, cwd: home, encoding: 'utf-8', windowsHide: true, timeout: 15000 };
+  const opts = { env: { ...process.env, ...isolated }, cwd: home, encoding: 'utf-8', windowsHide: true, timeout: 15000 };
   const result = process.platform === 'win32' ? spawnSync('where.exe', ['codex.exe'], opts) : spawnSync('which', ['codex'], opts);
   const program = result.stdout?.trim().split(/\r?\n/)[0];
   if (!program || spawnSync(program, ['plugin', 'add', '--help'], opts).status !== 0) return t.skip('no desktop plugin CLI');
@@ -111,8 +111,10 @@ test('ChatGPT: real desktop plugin CLI installs and uninstalls alongside MCP in 
   fs.mkdirSync(path.join(root, 'dsh-plugin'), { recursive: true });
   fs.writeFileSync(path.join(root, 'dsh-plugin', 'icon.png'), 'icon', 'utf-8');
   const plugin = desktopSidebar('chatgpt', { program, root, codexFile, version: '1.0.0' });
-  const previous = process.env;
-  process.env = env;
+  // A child launched without an explicit env can inherit the native environment even after
+  // replacing process.env with a plain object. Update the actual keys so it only sees the disposable home.
+  const previous = Object.entries(isolated).map(([key]) => [key, process.env[key]]);
+  Object.assign(process.env, isolated);
   try {
     for (let i = 0; i < 2; i++) {
       c.codexConnect(codexFile, process.execPath, path.join(root, 'dist', 'mcp-server.js'), program);
@@ -131,7 +133,10 @@ test('ChatGPT: real desktop plugin CLI installs and uninstalls alongside MCP in 
     assert.ok(c.codexDisconnect(codexFile, program));
     assert.equal(read(codexFile), original);
   } finally {
-    process.env = previous;
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 
