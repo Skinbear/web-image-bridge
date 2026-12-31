@@ -9,6 +9,7 @@ import { browserIdFor, profileDirFor, setConnection } from '../src/browser/profi
 import { resolveBrowser } from '../src/browser/session.js';
 import { describeError } from '../src/errors.js';
 import { selectorsFor } from '../src/providers/config.js';
+import { flowPause } from '../src/providers/flow-pause.js';
 import { FileQuotaStore } from '../src/providers/quota-state.js';
 import type { RoutedResult, RouteRequest } from '../src/providers/router.js';
 import { ProviderError, type ProviderName, type RunHooks } from '../src/providers/types.js';
@@ -764,6 +765,26 @@ test('idle state polls release their listeners without waiting for another chang
   assert.equal(result.rev, rev);
   assert.equal([...studio['waiting']].length, 0);
   studio.stop();
+});
+
+test('a page that waits for news hears when the pause of Flow ends, although nothing is written', { timeout: 20_000 }, async () => {
+  const studio = new Studio(() => '', newDir());
+  const state = async (params = {}) => await studio.call('state', { muse: true, flow: true, ...params }) as StudioState;
+  const flow = ({ channels }: StudioState) => channels.find((c) => c.id === 'flow')!;
+  const [pausedAt, resumesAt] = [Date.now() - 58_500, Date.now() + 1500].map((t) => new Date(t).toISOString());
+  try {
+    fs.writeFileSync(flowPause.file, JSON.stringify({ pausedAt }), 'utf-8');
+    const before = await state();
+    assert.equal(flow(before).pausedAt, pausedAt);
+    assert.ok(Math.abs(Date.parse(flow(before).resumesAt!) - Date.parse(resumesAt)) < 50);
+    const after = await state({ since: before.rev, waitMs: 10_000 });
+    assert.ok(Date.now() < Date.parse(resumesAt) + 5000, 'not only when the waiting is over');
+    assert.notEqual(after.rev, before.rev);
+    assert.deepEqual([flow(after).pausedAt, flow(after).resumesAt], [undefined, undefined]);
+  } finally {
+    studio.stop();
+    fs.rmSync(flowPause.file, { force: true });
+  }
 });
 
 test('service: access, uploads, images, parameters, long polling', async () => {

@@ -158,8 +158,10 @@ export interface ChannelView {
   cooldown?: string;
   /** The same for videos. */
   videoCooldown?: string;
-  /** New images and videos are stopped until a user confirms recovery. Independent of login and quota. */
+  /** Flow has reported unusual activity: new images and videos are stopped. Independent of login and quota. */
   pausedAt?: string;
+  /** When that ends by itself. Services up to 0.13.2 do not have it: only the user ends it, as with a damaged record. */
+  resumesAt?: string;
   /** What is going on with this channel right now. */
   busy?: 'checking' | 'login' | 'logout';
   /** The last check or login that did not work out. */

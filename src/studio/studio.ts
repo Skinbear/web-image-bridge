@@ -287,7 +287,7 @@ export class Studio {
     const hash = (...parts: string[]) => createHash('sha1').update(parts.join('|')).digest('base64url').slice(0, 12);
     const libraryRev = hash(this.library.stamp(), this.prompts.stamp());
     // Files may also change in another process: a chat that draws, the setup menu, the CLI.
-    return { libraryRev, rev: hash(libraryRev, String(this.changes), this.channels.stamp(), fileStamp(SETTINGS_FILE), fileStamp(QUOTA_STATE_FILE), fileStamp(flowPause.file), fileStamp(this.updates.file), this.keyOf('')) };
+    return { libraryRev, rev: hash(libraryRev, String(this.changes), this.channels.stamp(), fileStamp(SETTINGS_FILE), fileStamp(QUOTA_STATE_FILE), fileStamp(flowPause.file), String(flowPause.pausedAt), fileStamp(this.updates.file), this.keyOf('')) };
   }
 
   private settings(): StudioSettings {

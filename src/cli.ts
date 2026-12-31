@@ -12,7 +12,7 @@
  *           [--mode t2v|frames|ingredients] [--first-frame a.png] [--last-frame b.png] [--ref-image c.png] [--count N] [--no-wait] ...
  *   video-status [--job ID] [--no-wait]    fetch a video of Flow that has been sent
  *   video-cancel --job ID
- *   flow-resume                  allow new Flow submissions after a manual check
+ *   flow-resume                  allow new Flow submissions before the pause ends, after a manual check
  *   config  [--provider auto|chatgpt|gemini|flow|muse] [--video-provider auto|flow|muse|gemini] [--polish on|off]   show / change saved settings
  *   studio                       open the studio page (library, workbenches, settings) in the browser
  *   inspect --provider chatgpt|gemini|muse [--video] [--url URL]
@@ -53,7 +53,8 @@ const HELP = `web-image-bridge — make images with ChatGPT / Gemini / Flow / Mu
 Usage:
   web-image-bridge login   [${ANY}|all]   Open a visible browser to sign in; close the window when done (all: one after another)
   web-image-bridge status  [--check] [-P ${ANY}|all]   Show browser/profile info; --check probes the selected platforms
-  web-image-bridge flow-resume   After checking Flow manually, allow future submissions. Never replays queued tasks
+  web-image-bridge flow-resume   The pause after unusual activity ends by itself. After checking Flow manually, end it
+                             now. Never replays queued tasks
   web-image-bridge gen     -p "prompt" [options]                Make an image
       -P, --provider NAME    ${PROVIDER_CHOICES.join('|')} (auto uses saved order, ChatGPT first by default; switches to another
                              platform when one is signed out, out of quota or asks for verification. Flow and Muse take

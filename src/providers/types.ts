@@ -42,6 +42,8 @@ export const VIDEO_LIMITS: Partial<Record<ProviderName, VideoLimits>> = {
 
 /** Go before the others for videos, in this order: they let one choose more. */
 export const FIRST_FOR_VIDEOS: readonly ProviderName[] = ['flow', 'muse'];
+/** So long nothing new goes to Flow after it has reported unusual activity (flow-pause.ts). */
+export const FLOW_PAUSE_MINUTES = 1;
 
 // ----- Google Flow -----------------------------------------------------------------------
 // In service on 2026-12-26: support.google.com/flow/answer/16352836. Nano Banana Pro, Veo 3.1 Fast and Quality, and

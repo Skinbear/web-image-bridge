@@ -23,7 +23,7 @@ import { isOpen, JobStore, type VideoJob } from './jobs/store.js';
 import { PROJECT_ROOT } from './providers/config.js';
 import { flowProjectUrl } from './providers/flow-rules.js';
 import {
-  ASPECT_RATIO, FLOW_IMAGE_MODELS, FLOW_IMAGE_REFERENCES, FLOW_VIDEO_MODELS, IMAGE_RESOLUTIONS, MAX_REFERENCES, PROVIDERS, VIDEO_MODES, VIDEO_RATIOS, VIDEO_RESOLUTIONS,
+  ASPECT_RATIO, FLOW_IMAGE_MODELS, FLOW_IMAGE_REFERENCES, FLOW_PAUSE_MINUTES, FLOW_VIDEO_MODELS, IMAGE_RESOLUTIONS, MAX_REFERENCES, PROVIDERS, VIDEO_MODES, VIDEO_RATIOS, VIDEO_RESOLUTIONS,
   VIDEO_SECONDS, type GenerateOptions, type GenerateVideoResult, type ProviderName,
 } from './providers/types.js';
 import { PROVIDER_CHOICES, videoChoices } from './providers/router.js';
@@ -54,7 +54,7 @@ const INSTRUCTIONS =
   '结果带 fallbackReason 时告诉用户已自动切换。用 check_web_image_auth 检查登录状态。' +
   '遇到 [ALL_QUOTAS_EXCEEDED] 时停止重试并转告各平台的额度状态；遇到 [AUTH_REQUIRED]、[ALL_AUTH_REQUIRED]、' +
   '[CAPTCHA_REQUIRED] 或 [ALL_PROVIDERS_UNAVAILABLE] 时停止重试，把错误中的 login 命令原样交给用户在终端执行，绝不索要密码。' +
-  '遇到 [RECAPTCHA_UNUSUAL_ACTIVITY] 或 [FLOW_PAUSED] 时立即停止提交图片和视频，转告恢复步骤，不要重试、擅自恢复或把参考文件转交其他渠道。已提交的视频仍可用 get_media_task 取回。' +
+  `遇到 [RECAPTCHA_UNUSUAL_ACTIVITY] 或 [FLOW_PAUSED] 时立即停止提交图片和视频，告诉用户本机 ${FLOW_PAUSE_MINUTES} 分钟后自动恢复，不用操作。不要重试、擅自提前恢复或把参考文件转交其他渠道。恢复后由用户决定是否重新发起，不要自己定时重试。已提交的视频仍可用 get_media_task 取回。` +
   '遇到 [CREDIT_CAP_EXCEEDED]、[INSUFFICIENT_CREDITS] 或 [SELECTOR_DRIFT] 时也不要重试，把原因告诉用户。' +
   '遇到 [RESTART_REQUIRED] 时停止重试，请用户完全退出客户端再打开，不要让用户重新登录。' +
   // Claude Desktop only shows pages of its own in the sidebar: the studio's page there is a copy that Claude makes on request.
@@ -569,7 +569,7 @@ server.registerTool(
       '在用户本机的「生图工作室」里执行操作，主要供工作室页面使用。对话中请用 generate_web_image 和 generate_web_video。' +
       '工作台的 generate 接受 count (1–4)、mode (网页模型名称)、reasoning (low/medium/high，ChatGPT 另有 instant/max)；kind="video" 时生成视频，provider 可选 "auto"|"flow"|"muse"|"gemini"，可加 durationSec (Flow 3–15，Muse 4–30，Gemini 不能指定)。' +
       '指定 provider="flow" 时可传 model 选择对应的图片或视频模型。Flow 视频会消耗积分，只有指定 provider="flow" 或加上 paid: true 时才会用它。op="resume_job" params {id} 取回已经用过积分、但还没收到的视频，不会重新提交。' +
-      'op="resume_flow" params {pausedAt} 只解除本机提交暂停。仅在用户手动确认网页正常并明确要求恢复时使用，pausedAt 取自 state({muse:true, flow:true}) 中 Flow 渠道。不要重发旧任务。' +
+      'Flow 因异常活动暂停提交后会自动恢复。op="resume_flow" params {pausedAt} 提前解除这个暂停，仅在用户手动确认网页正常并明确要求时使用，pausedAt 取自 state({muse:true, flow:true}) 中 Flow 渠道。不要重发旧任务。' +
       '仅在用户明确要求退出指定渠道时，使用 op="logout" 和 params {provider: "chatgpt"|"gemini"|"flow"|"muse"} 退出该渠道专用浏览器中的账号，其他渠道不受影响。' +
       '常用：op="update_images" params {ids, favorite?, addTags?, tags?, name?}；op="delete_images" params {ids, keepFiles?}（文件移到回收站，先征得用户同意）；' +
       'op="save_prompt" params {text, title?, kind?: "video"}；op="save_settings" params {preferredProvider?, preferredVideoProvider?, imageModels?, allowFallback?, promptPolish?, outputDir?}（前两项是图片和视频的默认渠道，"auto" 恢复自动。imageModels 按渠道设置生图模型，如 {gemini: "Neon"}，值为 null 时跟随网页）；op="open" params {target: "studio"|"folder"|"image"|"player", id?, videosOf?: 视频渠道}（videosOf 和 folder 一起用，打开该渠道视频的保存文件夹）；op="update" 把本程序更新到新版本（只在用户要求更新时使用，完成后提醒用户重启客户端）。\n' +

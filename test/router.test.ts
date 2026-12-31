@@ -349,7 +349,7 @@ describe('Flow', () => {
       const report = describeError(await t.goFail());
       assert.deepEqual(t.calls, ['chatgpt', 'flow']);
       assert.equal(report.code, code);
-      assert.match(report.recovery.join(' '), /恢复提交.*flow-resume/);
+      assert.match(report.recovery.join(' '), /旧任务不会重发/);
       assert.doesNotMatch(report.recovery.join(' '), /login -P|重新生图|再试/);
     }
   });

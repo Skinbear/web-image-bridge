@@ -9,7 +9,7 @@ import { idleTimeoutMs } from '../src/browser/broker.js';
 import { visibilityForProvider } from '../src/browser/visibility.js';
 import { describeError, formatErrorReport } from '../src/errors.js';
 import { selectorGroups, selectorsFor } from '../src/providers/config.js';
-import { FlowPause } from '../src/providers/flow-pause.js';
+import { FlowPause, flowPause } from '../src/providers/flow-pause.js';
 import {
   assertOfficialFlowUrl, checkFlowImage, checkFlowVideo, checkPrice, flowBudget, flowPageOf, flowProjectOf, flowProjectUrl, planFlowVideo, priceProblem,
 } from '../src/providers/flow-rules.js';
@@ -224,7 +224,7 @@ test('the new variables win over the old ones, and the new defaults are those of
   }
 });
 
-test('every way in which Flow can fail says what to do and what it has cost', () => {
+test('every way in which Flow can fail says what to do and what it has cost', async () => {
   const report = (code: ProviderErrorCode, about: Partial<ProviderError> = {}) =>
     formatErrorReport(describeError(Object.assign(new ProviderError(code, `flow: ${code}`), { charged: 'no', ...about })));
   const codes = [
@@ -236,11 +236,21 @@ test('every way in which Flow can fail says what to do and what it has cost', ()
   });
   assert.equal(new Set(reasons).size, codes.length);
   for (const code of ['CREDIT_CAP_EXCEEDED', 'INSUFFICIENT_CREDITS', 'RECAPTCHA_UNUSUAL_ACTIVITY', 'SELECTOR_DRIFT'] as const) assert.match(report(code), /不要重试/, code);
+  await flowPause.pause();
   for (const code of ['RECAPTCHA_UNUSUAL_ACTIVITY', 'FLOW_PAUSED'] as const) {
     const message = report(code, { kind: 'video' });
-    assert.match(message, /不要重试[\s\S]*手动[\s\S]*恢复提交[\s\S]*旧任务不会重发[\s\S]*flow-resume/);
-    assert.doesNotMatch(message, /VISIBILITY|重新生成|也可以指定用/);
+    assert.match(message, /不要重试[\s\S]*1 分钟后自动恢复，不用操作[\s\S]*旧任务不会重发/);
+    assert.doesNotMatch(message, /flow-resume|VISIBILITY|重新生成|重新提交|也可以指定用/);
   }
+  await flowPause.resume();
+  for (const code of ['RECAPTCHA_UNUSUAL_ACTIVITY', 'FLOW_PAUSED'] as const) {
+    // A task of yesterday: nobody has to lift anything any more.
+    assert.match(report(code), /暂停已经结束[\s\S]*旧任务不会重发/);
+    assert.doesNotMatch(report(code), /flow-resume|自动恢复/);
+  }
+  fs.writeFileSync(flowPause.file, '{', 'utf-8');
+  assert.match(report('FLOW_PAUSED'), /手动打开 Flow[\s\S]*恢复提交[\s\S]*flow-resume/, 'nobody knows when a damaged record ends');
+  await flowPause.resume();
   assert.match(report('FLOW_PAUSED'), /未提交生成请求/);
   assert.match(report('SELECTOR_DRIFT', { kind: 'video' }), /inspect -P flow --url "项目地址"/);
   assert.match(report('TIMEOUT', { kind: 'video', charged: 'maybe' }), /积分：可能已经扣除，不要重新提交/);
@@ -373,8 +383,8 @@ test('CLI status, generation and price quotes share the Flow pause without openi
     cli('status', '--json'), cli('gen', '-P', 'flow', '-p', 'x'), cli(...video('--dry-run')), cli('flow-resume', '--oops'),
   ]);
   const { flow } = JSON.parse(status.out);
-  assert.equal(flow.pausedAt, pause.pausedAt);
-  assert.match(flow.recovery.join(' '), /flow-resume/);
+  assert.deepEqual([flow.pausedAt, flow.resumesAt], [pause.pausedAt, pause.resumesAt]);
+  assert.match(status.err + status.out, /自动恢复/);
   assert.equal(bad.code, 2);
   for (const result of [picture, quote]) {
     assert.equal(result.code, 1);

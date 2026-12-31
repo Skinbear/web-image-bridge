@@ -1,6 +1,6 @@
 /** The form of a workbench. Pictures and videos have one each: what is written in one does not touch the other. */
 import { useCallback, useState } from 'preact/hooks';
-import { ASPECT_RATIO, flowImageModel, flowLengths, hasModelPicker, VIDEO_LIMITS, VIDEO_RATIOS, VIDEO_SECONDS, type VideoLimits } from '../providers/types.js';
+import { ASPECT_RATIO, FLOW_PAUSE_MINUTES, flowImageModel, flowLengths, hasModelPicker, VIDEO_LIMITS, VIDEO_RATIOS, VIDEO_SECONDS, type VideoLimits } from '../providers/types.js';
 import type { ChannelChoice, ChannelView, ImageView, Kind } from '../studio/types.js';
 import { canReference, CHANNELS, creditsNote, isUsable, LENGTHS, MAX_REFERENCES, siteName, UNIT, useDraft, useReady, type Draft } from './app.js';
 import { automaticModel, FlowVideoPicker, ModelPicker } from './models.js';
@@ -108,7 +108,8 @@ export function Composer({ kind }: { kind: Kind }) {
   const withClip = video && references.some((r) => r.kind === 'video');
   const auto = video ? enabled.find((c) => c.id === ((withClip && state.clipChannel) || state.videoChannel)) ?? enabled[0] : only;
   const channel = unavailable ? undefined : draft.provider !== 'auto' ? selected : auto;
-  const paused = (channel ?? (draft.provider === 'auto' && !video ? enabled.find((c) => c.id === state.imageChannel) : undefined))?.pausedAt;
+  const turn = channel ?? (draft.provider === 'auto' && !video ? enabled.find((c) => c.id === state.imageChannel) : undefined);
+  const paused = turn?.pausedAt ? turn : undefined;
   const showModels = !video && !unavailable && (channel ? hasModelPicker(channel.id) : enabled.some((c) => hasModelPicker(c.id)));
   const mode = showModels && draft.provider !== 'auto' ? draft.mode ?? settings.imageModels?.[draft.provider] : undefined;
   const reasoning = !showModels || draft.provider === 'auto' || draft.provider === 'flow' || automaticModel(draft.provider, mode) ? undefined : draft.reasoning;
@@ -204,7 +205,7 @@ export function Composer({ kind }: { kind: Kind }) {
             <Button icon="settings" onClick={() => app.go('settings')}>去设置</Button>
           </div>
         ) : unavailable ? <p class="note" data-warn role="status">该渠道已停用，请重新选择渠道。</p>
-          : paused ? <p class="note" data-warn role="status">Flow 报告了异常活动，已暂停提交。手动确认网页恢复后，可在「管理渠道」里恢复提交。</p>
+          : paused ? <p class="note" data-warn role="status">Flow 报告了异常活动，已暂停提交{paused.resumesAt ? `，${FLOW_PAUSE_MINUTES} 分钟内自动恢复，不用操作。` : '。手动确认网页恢复后，可在「管理渠道」里恢复提交。'}</p>
           : channel?.login === 'logged_out' && <ChannelLogin channel={channel} />}
         {creditInfo && <p class="note" data-warn role="status">{creditsNote(creditInfo)}</p>}
         {video && !unavailable && draft.provider === 'flow' && <FlowVideoPicker value={videoModel} />}

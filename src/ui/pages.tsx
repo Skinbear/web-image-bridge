@@ -1,6 +1,6 @@
 /** Favourites and settings. */
 import { useState } from 'preact/hooks';
-import { FIRST_FOR_VIDEOS, hasModelPicker, VIDEO_LIMITS } from '../providers/types.js';
+import { FIRST_FOR_VIDEOS, FLOW_PAUSE_MINUTES, hasModelPicker, VIDEO_LIMITS } from '../providers/types.js';
 import type { ChannelChoice, ChannelView, Kind, SavedPrompt, SettingsPatch } from '../studio/types.js';
 import { ago, CHANNELS, creditsNote, isUsable, KINDS, kindOf, NOUN, useReady } from './app.js';
 import { ModelSelect } from './models.js';
@@ -64,7 +64,7 @@ function ChannelRow({ channel, patch, change }: {
   channel: ChannelView; patch: SettingsPatch; change: (p: SettingsPatch) => void;
 }) {
   const { run, login, state, ask } = useReady();
-  const { id, busy, label, cooldown, videoCooldown, pausedAt } = channel;
+  const { id, busy, label, cooldown, videoCooldown, pausedAt, resumesAt } = channel;
   const { settings } = state;
   const credits = VIDEO_LIMITS[id]?.credits && !channel.needsConnection ? state.flow : undefined;
   const kinds = KINDS.filter((k) => k in channel.on);
@@ -116,13 +116,13 @@ function ChannelRow({ channel, patch, change }: {
         {credits.left !== undefined && ` · 上次余额 ${credits.left} 积分`}
       </p>}
       {pausedAt && <div class="row">
-        <p class="note" data-warn role="status">Flow 报告了异常活动，图片和视频已暂停提交。请先手动打开 Flow，确认网页已恢复正常。</p>
-        <Button disabled={!!busy} onClick={() => void ask({
+        <p class="note" data-warn role="status">Flow 报告了异常活动，图片和视频已暂停提交{resumesAt ? `，${FLOW_PAUSE_MINUTES} 分钟内自动恢复，不用操作。` : '。请先手动打开 Flow，确认网页已恢复正常。'}</p>
+        {!resumesAt && <Button disabled={!!busy} onClick={() => void ask({
           title: '恢复 Flow 提交？',
           text: '请确认你已手动检查过 Flow 网页。恢复后可以提交新的图片和视频任务，之前停止的任务不会重发。',
           ok: '确认恢复',
           work: () => run('resume_flow', { pausedAt }, '已恢复 Flow 提交，旧任务不会重发'),
-        })}>恢复提交</Button>
+        })}>恢复提交</Button>}
       </div>}
       {(cooldown || videoCooldown) && <div class="row">
         {cooldown && <p class="note" data-warn>图片 · {cooldown}</p>}

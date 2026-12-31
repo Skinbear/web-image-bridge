@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Page } from 'playwright-core';
 import {
-  ASPECT_RATIO, flowImageModel, hasModelPicker, MAX_REFERENCES, PROVIDER_LABEL, ProviderError, VIDEO_LIMITS, VIDEO_SECONDS, type GenerateOptions, type GenerateResult, type GenerateVideoOptions,
+  ASPECT_RATIO, FLOW_PAUSE_MINUTES, flowImageModel, hasModelPicker, MAX_REFERENCES, PROVIDER_LABEL, ProviderError, VIDEO_LIMITS, VIDEO_SECONDS, type GenerateOptions, type GenerateResult, type GenerateVideoOptions,
   type GenerateVideoResult, type MediaKind, type ProviderName, type RunHooks,
 } from './providers/types.js';
 import { selectorsFor } from './providers/config.js';
@@ -699,16 +699,16 @@ async function scaleImage(page: Page, source: { index?: number; data?: string; m
 }
 
 /** Flow's project, what is left on the account and what may be spent. A sentence: what is wrong with the settings. */
-export type FlowInfo = { project: string | null; credits?: FlowCredits; maxCreditsPerCall: number; allowVideoSpend: boolean; pausedAt?: string; recovery?: string[] } | string;
+export type FlowInfo = { project: string | null; credits?: FlowCredits; maxCreditsPerCall: number; allowVideoSpend: boolean; pausedAt?: string; resumesAt?: string; recovery?: string[] } | string;
 export function flowInfo(): FlowInfo {
   try {
     const { maxCredits, allowVideoSpend } = flowBudget();
     // As they were last seen (FlowProvider.checkLogin).
     const { projectUrl, credits } = new FlowMemory().read();
-    const { pausedAt } = flowPause;
+    const pause = flowPause.current;
     return {
       project: flowProjectOf() ?? projectUrl ?? null, ...(credits ? { credits } : {}), maxCreditsPerCall: maxCredits, allowVideoSpend,
-      ...(pausedAt ? { pausedAt, recovery: flowRecovery() } : {}),
+      ...(pause ? { ...pause, recovery: flowRecovery() } : {}),
     };
   } catch (e) {
     return describeError(e).reason;
@@ -782,7 +782,8 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
   else if (enabled.some((p) => fix[p])) pictures += '请在终端运行对应的修复命令，如需登录或验证，请手动完成后关闭窗口。';
   else pictures += '请先登录已启用的生图渠道。';
   if (restart) pictures = `${restart}${parts.join('；')}。`;
-  if (status.flow && flowPause.pausedAt) pictures += 'Flow 因异常活动已暂停提交图片和视频。请先手动确认网页恢复，再到工作室的渠道管理里恢复提交。';
+  const pause = status.flow && flowPause.current;
+  if (pause) pictures += `Flow 因异常活动已暂停提交图片和视频${pause.resumesAt ? `，${FLOW_PAUSE_MINUTES} 分钟内自动恢复，不用操作。` : '。请先手动确认网页恢复，再到工作室的渠道管理里恢复提交。'}`;
   const summary = videoLogin ? `${pictures}生成视频需要登录 ${namesZh(videoNames, '或')}（只在用户要视频时才需要）：${videoLogin}` : pictures;
   return {
     browser: {

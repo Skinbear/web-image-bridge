@@ -190,7 +190,7 @@ Flow（flow.google.com）和 Muse（muse.ai），把图片和视频保存到本�
 | `ALL_QUOTAS_EXCEEDED` | **停止重试**，也不要换平台再试。把各个账号的额度状态和恢复时间直接转告用户，等用户决定何时再来。 |
 | `ALL_AUTH_REQUIRED` | **停止重试。** 所有平台都没登录：把错误里的 `login` 命令原样交给用户，至少登录一个。 |
 | `ALL_PROVIDERS_UNAVAILABLE` | **停止重试。** 转告各平台状态和对应的 `login` 命令。也可能都需要人机验证。 |
-| `RECAPTCHA_UNUSUAL_ACTIVITY` / `FLOW_PAUSED` | **停止向 Flow 提交图片和视频。** 前者是网页报告异常活动，后者是本机拦下了后续任务。不要重试、擅自恢复或把参考图转交其他渠道。已提交的视频仍可用 `get_media_task` 取回。请用户稍后手动确认 Flow 网页正常，再到「设置 → 渠道管理 → Flow」点「恢复提交」或自己运行错误里的 `flow-resume` 命令。恢复不会重发旧任务。 |
+| `RECAPTCHA_UNUSUAL_ACTIVITY` / `FLOW_PAUSED` | **停止向 Flow 提交图片和视频。** 前者是网页报告异常活动，后者是本机拦下了后续任务。不要重试、擅自提前恢复或把参考图转交其他渠道。已提交的视频仍可用 `get_media_task` 取回。告诉用户本机 1 分钟后自动恢复，不用操作。恢复不会重发旧任务，由用户决定是否重新发起，不要自己定时重试。再次被拦下时，请用户停用一段时间，检查 VPN、代理和扩展，并手动确认 Flow 网页正常。 |
 | `CREDIT_CAP_EXCEEDED` | **不要重试。** 要用的积分超过上限，或者读不到报价，没有提交也没有扣积分。告诉用户要多少、上限是多少，建议缩短时长或改用 `360p`。上限只能由用户自己调高。 |
 | `INSUFFICIENT_CREDITS` | **不要重试。** 账号的积分不够，没有提交。建议更省积分的设置，或问用户要不要改用 Muse、Gemini。 |
 | `SELECTOR_DRIFT` / `AGENT_UI_UNSUPPORTED` | **不要重试。** Flow 的网页改版了，或者项目里只有 Agent 界面。把恢复方法里的命令转告用户。 |

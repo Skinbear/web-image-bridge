@@ -81,8 +81,10 @@ test('the studio with Google Flow', { timeout: 300_000 }, async (t) => {
       assert.equal(await paused(), pausedAt);
       await assert.rejects(callStudio('resume_flow', { pausedAt: new Date(0).toISOString() }));
       assert.equal(await paused(), pausedAt);
-      await callStudio('resume_flow', { pausedAt });
+      // A minute later. Nobody has clicked anything, and what was stopped stays stopped.
+      fs.writeFileSync(flowPause.file, JSON.stringify({ pausedAt: new Date(Date.now() - 60_000).toISOString() }), 'utf-8');
       assert.equal(await paused(), undefined);
+      assert.deepEqual((await jobs('later', (j) => ended(j), 4)).map((j) => j.error?.code).sort(), stopped.map((j) => j.error?.code).sort());
       assert.deepEqual([site.made.length, site.uploads.length], [before + 1, uploads + 1], 'nothing is replayed');
     });
 

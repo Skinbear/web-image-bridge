@@ -4,8 +4,9 @@
  */
 import path from 'node:path';
 import { PROJECT_ROOT } from './providers/config.js';
-import { isProviderName, PROVIDER_LABEL, ProviderError, PROVIDERS, type Charged, type MediaKind } from './providers/types.js';
+import { FLOW_PAUSE_MINUTES, isProviderName, PROVIDER_LABEL, ProviderError, PROVIDERS, type Charged, type MediaKind } from './providers/types.js';
 import { clockZh, freeMakersZh, namesZh, RouteError, takesCredits, type FailedAttempt } from './providers/router.js';
+import { flowPause } from './providers/flow-pause.js';
 import { APP_HOME } from './utils/logger.js';
 import { InvalidInputError } from './utils/input.js';
 
@@ -33,12 +34,22 @@ export function cliCommand(args: string): string {
 /** After an update. Claude Desktop goes on running when its window is closed. */
 export const RESTART_CLIENT = '完全退出这个客户端再打开（Claude 要从右下角托盘图标退出，只关窗口不行）';
 
-/** A login check cannot tell whether Google will accept another submission. */
-export const flowRecovery = (): string[] => [
-  '先停用一段时间，检查 VPN、代理和可能修改网页的扩展。请手动打开 Flow，确认网页已恢复正常。',
-  '确认后，在生图工作室的「设置 → 渠道管理 → Flow」点「恢复提交」。只允许新任务，旧任务不会重发。',
-  `也可以由用户在终端运行 ${cliCommand('flow-resume')} 解除本机暂停。`,
-];
+/** When new requests may go to Flow again. A login check cannot tell whether Google will accept them. */
+export function flowRecovery(): string[] {
+  const pause = flowPause.current;
+  if (!pause) return ['本机的暂停已经结束，可以提交新任务。旧任务不会重发。'];
+  if (!pause.resumesAt) {
+    return [
+      '本机的暂停记录已损坏，不会自动恢复。请手动打开 Flow，确认网页已恢复正常。',
+      '确认后，在生图工作室的「设置 → 渠道管理 → Flow」点「恢复提交」。只允许新任务，旧任务不会重发。',
+      `也可以由用户在终端运行 ${cliCommand('flow-resume')} 解除本机暂停。`,
+    ];
+  }
+  return [
+    `本机暂停 ${FLOW_PAUSE_MINUTES} 分钟后自动恢复，不用操作。恢复后可以提交新任务，旧任务不会重发。`,
+    '如果再次被拦下，请停用一段时间，检查 VPN、代理和可能修改网页的扩展，并手动打开 Flow 确认网页正常。',
+  ];
+}
 
 const LOGS_DIR = path.join(APP_HOME, 'logs');
 

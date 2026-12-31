@@ -18,7 +18,7 @@ after(() => fs.rmSync(dir, { recursive: true, force: true }));
 const cfg = selectorsFor('flow');
 const flow = cfg.flow!;
 
-test('Flow pauses across clients, preserves the rejection and only permits fresh requests after manual recovery', async () => {
+test('Flow pauses across clients, preserves the rejection and only permits fresh requests after an early recovery by hand', async () => {
   const file = path.join(dir, 'pause', 'flow-pause.json');
   const first = new FlowPause(file);
   const other = new FlowPause(file);
@@ -34,7 +34,6 @@ test('Flow pauses across clients, preserves the rejection and only permits fresh
   assert.ok(Number.isFinite(Date.parse(when)));
   const stopped = { code: 'FLOW_PAUSED', charged: 'no' };
   await assert.rejects(other.guard(Date.now(), async () => assert.fail('must not prepare the page')), stopped);
-  assert.throws(() => other.check(Date.now() + 24 * 3600_000), stopped, 'does not expire');
   await assert.rejects(other.resume(new Date(0).toISOString()), InvalidInputError);
   assert.equal(first.pausedAt, when, 'a stale confirmation is ignored');
   assert.equal(await other.resume(when), true);
@@ -44,9 +43,65 @@ test('Flow pauses across clients, preserves the rejection and only permits fresh
   for (const broken of ['{', '{"pausedAt":"2025-01-01"}', '{"pausedAt":null,"resumedAt":0}']) {
     fs.writeFileSync(file, broken, 'utf-8');
     assert.throws(() => other.check(Date.now()), stopped, 'corruption does not silently restore submissions');
-    assert.equal(other.pausedAt, 'unknown');
+    assert.deepEqual([other.pausedAt, other.resumesAt], ['unknown', undefined]);
     assert.equal(await other.resume('unknown'), true);
   }
+});
+
+/** A pause with a clock of its own. */
+function clocked(name: string) {
+  const file = path.join(dir, name, 'flow-pause.json');
+  const time = { now: Date.parse('2026-12-29T08:13:20.500Z') };
+  return { file, time, pause: new FlowPause(file, () => time.now), other: new FlowPause(file, () => time.now) };
+}
+const stopped = { code: 'FLOW_PAUSED', charged: 'no' };
+
+test('a pause of Flow ends by itself after a minute, for new requests only', async () => {
+  const { file, time, pause, other } = clocked('ends');
+  await pause.pause();
+  assert.equal(other.resumesAt, '2026-12-29T08:14:20.500Z');
+  const saved = fs.readFileSync(file, 'utf-8');
+  time.now += 59_999;
+  assert.throws(() => other.check(time.now), stopped);
+  const early = time.now;
+  time.now += 1;
+  assert.deepEqual([other.pausedAt, other.resumesAt], [undefined, undefined]);
+  assert.throws(() => other.check(early), stopped, 'what was asked for before the end is not sent');
+  assert.equal(await other.guard(time.now, async () => 'new'), 'new');
+  assert.equal(await other.resume(), false, 'there is nothing left to lift');
+  assert.equal(fs.readFileSync(file, 'utf-8'), saved);
+});
+
+test('each warning of Flow stops it for a minute from then on', async () => {
+  const { time, pause, other } = clocked('again');
+  for (const wait of [0, 30_000, 60_000, 3600_000]) {
+    time.now += wait;
+    await pause.pause();
+    assert.equal(Date.parse(other.resumesAt!) - time.now, 60_000, String(wait));
+  }
+});
+
+test('a clock that is set back does not make a pause of Flow longer', async () => {
+  const { time, pause } = clocked('clock');
+  await pause.pause();
+  time.now -= 3600_000;
+  assert.equal(pause.pausedAt, undefined);
+  pause.check(time.now);
+  await pause.pause();
+  assert.equal(await pause.resume(), true);
+  time.now -= 3600_000;
+  pause.check(time.now);
+});
+
+test('a pause that cannot be saved stops this process for the same time', async () => {
+  const { file, time, pause } = clocked('disk');
+  // A file in the place of the folder.
+  fs.writeFileSync(path.dirname(file), '', 'utf-8');
+  await pause.pause();
+  assert.throws(() => pause.check(time.now), stopped);
+  time.now += 60_000;
+  assert.equal(pause.pausedAt, undefined);
+  pause.check(time.now);
 });
 
 test('a price is one number, or none', () => {

@@ -1,6 +1,6 @@
 {
   "name": "web-image-bridge",
-  "version": "0.13.2",
+  "version": "0.13.3",
   "description": "Make images with ChatGPT / Gemini / Flow / Muse and videos with Flow / Muse / Gemini through your logged-in local Chromium browser, exposed as CLI + MCP server (stdio) + Agent Skill.",
   "type": "module",
   "main": "dist/mcp-server.js",

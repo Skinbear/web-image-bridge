@@ -82,6 +82,7 @@ async function exercise(page) {
         const flow = state.channels.find((c) => c.id === 'flow');
         assert.equal(params.pausedAt, flow.pausedAt);
         delete flow.pausedAt;
+        delete flow.resumesAt;
         return null;
       }
       if (op === 'update' || op === 'open') return null;
@@ -732,11 +733,13 @@ async function exercise(page) {
   state.flow = { most: 30, left: 1050, folder: 'My Videos' };
   delete state.channels[2].videoCooldown;
   const pausedAt = new Date().toISOString();
-  state.channels[2].pausedAt = pausedAt;
+  Object.assign(state.channels[2], { pausedAt, resumesAt: new Date(Date.now() + 60_000).toISOString() });
   state.imageChannel = 'flow';
   await settings({});
   await flowRow.getByText(/视频每段上限 30 积分/).waitFor();
   await flowRow.getByText('已暂停提交', { exact: true }).waitFor();
+  await flowRow.getByText(/1 分钟内自动恢复，不用操作/).waitFor();
+  assert.equal(await button('恢复提交', flowRow).count(), 0);
   assert.equal(await flowRow.getByText(/冷却剩余/).count(), 0);
   for (const width of [400, 700, 1280]) {
     await page.setViewportSize({ width, height: 1100 });
@@ -758,7 +761,19 @@ async function exercise(page) {
   await button('视频工作台').click();
   await provider.selectOption('flow');
   assert.ok(await button('Flow 已暂停提交').isDisabled());
+  await form.getByText(/已暂停提交，1 分钟内自动恢复，不用操作/).waitFor();
+  // The pause ends by itself: the page needs no click of anybody.
+  const written = writes.length;
+  delete state.channels[2].pausedAt;
+  delete state.channels[2].resumesAt;
+  state.rev = String(+state.rev + 1);
+  await button('Flow 已暂停提交').waitFor({ state: 'detached' });
+  assert.equal(writes.length, written);
   await button('管理渠道').click();
+  await flowRow.getByText(/视频每段上限 30 积分/).waitFor();
+  // Only a damaged record has no end.
+  state.channels[2].pausedAt = pausedAt;
+  await settings({});
   const resume = page.getByRole('dialog', { name: '恢复 Flow 提交？' });
   await button('恢复提交', flowRow).click();
   await button('取消', resume).click();
@@ -869,6 +884,7 @@ async function exercise(page) {
   await canvas.getByText('本机已拦下这个任务。').waitFor();
   assert.equal(await button('再试一次', canvas).count(), 0);
   await button('查看渠道', canvas).click();
+  await flowRow.getByText(/请先手动打开 Flow/).waitFor();
   await button('恢复提交', flowRow).waitFor();
   // Extra sites need only one row each and the rest of settings stays reachable.
   for (let i = 0; i < 8; i++) state.channels.push({ id: 'extra' + i, label: '示例 ' + i, on: { image: true }, login: 'logged_in' });

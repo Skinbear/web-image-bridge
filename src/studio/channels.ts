@@ -104,7 +104,7 @@ export class Channels {
       ...this.loginOf(id, seen[id]),
       cooldown: cooldown.image[id],
       videoCooldown: cooldown.video[id],
-      ...(id === 'flow' ? { pausedAt: flowPause.pausedAt } : {}),
+      ...(id === 'flow' ? flowPause.current : {}),
       busy: this.busy.get(id),
       problem: this.problemOf(id),
     }));

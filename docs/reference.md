@@ -133,11 +133,14 @@
 
 Flow 报告异常活动时，当次错误是 `RECAPTCHA_UNUSUAL_ACTIVITY`。本机会暂停向 Flow 提交图片和视频，后续被拦下的任务显示 `FLOW_PAUSED`。它们没有发出生成请求，也不会自动换渠道。查价也会暂停，因为查价时可能要上传参考图。已提交的视频仍可用「取回视频」、`video-status` 或 `get_media_task` 取回。
 
-1. **先停止提交。** [Google 的帮助页](https://support.google.com/flow/answer/16353333?hl=en)建议等几分钟、关闭 VPN 或代理。也请检查可能修改网页的扩展。等待多久能恢复由网站决定。
-2. 手动打开 [Flow](https://flow.google.com/) 确认网页已恢复。需要用本工具的专用浏览器时，可在安装目录运行 `node dist\cli.js login -P flow`。已登录不代表可以提交。
-3. 确认后，打开「设置 → 渠道管理 → Flow」，点「恢复提交」并确认。也可以在安装目录运行 `node dist\cli.js flow-resume`。这只解除本机暂停，**不会重发旧任务**，也不会替你提交新任务。
+**暂停 1 分钟后自动恢复，不用操作。** 恢复后**不会重发旧任务**，也不会替你提交新任务，需要的请自己重新发起。
 
-暂停记录保存在本机的 `~/.web-image-bridge/flow-pause.json`，由命令行、MCP 和工作室共用。重启、检查登录和清除额度冷却都不会解除暂停。`node dist\cli.js status --json` 中的 `flow.pausedAt` 表示当前暂停，`flow.recovery` 给出恢复步骤。
+这 1 分钟只是本机的暂停。Google 什么时候放行由网站决定，不提交就无法知道，所以恢复后的新任务仍可能再次被拦下，本机会再暂停 1 分钟。反复被拦下时：
+
+1. 停用一段时间。[Google 的帮助页](https://support.google.com/flow/answer/16353333?hl=en)建议等几分钟、关闭 VPN 或代理。也请检查可能修改网页的扩展。
+2. 手动打开 [Flow](https://flow.google.com/) 确认网页已恢复。需要用本工具的专用浏览器时，可在安装目录运行 `node dist\cli.js login -P flow`。已登录不代表可以提交。
+
+暂停记录保存在本机的 `~/.web-image-bridge/flow-pause.json`，由命令行、MCP 和工作室共用。重启、检查登录和清除额度冷却都不会解除暂停。只有记录损坏时不会自动恢复：确认网页正常后，在「设置 → 渠道管理 → Flow」点「恢复提交」，或在安装目录运行 `node dist\cli.js flow-resume`。`node dist\cli.js status --json` 中的 `flow.pausedAt` 表示当前暂停，`flow.resumesAt` 是自动恢复的时间，`flow.recovery` 给出恢复步骤。
 
 ## Muse
 
@@ -241,7 +244,7 @@ node dist\cli.js video -P flow -p "红色纸船漂在湖面上" --resolution 360
 | `login [-P chatgpt\|gemini\|flow\|muse\|all]` | 打开浏览器手动登录或完成人机验证，关闭窗口即保存。登录全部时，每个平台的窗口依次打开，不需要的直接关掉 |
 | `status [--check] [-P chatgpt\|gemini\|flow\|muse\|all] [--json]` | 查看浏览器、目录和运行中的任务。加 `--check` 检查登录状态，以及 Flow 的常驻项目和剩余积分，加 `-P` 可只检查指定平台 |
 | `studio` | 在浏览器里打开生图工作室 |
-| `flow-resume` | 手动确认 Flow 网页恢复后，解除图片和视频的本机暂停。只允许新任务 |
+| `flow-resume` | 提前解除 Flow 图片和视频的本机暂停，通常不需要：它 1 分钟后自动结束。只允许新任务 |
 | `gen -p "提示词" [选项]` | 生图或改图 |
 | `video -p "提示词" [选项]` | 用 Flow、Muse 或 Gemini 生成视频。用 Flow 时要用积分 |
 | `video-status [--job 编号] [--no-wait] [--json]` | 取回 Flow 的视频，不会重新提交，也不会再扣积分。不写编号时列出最近 10 个任务 |
@@ -352,7 +355,7 @@ node dist\cli.js video -P flow -p "红色纸船漂在湖面上" --resolution 360
 | `query_web_image_studio` | 通过 `op`、`params` 读取工作室。用 `list_models` 和 `{provider}` 读取生图模型。ChatGPT、Gemini 返回网页菜单，Flow 返回支持的模型 ID，Muse 返回空列表。`check_update` 检查新版本 |
 | `update_web_image_studio` | 通过 `op`、`params` 操作工作室。`generate` 支持 `count`、`mode` 和 `reasoning`。指定 Flow 时用 `model` 选择图片或视频模型。传 `kind: "video"` 时生成视频，可加 `durationSec`（Flow 3～15，Muse 4～30）。Flow 的视频要用积分，只有指定 `provider: "flow"` 或加上 `paid: true` 时才会用它。`resume_job` 取回已经用过积分、还没收到的视频。`logout` 需要指定 `provider`，`update` 更新本程序 |
 
-Flow 暂停提交时，用 `query_web_image_studio` 的 `state` 操作传入 `{"muse":true,"flow":true}`，在 `channels` 中查看 Flow 的 `pausedAt`。仅当用户已手动确认网页恢复并明确要求解除暂停时，才用 `update_web_image_studio` 的 `resume_flow` 操作，传入刚看到的 `pausedAt`。如果期间又出现拦截，旧的确认会失效。恢复不会重新提交任何任务。
+Flow 暂停提交时，用 `query_web_image_studio` 的 `state` 操作传入 `{"muse":true,"flow":true}`，在 `channels` 中查看 Flow 的 `pausedAt` 和 `resumesAt`（自动恢复的时间）。仅当用户已手动确认网页恢复并明确要求提前解除暂停时，才用 `update_web_image_studio` 的 `resume_flow` 操作，传入刚看到的 `pausedAt`。如果期间又出现拦截，旧的确认会失效。恢复不会重新提交任何任务。
 
 使用 `save_settings` 和 `params: {"imageModels":{"flow":"nano-banana-2.1"}}` 可单独修改 Flow 的默认生图模型，其他渠道保持原样。模型名以 `list_models` 的结果为准。将对应值设为 `null` 时，ChatGPT 和 Gemini 恢复「跟随网页」，Flow 恢复 Nano Banana 3。
 
@@ -404,7 +407,7 @@ Flow 暂停提交时，用 `query_web_image_studio` 的 `state` 操作传入 `{"
 | `CREDIT_CAP_EXCEEDED` | Flow 的报价超过上限，或者读不到报价。没有提交，也没有扣积分。换更短的时长或更低的清晰度，或调大 `FLOW_MAX_CREDITS_PER_CALL` |
 | `INSUFFICIENT_CREDITS` | Flow 账号的剩余积分不够，没有提交 |
 | `RECAPTCHA_UNUSUAL_ACTIVITY` | Google 把操作当成了异常活动。**不要重试**，见[被当成异常活动时](#被当成异常活动时) |
-| `FLOW_PAUSED` | 因先前的异常活动提示，本机停止了这次任务，没有发出生成请求。见[恢复提交](#被当成异常活动时) |
+| `FLOW_PAUSED` | 因先前的异常活动提示，本机停止了这次任务，没有发出生成请求。1 分钟后自动恢复，见[被当成异常活动时](#被当成异常活动时) |
 | `PEAK_HOURS_RESTRICTED` | 高峰时段（大约 UTC 14 点到 17 点），Flow 不让没有会员的账号使用 |
 | `REGION_UNSUPPORTED` | Flow 在你现在的地区不能用。检查代理的出口地区和 Google 账号所属的地区 |
 | `AGENT_UI_UNSUPPORTED` | 这个 Flow 项目只有 Agent 界面，没有手动选择模型的控件。在输入框里关掉 Agent，或换一个项目 |
