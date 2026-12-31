@@ -28,7 +28,7 @@ Flow（flow.google.com）和 Muse（muse.ai），把图片和视频保存到本�
 
 | 参数 | 必填 | 说明 |
 |---|---|---|
-| `provider` | | **默认省略**（= `auto`，自动选平台）；只有用户点名，或要用只有 Flow 才有的选项时，才传 `chatgpt` \| `gemini` \| `flow` \| `muse`，见第 3 节 |
+| `provider` | | **默认省略**（= `auto`，自动选平台）；只有用户点名，或用户明确要求只有 Flow 才能做的事时，才传 `chatgpt` \| `gemini` \| `flow` \| `muse`，见第 3 节 |
 | `allow_fallback` | | 省略时按用户的设置（初始为开启）：首选平台未登录 / 无额度 / 要求人机验证时自动换下一个平台；用户说「只用某平台」时传 `false` |
 | `prompt` | ✔ | 非空提示词，最多 8000 个字符，会原样发给网页。润色开启时是你扩写好的描述，关闭时是用户这次的原话，见第 2 节 |
 | `output_dir` | | 保存目录，**绝对路径**；不传则用默认目录 |
@@ -37,7 +37,7 @@ Flow（flow.google.com）和 Muse（muse.ai），把图片和视频保存到本�
 | `aspect_ratio` | | `1:1`、`16:9`、`9:16`、`4:3`、`3:4` 等。Flow 另有 `21:9`、`3:2`、`2:3`、`4:5`、`5:4`、`4:1`、`1:4`、`8:1`、`1:8` |
 | `mode` | | ChatGPT 或 Gemini 网页菜单里的模型名称。ChatGPT 也接受 `instant` / `thinking`。省略时使用渠道默认模型。Flow 用 `model`，Muse 没有可选的模型 |
 | `model` | | 只有 Flow：`nano-banana-3`、`nano-banana-2.1`、`nano-banana-2-lite`。用户点名时才传。省略时使用 Flow 的默认生图模型，初始为 Nano Banana 3 |
-| `resolution` | | 只有 Flow：`1k`（默认）、`2k`、`4k`、`8k`。`2k` 不用积分；`4k` 和 `8k` 没有免费档时，保存现有最大的，并在 `notes` 里说明 |
+| `resolution` | | 只有 Flow，用户明确要求时才传：`1k`（默认）、`2k`、`4k`、`8k`。`2k` 不用积分；`4k` 和 `8k` 没有免费档时，保存现有最大的，并在 `notes` 里说明 |
 | `count` | | 只有 Flow：一次 1～4 张，默认 1。用户明确要多张时才传 |
 | `timeout_ms` | | 单个平台等待出图的时间，默认 240000，可设 30000～900000 毫秒。排队、上传和下载另计 |
 | `return_preview` | | `true` 时附带 ≤512px 缩略图（几十 KB）；默认只返回路径 |
@@ -87,9 +87,11 @@ Flow（flow.google.com）和 Muse（muse.ai），把图片和视频保存到本�
 
 ## 3. 选择平台
 
-**默认省略 `provider`。** 自动路由按用户设置排序，初始默认 ChatGPT、Gemini、Flow、Muse（Flow 和 Muse 要用户登录过才会用到）。只有额度用完、未登录或需要人机验证等账号暂时不能用的情况才会换平台。自动模式会把近期用完额度的平台排在后面，必要时仍会尝试。指定平台后优先尝试该平台。不要为了选平台先调用 `check_web_image_auth`，也不要按题材自行指定平台。
+**默认省略 `provider`。** 用哪个渠道由用户在工作室里决定，现在选的是哪个，写在 `generate_web_image` 和 `generate_web_video` 的说明里。用户没有指定时，图片按 ChatGPT、Gemini、Flow、Muse 的顺序（Flow 和 Muse 要用户登录过才会用到）。只有额度用完、未登录或需要人机验证等账号暂时不能用的情况才会换平台。自动模式会把近期用完额度的平台排在后面，必要时仍会尝试。指定平台后优先尝试该平台。不要为了选平台先调用 `check_web_image_auth`，也不要按题材自行指定平台。
 
-有些要求只有 Flow 能做到，这时直接传 `provider: "flow"`，同样不用积分：
+**不要自己换渠道。** 某个渠道慢、超时或出错时，把情况告诉用户，先问用户要不要换。用户没有说以后都换时，下一次仍然省略 `provider`。
+
+有些要求只有 Flow 能做到。**用户自己明确要求**时才传 `provider: "flow"`，同样不用积分；不要自己决定要 2K 或多张：
 
 - 要 2K 原图：`resolution: "2k"`
 - 一次出 2～4 张：`count`
@@ -103,7 +105,7 @@ Flow（flow.google.com）和 Muse（muse.ai），把图片和视频保存到本�
 | 没提平台 | 省略 | 省略 |
 | 「用 Gemini / Nano Banana」 | `gemini` | 省略 |
 | 「用 ChatGPT / GPT」 | `chatgpt` | 省略 |
-| 「用 Flow」，或者要 2K、一次多张、10 张以上参考图、特殊比例 | `flow` | 省略 |
+| 「用 Flow」，或者用户明确要 2K、一次多张、10 张以上参考图、特殊比例 | `flow` | 省略 |
 | 「用 Muse」 | `muse` | 省略 |
 | 「只用 X，不要换」 | 对应平台 | `false` |
 | 「每个平台各出一版」 | 每个平台调用一次 | `false` |
@@ -198,7 +200,7 @@ Flow（flow.google.com）和 Muse（muse.ai），把图片和视频保存到本�
 | `QUOTA_EXCEEDED` | 只在 `allow_fallback: false` 或生成视频时出现。**不要重试**；告诉用户额度已用完和恢复时间。问用户是否改用其他平台（生成视频时，是另一个视频渠道）。 |
 | `AUTH_REQUIRED` | **停止重试。** 把错误里的 `login` 命令原样交给用户，请用户在终端运行，在弹出的窗口中手动登录后关闭窗口，再告诉你继续。绝不索要密码。 |
 | `CAPTCHA_REQUIRED` | **停止重试。** 同上：请用户运行 `login` 命令，在窗口中手动完成人机验证后关闭窗口。不要尝试自动处理验证。 |
-| `TIMEOUT` | 网站可能仍在生成。恢复方法里有 `get_media_task` 时，过一会儿用它取回，不要重新提交。没有时先请用户看一下输出目录，再决定是否重试（可加大 `timeout_ms`）。 |
+| `TIMEOUT` | 网站可能仍在生成。恢复方法里有 `get_media_task` 时，过一会儿用它取回，不要重新提交。没有时先请用户看一下输出目录，再决定是否重试（可加大 `timeout_ms`）。不要自己改用其他渠道。 |
 | `PAGE_NOT_READY` | 网页没加载完，重试一次；仍失败就告诉用户检查网络或代理。用 Gemini 生成视频时出现，也可能是账号还不能做视频：按 Google 的说明，个人账号要有 Google AI 会员。 |
 | `PROMPT_NOT_FOUND` / `SUBMIT_FAILED` | 重试一次；仍失败就把恢复方法转告用户（可能网站改版）。 |
 | `RESTART_REQUIRED` | **停止重试。** 生图工具更新后客户端还没有重启，读不到登录。请用户完全退出客户端再打开（Claude 要从右下角托盘图标退出），不要让用户重新登录。结果的 `fallbackReason` 里提到「还没有重启」时，也这样转告。 |

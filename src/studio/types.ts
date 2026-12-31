@@ -256,6 +256,8 @@ export interface StudioState {
   browser: string;
   imageCount: number;
   update?: UpdateView;
+  /** For a chat model that asks without `muse` and `flow`, as pages from before them do: what is left out. */
+  note?: string;
 }
 
 // ----- operations --------------------------------------------------------------------------

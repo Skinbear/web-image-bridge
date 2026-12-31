@@ -15,7 +15,7 @@ import { FileQuotaStore, quotaKey, QUOTA_STATE_FILE } from '../providers/quota-s
 import { DEFAULT_ORDER, MAKES, PROVIDER_CHOICES, takesCredits, videoChoices } from '../providers/router.js';
 import {
   ASPECT_RATIO, FLOW_IMAGE_MODELS, FLOW_VIDEO_MODELS, flowImageModel, flowVideoModel, hasModelPicker,
-  MODEL_PROVIDERS, MAX_REFERENCES, PROVIDER_LABEL, ProviderError, PROVIDERS, VIDEO_LIMITS, VIDEO_SECONDS, type RunHooks,
+  MODEL_PROVIDERS, MAX_REFERENCES, PROVIDER_LABEL, ProviderError, PROVIDERS, VIDEO_LIMITS, VIDEO_SECONDS, type ProviderName, type RunHooks,
 } from '../providers/types.js';
 import { checkSwitchedOn, checkVideo, fetchVideo, finishedVideo, firstChannel, flowInfo, flowJobs, generate, listModels, makePreviews, profiles } from '../runner.js';
 import { InvalidInputError, outputPath } from '../utils/input.js';
@@ -330,8 +330,8 @@ export class Studio {
   private snapshot({ muse, flow }: Ops['state'][0]): StudioState {
     const jobs = this.jobs.list();
     const settings = this.settings();
-    const unknown: readonly unknown[] = [...(muse ? [] : ['muse']), ...(muse && flow ? [] : ['flow'])];
-    for (const name of ['preferredProvider', 'preferredVideoProvider'] as const) if (unknown.includes(settings[name])) settings[name] = 'auto';
+    const unknown: ProviderName[] = [...(muse ? [] : ['muse' as const]), ...(muse && flow ? [] : ['flow' as const])];
+    for (const name of ['preferredProvider', 'preferredVideoProvider'] as const) if (unknown.some((p) => p === settings[name])) settings[name] = 'auto';
     const shown = this.library.get(jobs.flatMap((j) => [...j.images, ...(j.request.references ?? [])]));
     return {
       ...this.rev(),
@@ -349,6 +349,7 @@ export class Studio {
       browser: this.browser.label,
       imageCount: this.library.size,
       update: this.updates.view(),
+      ...(unknown.length ? { note: `这是给旧版页面的结果，没有列出 ${[...unknown].reverse().map((p) => PROVIDER_LABEL[p]).join(' 和 ')}，默认渠道是它们时也只显示 auto。在对话中查看请传 {"muse": true, "flow": true}。` } : {}),
     };
   }
 

@@ -289,7 +289,7 @@ export function describeError(e: unknown, providerHint?: string): ErrorReport {
           reason: `等待 ${p} ${video ? '生成视频' : '出图'}超时。网站可能仍在生成。${reply}`,
           recovery: jobId ? comeBack(jobId, projectUrl) : [
             `先检查输出目录和网页${projectUrl ? `上的项目（${projectUrl}）` : ''}${projectUrl ? '里' : '上'}是否已经${video ? '生成了视频' : '出图'}，再决定是否重试。`,
-            `重试时可调大 timeout_ms（例如 ${timeout}）。`,
+            `重试时可调大 timeout_ms（例如 ${timeout}）。不要自行改用其他渠道，先问用户。`,
           ],
         };
       case 'REFUSED':

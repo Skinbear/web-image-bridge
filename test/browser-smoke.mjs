@@ -375,12 +375,15 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
       client.setNotificationHandler(ToolListChangedNotificationSchema, resolve);
       setTimeout(reject, 10_000, new Error('no notice about the changed tool')).unref();
     });
-    const saved = await studio('update', 'save_settings', { promptPolish: true, enabled: { chatgpt: false } });
+    const channel = async () => (await client.listTools()).tools.find((t) => t.name === 'generate_web_image').description.match(/默认生图渠道[^。]*/)[0];
+    assert.doesNotMatch(await channel(), /Gemini/);
+    const saved = await studio('update', 'save_settings', { promptPolish: true, enabled: { chatgpt: false }, preferredProvider: 'gemini' });
     assert.match(saved.promptRule, /已开启.*扩写/);
     await told;
     assert.equal(await rule(), '已开启');
+    assert.match(await channel(), /是 Gemini/);
     const off = await client.callTool({ name: 'check_web_image_auth', arguments: { provider: 'chatgpt' } });
-    assert.match(JSON.parse(off.content[0].text).summary, /已登录.*已停用生图/);
+    assert.match(JSON.parse(off.content[0].text).summary, /已登录.*已停用生图.*默认生图渠道是 Gemini/);
 
     await client.close();
     assert.deepEqual((await status()).sharedBrowser, { chatgpt: 'not running', gemini: 'not running', flow: 'never used', muse: 'never used' });

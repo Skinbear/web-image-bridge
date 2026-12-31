@@ -113,6 +113,7 @@ try {
   check('generate_web_image declares outputSchema with routing fields', ['savedFiles', 'actualProvider', 'attemptedProviders', 'fallbackReason'].every((k) => k in op));
   check('generate_web_image returns ready-made markdown', 'markdown' in op && /markdown[^。]*原样粘贴/.test(gen?.description ?? ''));
   check('generate_web_image states how to write the prompt', /提示词润色：已(开启|关闭)。/.test(gen?.description ?? ''));
+  check('generate_web_image names the channel of the user, and leaves it to them', /默认生图渠道|生图渠道都已/.test(gen?.description ?? '') && /用户自己明确要求.*"flow"/.test(gen?.description ?? '') && /超时.*先问用户/.test(gen?.description ?? ''));
   check('descriptions are bilingual', /[\u4e00-\u9fff]/.test(gen?.description ?? '') && /[A-Za-z]{4,}/.test(gen?.description ?? ''));
 
   const video = tools.find((t) => t.name === 'generate_web_video');
@@ -138,6 +139,7 @@ try {
   check('a call for a video waits 35 s, 45 s at the most', waits(video) && waits(task));
   check('get_media_task takes job_id or project_url, and never submits', ['job_id', 'project_url'].every((k) => k in (task?.inputSchema?.properties ?? {})) && !(task?.inputSchema?.required ?? []).length && /绝不会重新提交/.test(task?.description ?? ''));
   check('cancel_media_task says that credits are not refunded', JSON.stringify(cancel?.inputSchema?.required) === '["job_id"]' && /不会因为取消而退回/.test(cancel?.description ?? '') && cancel?.annotations?.destructiveHint === true);
+  check('generate_web_video names the channel of the user', /默认视频渠道|视频渠道都已/.test(video?.description ?? ''));
   check('generate_web_video states how to write the prompt', /提示词润色：已(开启|关闭)。/.test(video?.description ?? ''));
 
   const auth = tools.find((t) => t.name === 'check_web_image_auth');

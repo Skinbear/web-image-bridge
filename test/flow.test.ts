@@ -19,7 +19,7 @@ import { shorten } from '../src/providers/base.js';
 import { describeSurvey, stateOf, withoutIds, withoutMail, type Look, type Survey } from '../src/providers/survey.js';
 import { FIRST_FOR_VIDEOS, ProviderError, type GenerateVideoOptions, type ProviderErrorCode } from '../src/providers/types.js';
 import { JobStore, type VideoJob } from '../src/jobs/store.js';
-import { checkSwitchedOn, flowRequest } from '../src/runner.js';
+import { channelRule, checkSwitchedOn, flowRequest } from '../src/runner.js';
 import { InvalidInputError } from '../src/utils/input.js';
 import { defaultOutputDir, defaultVideoDir, routeEnv } from '../src/utils/settings.js';
 
@@ -222,6 +222,16 @@ test('the new variables win over the old ones, and the new defaults are those of
   } finally {
     process.env = env;
   }
+});
+
+test('a chat model is told by name which channel the user has chosen', () => {
+  const chosen = { DEFAULT_PROVIDER_ORDER: 'gemini', DEFAULT_VIDEO_PROVIDER_ORDER: 'flow' };
+  assert.match(channelRule('image', chosen), /默认生图渠道是 Gemini/);
+  assert.match(channelRule('video', chosen), /默认视频渠道是 Flow/);
+  for (const kind of ['image', 'video'] as const) assert.match(channelRule(kind, {}), /没有指定默认.*自动选择/);
+  // A choice that is switched off is none.
+  assert.doesNotMatch(channelRule('image', { ...chosen, DISABLED_PROVIDERS: 'gemini' }), /Gemini/);
+  assert.match(channelRule('image', { DISABLED_PROVIDERS: 'chatgpt,gemini,flow,muse' }), /都已.*停用/);
 });
 
 test('every way in which Flow can fail says what to do and what it has cost', async () => {

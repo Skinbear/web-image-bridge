@@ -170,6 +170,8 @@ describe('routing rules', () => {
       const e = await t.goFail();
       assert.ok(e instanceof ProviderError && e.code === code);
       assert.deepEqual(t.calls, ['chatgpt']);
+      // Nor does the chat model in the place of the router.
+      if (code === 'TIMEOUT') assert.match(describeError(e).recovery.join(' '), /不要自行改用其他渠道，先问用户/);
     }
   });
 

@@ -834,6 +834,11 @@ test('service: access, uploads, images, parameters, long polling', async () => {
   assert.deepEqual([await preferred({}), await preferred({ muse: true })], ['auto', 'muse']);
   await api('save_settings', { preferredProvider: 'flow' });
   assert.deepEqual([await preferred({ muse: true }), await preferred(now)], ['auto', 'flow']);
+  // A chat model that asks like an old page learns that this is not everything.
+  const note = async (page: object) => (await api<StudioState>('state', page)).body.note;
+  assert.match((await note({}))!, /没有列出 Flow 和 Muse.*\{"muse": true, "flow": true\}/);
+  assert.match((await note({ muse: true }))!, /没有列出 Flow/);
+  assert.equal(await note(now), undefined);
   await api('save_settings', { preferredProvider: 'auto' });
   // All may be off, for pictures too. The default channel goes with its switch.
   await api('save_settings', { preferredProvider: 'gemini' });

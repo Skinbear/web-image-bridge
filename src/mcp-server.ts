@@ -27,7 +27,7 @@ import {
   VIDEO_SECONDS, type GenerateOptions, type GenerateVideoResult, type ProviderName,
 } from './providers/types.js';
 import { PROVIDER_CHOICES, videoChoices } from './providers/router.js';
-import { authReport, closeJobs, finishedVideo, flowJobs, followJob, generate, makePreview, quoteVideo, type GeneratedResult } from './runner.js';
+import { authReport, channelRule, closeJobs, finishedVideo, flowJobs, followJob, generate, makePreview, quoteVideo, type GeneratedResult } from './runner.js';
 import { callStudio, StudioError, studioImages } from './studio/client.js';
 import { newId } from './studio/library.js';
 import { READ_OPS, WRITE_OPS, type OpName, type Ops } from './studio/types.js';
@@ -45,7 +45,7 @@ const RUN = { shared: true, replacedBy };
 const INSTRUCTIONS =
   'web-image-bridge 通过用户本机已登录的 ChatGPT / Gemini / Flow / Muse 网页账号生成图片，用 Flow、Muse 或 Gemini 生成视频，文件保存在本地。' +
   '用 generate_web_image 生成或修改图片（每次 30 秒～4 分钟，不要重复调用同一请求），返回本地绝对路径；' +
-  '除非用户点名平台，否则省略 provider。按用户配置选择平台，默认先用 ChatGPT。未登录、额度耗尽或需要人机验证时自动切换。图片都不用积分。' +
+  '用哪个渠道由用户决定，默认渠道写在各工具的说明里：除非用户自己点名，否则省略 provider，也不要因为某个渠道慢、超时或出错就自己换一个。未登录、额度耗尽或需要人机验证时程序会自动切换。图片都不用积分。' +
   // Not the setting itself: a client reads this text once, but the tool descriptions again after a change.
   'prompt 怎么写，按 generate_web_image 说明里「提示词润色」的状态来。每次都按用户这次的话重新画，不要沿用以前的提示词或图片，用户要求时除外。' +
   '用户要视频时用 generate_web_video（Flow、Muse、Gemini 登录一个就能用，除非用户点名，否则省略 provider）。Flow 的视频会用掉 Google 账号的积分，先读那个工具说明里的用法。' +
@@ -158,8 +158,9 @@ const count = z.number().int().min(1).max(4).optional();
 
 const generateDescription = () =>
   '用用户登录的 ChatGPT（chatgpt.com/images）、Gemini（gemini.google.com/image）、Flow（flow.google.com）或 Muse（muse.ai）网页版生成或修改图片，原图保存到本地。' +
-  '省略 provider 或传 "auto" 时，按配置选择平台，默认先用 ChatGPT。当前平台额度用完、未登录或出现人机验证时，' +
-  '自动切换到下一个平台。只有用户明确点名平台时才传 provider；例外：要 2K 原图、一次多张、10 张以上的参考图，或 4:1、8:1 这类特殊比例时，传 "flow"（同样不用积分）。' +
+  channelRule() + '当前平台额度用完、未登录或出现人机验证时，程序会自动切换到下一个平台。只有用户明确点名平台时才传 provider。' +
+  '唯一的例外：用户自己明确要求 2K 原图、一次多张、10 张以上的参考图，或 4:1、8:1 这类特殊比例时，传 "flow"（只有它能做，同样不用积分）。不要自己决定要这些。' +
+  '遇到慢、超时或其他错误时，不要自己换渠道，把情况告诉用户，先问用户。' +
   '用户在工作室里停用的渠道，点名也不能用。默认后台运行。要视频时用 generate_web_video。' +
   promptRule() +
   '返回 JSON：markdown（要在回复里显示图片时原样粘贴，不要改动里面的路径）、provider / actualProvider（实际出图平台）、attemptedProviders、fallbackReason（发生切换时的原因）、savedFiles（绝对路径）、' +
@@ -167,7 +168,7 @@ const generateDescription = () =>
   '修改已有图片时把本地绝对路径放进 reference_images。同一平台的请求自动排队，不同平台可并行。默认不返回图片数据，' +
   'return_preview=true 时附带一张 ≤512px 的 JPEG 缩略图。\n' +
   "Generate or edit images with the user's own ChatGPT / Gemini / Flow / Muse web account in their logged-in local browser. Omit provider: " +
-  'auto routing follows the configured order (ChatGPT first by default) and switches when quota runs out, login or verification is needed. Saves images ' +
+  'the user has chosen the channel in the settings. It switches by itself when quota runs out, login or verification is needed; never switch on your own after a slow or failed attempt, ask the user. Saves images ' +
   'to disk and returns JSON with absolute paths and ready-made markdown. Takes 30 s – 4 min. Pass reference_images (absolute paths) to edit or use references.';
 
 const generateTool = server.registerTool(
@@ -179,7 +180,7 @@ const generateTool = server.registerTool(
       provider: z
         .enum(PROVIDER_CHOICES)
         .default('auto')
-        .describe('生图平台，默认 "auto"（自动选择与切换）；仅当用户点名，或要用只有 Flow 才有的选项时才传 / platform, default "auto"'),
+        .describe('生图平台，默认 "auto"（自动选择与切换）；仅当用户点名，或用户明确要求只有 Flow 才能做的事时才传 / platform, default "auto": only when the user names one'),
       allow_fallback: z
         .boolean()
         .optional()
@@ -203,7 +204,7 @@ const generateTool = server.registerTool(
         .optional()
         .describe('ChatGPT 或 Gemini 网页菜单里的模型名称。ChatGPT 也接受 "instant" 和 "thinking"。Muse 没有可选模型，Flow 用 model / web model label'),
       model: z.enum(FLOW_IMAGE_MODELS).optional().describe('仅 Flow 支持。省略时使用该渠道的默认图片模型，初始为 Nano Banana 3。账号没有所选模型时会报错 / Flow only: image model'),
-      resolution: z.enum(IMAGE_RESOLUTIONS).optional().describe('只有 Flow：清晰度，默认 "1k"。"2k" 不用积分；"4k" 和 "8k" 没有免费档时，保存现有最大的并在 notes 里说明 / Flow only'),
+      resolution: z.enum(IMAGE_RESOLUTIONS).optional().describe('只有 Flow：清晰度，默认 "1k"，用户明确要求时才传。"2k" 不用积分；"4k" 和 "8k" 没有免费档时，保存现有最大的并在 notes 里说明 / Flow only'),
       count: count.describe('只有 Flow：一次生成几张，默认 1。用户明确要多张时才传 / Flow only: number of images, only when the user asks for several'),
       timeout_ms: z.number().int().min(30_000).max(900_000).optional().describe('每个平台提交后等待图片的毫秒数，省略则按用户设置（默认 240000）/ wait per provider after submission'),
       return_preview: z.boolean().optional().describe('附带第一张图的 ≤512px JPEG 缩略图，默认 false / include a small preview image'),
@@ -321,7 +322,7 @@ const afterWait = (call: LongResult<VideoReply>): VideoReply => (call.done ? cal
 
 const videoDescription = () =>
   '用用户登录的 Flow（flow.google.com）、Muse（muse.ai）或 Gemini（gemini.google.com/videos）网页版生成视频，也能让图片动起来，MP4（带声音）保存到本地。只在用户要视频时使用。' +
-  '省略 provider 或传 "auto" 时，使用用户设置的视频默认渠道；没有设置时，按 Flow、Muse、Gemini 的顺序用第一个登录过的。只有用户明确点名时才传 provider。续写或修改一段视频时用 Muse 或 Gemini。' +
+  channelRule('video') + '没有指定时，按 Flow、Muse、Gemini 的顺序用第一个登录过的。只有用户明确点名时才传 provider。续写或修改一段视频时用 Muse 或 Gemini。' +
   promptRule(undefined, 'video') +
   '积分：只有 Flow 的视频会用掉 Google 账号的积分。omni-flash-1.2 的 360p 每秒 1 积分、720p 每秒 3 积分，veo-3.1-lite 的 720p 一段 10 积分；省略 model 时会按清晰度和时长选合适的。' +
   '先看效果的草稿用 resolution="360p"；直接要 720p 成片时用默认设置。不要自己把 count 调到 1 以上，也不要自己选 11 秒以上的时长。' +
@@ -538,7 +539,7 @@ server.registerTool(
     description:
       '读取用户本机的「生图工作室」，主要供工作室页面使用。对话中可用 op="list_images" 在素材库里找图片和视频：params {query?, filter?: "all"|"generated"|"imported"|"favorite"|"picture"|"video", ' +
       'provider?, tag?, sort?: "newest"|"oldest", offset?, limit?}，返回的 path 可直接用作 generate_web_image 的 reference_images 或 generate_web_video 的 reference_files。' +
-      'op="images" 返回图片本身（视频为一张截图）：params {ids, size?: "thumb"|"view"}，只在需要看图时用。op="state" 返回任务、渠道、设置和收藏的提示词；op="check_login" 在后台重新检查登录状态。' +
+      'op="images" 返回图片本身（视频为一张截图）：params {ids, size?: "thumb"|"view"}，只在需要看图时用。op="state" 返回任务、渠道、设置和收藏的提示词，params 要传 {muse: true, flow: true}，否则不列出这两个渠道；op="check_login" 在后台重新检查登录状态。' +
       'op="list_models" 返回生图模型。指定 provider 为 chatgpt 或 gemini 时读取网页菜单，flow 返回支持的模型 ID，muse 返回空列表。op="check_update" 到 GitHub 查看本程序有没有新版本。\n' +
       "Read the user's local image studio (library, jobs, channels, settings). In chat, use list_images to find images by keyword.",
     inputSchema: { op: z.enum([...READ_OPS, 'images']), params },

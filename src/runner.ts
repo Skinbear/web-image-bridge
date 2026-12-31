@@ -750,6 +750,19 @@ export function videoLogins(login: Record<string, string>, env = routeEnv()): Pr
   return channels.every((p) => login[p] === 'logged_out') ? channels : [];
 }
 
+/**
+ * The user's choice by name, for a chat model. Told only that "the settings decide", one took a channel that it had read
+ * more about, and stayed with it (2026-12-31).
+ */
+export function channelRule(kind: MediaKind = 'image', env = routeEnv()): string {
+  const what = kind === 'video' ? '视频' : '生图';
+  const [first] = providerOrder(env, kind);
+  if (!first) return `${what}渠道都已被用户停用。`;
+  return platformsIn(env, orderVariable(kind)).includes(first)
+    ? `用户设置的默认${what}渠道是 ${PROVIDER_LABEL[first]}，省略 provider 时先用它。`
+    : `用户没有指定默认${what}渠道，省略 provider 时自动选择。`;
+}
+
 /** Browser detection + profile + per-provider login state + repair commands. */
 export async function authReport(providers: ProviderName[], run: RunOptions = {}): Promise<AuthReport> {
   const target = resolveBrowser();
@@ -781,6 +794,8 @@ export async function authReport(providers: ProviderName[], run: RunOptions = {}
   else if (!providers.some((p) => enabled.includes(p))) pictures += '本次检查的渠道已停用生图，请检查其他已启用的渠道。';
   else if (enabled.some((p) => fix[p])) pictures += '请在终端运行对应的修复命令，如需登录或验证，请手动完成后关闭窗口。';
   else pictures += '请先登录已启用的生图渠道。';
+  if (enabled.length) pictures += channelRule('image', env);
+  if (several && providerOrder(env, 'video').length) pictures += channelRule('video', env);
   if (restart) pictures = `${restart}${parts.join('；')}。`;
   const pause = status.flow && flowPause.current;
   if (pause) pictures += `Flow 因异常活动已暂停提交图片和视频${pause.resumesAt ? `，${FLOW_PAUSE_MINUTES} 分钟内自动恢复，不用操作。` : '。请先手动确认网页恢复，再到工作室的渠道管理里恢复提交。'}`;
