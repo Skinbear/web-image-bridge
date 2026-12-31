@@ -256,15 +256,17 @@ export class FlowResults {
     return moved;
   }
 
-  /** From the newest card down, until `enough`. */
-  private async scan(enough: (cards: Card[]) => boolean): Promise<Card[]> {
+  /** From the newest card down, until `enough`. `whole`: nothing is left further down that nobody has looked at. */
+  private async scan(enough: (cards: Card[]) => boolean): Promise<{ all: Card[]; whole: boolean }> {
     await this.scroll(0);
     let all = await this.cards();
-    for (let screens = 0; screens < 20 && !enough(all) && await this.scroll(1); screens++) {
+    for (let screens = 0; !enough(all) && await this.scroll(1); screens++) {
+      if (screens === 20) return { all, whole: false };
       const known = new Set(all.flatMap(({ keys }) => keys));
-      all = [...all, ...(await this.cards()).filter(({ state, keys }) => state === 'ready' && !keys.some((key) => known.has(key)))];
+      // Failures are counted from the oldest one in view, so further down their numbers mean nothing.
+      all = [...all, ...(await this.cards()).filter(({ state, keys }) => state !== 'failed' && !keys.some((key) => known.has(key)))];
     }
-    return all;
+    return { all, whole: true };
   }
 
   /** One look at what has become of a request. */
@@ -272,9 +274,10 @@ export class FlowResults {
     await this.away();
     const promptOf = ({ keys }: Card) => this.prompts.get(keys[0]);
     // Older ones than those of before cannot be ours.
-    const cards = await this.scan((all) => {
+    const isOld = ({ keys }: Card) => keys.some((key) => wish.before.includes(key));
+    const { all: cards, whole } = await this.scan((all) => {
       const { ready, pending, failed } = cardsOf(all, wish, promptOf);
-      return ready.length > 0 || pending || failed.length > 0 || all.some(({ keys }) => keys.some((key) => wish.before.includes(key)));
+      return ready.length > 0 || pending || failed.length > 0 || all.some(isOld);
     });
     // A different job may already be preparing its files. Pause before looking up any other cards' prompts.
     const initial = cardsOf(cards, wish, promptOf);
@@ -291,9 +294,16 @@ export class FlowResults {
     const { ready, pending, unknown } = cardsOf(cards, wish, promptOf);
     // Nobody can say what these show. As many as were asked for, and nothing else is there: they are ours.
     const found = ready.length || pending || failed || unknown.length > wish.count ? ready : unknown;
+    const busy = pending || (!found.length && !failed);
+    // A card whose file does not load may be anything, if it is a new one.
+    const newer = cards.some(isOld) ? cards.slice(0, cards.findIndex(isOld)) : cards;
+    const missing = busy && !pending && !unknown.length && whole && !newer.some(({ state }) => state === 'loading')
+      // A page that has not loaded its list shows no cards, either.
+      && (cards.length > 0 || !!await this.ui.find('emptyProject'));
     return {
       ready: found.slice(0, wish.count).map(({ keys }) => keys[0]),
-      busy: pending || (!found.length && !failed),
+      busy,
+      ...(missing ? { missing } : {}),
       ...(problem ? { failed: problem } : {}),
     };
   }
@@ -369,16 +379,24 @@ export class FlowResults {
 
     /** Those with our prompt in them, and whether they have been answered. */
     const requests = new Map<Request, boolean>();
+    /** Those that the site has not even begun to answer, or is turning down. */
+    const unheard = new Set<Request>();
     const answer = { at: 0, problem: '', certain: false, good: false, ids: new Set<string>() };
     /** Another request with the prompt in it may have been fine: then nobody can say which one was ours. */
     const refused = () => answer.certain && !answer.good;
     const onRequest = (request: Request) => {
-      if (request.method() === 'POST' && mentions(request.postData() ?? '', wish.prompt)) requests.set(request, false);
+      if (request.method() !== 'POST' || !mentions(request.postData() ?? '', wish.prompt)) return;
+      requests.set(request, false);
+      unheard.add(request);
     };
-    const onFailed = (request: Request) => void requests.delete(request);
+    const onFailed = (request: Request) => {
+      requests.delete(request);
+      unheard.delete(request);
+    };
     const onResponse = async (response: Response) => {
       const request = response.request();
       if (!requests.has(request)) return;
+      if (response.ok()) unheard.delete(request);
       const text = await response.text().catch(() => '');
       const status = response.status();
       const problem = /PUBLIC_ERROR_[A-Z_]+/.exec(text)?.[0] ?? (status === 429 ? 'REQUESTS_THROTTLED (HTTP 429)' : status >= 400 ? `HTTP ${status}` : '');
@@ -392,6 +410,7 @@ export class FlowResults {
         for (const id of uuidsIn(text)) if (!asked.has(id)) answer.ids.add(id);
       }
       requests.set(request, true);
+      unheard.delete(request);
       answer.at = Date.now();
     };
     page.on('request', onRequest);
@@ -424,7 +443,9 @@ export class FlowResults {
           throw this.failure(answer.problem, settled && refused() ? 'no' : undefined);
         }
         if (pending) {
-          if (taken || now - pendingSince >= PENDING_MS) break;
+          // On a slow connection a refusal comes long after the page has drawn the card, and then the card is gone.
+          const waiting = unheard.size > 0 && now - started < submitMs;
+          if (taken || (!waiting && now - pendingSince >= PENDING_MS)) break;
           continue;
         }
         if (failed) throw this.failure(failed.error, refused() ? 'no' : undefined);

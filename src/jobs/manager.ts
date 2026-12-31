@@ -6,8 +6,9 @@
  * Whatever happens to this process or to the computer:
  *  - Nothing is sent without a price that the page has shown and the user allows (checkPrice).
  *  - Nothing is sent twice. "maybe" is on the disk before the click, and only a job that says "no" is ever sent.
- *  - Nothing that was sent is given up. Until the site says that there is no video, one can go back to its project
- *    (resume), which costs nothing.
+ *  - Nothing that was sent is given up as long as it may still come. One can go back to its project (resume), which
+ *    costs nothing. It is over when the site says that there is no video, or when its project no longer holds anything
+ *    that could become one (Look.missing), long after it was sent.
  *
  * What the page looks like is the business of a driver, the adapter of the site. It decides nothing about sending.
  */
@@ -50,6 +51,8 @@ export interface Look {
   ready: string[];
   /** The site is still working on it. */
   busy: boolean;
+  /** The whole project has been looked through, and nothing in it is this video, or could become it. */
+  missing?: boolean;
   /** The site has given up: REFUSED for its rules, else NO_IMAGES. */
   failed?: ProviderError;
 }
@@ -93,6 +96,8 @@ export interface JobTimes {
 const TIMES: JobTimes = { render: 900_000, look: 120_000, poll: 5000, gap: [10_000, 30_000], page: 120_000, long: 300_000 };
 /** An equal request joins a video that was lost sight of. After this it is a new wish. */
 const SAME_REQUEST_MS = 24 * 60 * 60_000;
+/** One after the other, before anybody believes that a video is missing. */
+const MISSING_LOOKS = 3;
 const CANCEL_MS = 15_000;
 
 export interface JobDeps {
@@ -426,6 +431,8 @@ export class JobManager {
     const sent = Date.parse(job.submittedAt ?? job.createdAt);
     const end = Math.max(sent + (job.options.timeoutMs ?? render), Date.now() + look);
     const wanted = job.options.count ?? 1;
+    let missing = 0;
+    let reopened = false;
     for (;;) {
       const seen = await within(patience, 'looking at the project', () => driver.look(page, job), signal);
       const others = new Set(store.list().flatMap((j) => (j.jobId === job.jobId ? [] : j.mediaKeys ?? [])));
@@ -451,7 +458,21 @@ export class JobManager {
         this.update(job, { final: true, ...(seen.failed.charged ? { charged: seen.failed.charged } : {}) });
         throw await this.withCopy(page, seen.failed);
       }
-      if (late) {
+      // Flow shows a failure only until its project is opened again. Whoever comes later finds nothing, for ever. But a
+      // video that is only late must not be given up: so not before the longest time that one takes, and not because of
+      // a page that may have stopped listening.
+      missing = seen.missing && Date.now() - sent >= render ? missing + 1 : 0;
+      if (missing === MISSING_LOOKS) {
+        if (reopened) {
+          this.update(job, { final: true, charged: 'maybe' });
+          throw await this.withCopy(page, new ProviderError('NO_IMAGES', `${job.provider}: ${Math.round((Date.now() - sent) / 1000)} s after it was sent the project holds neither the video nor anything that could become it`));
+        }
+        await within(patience, 'opening the project', () => driver.open(page, job), signal);
+        reopened = true;
+        missing = 0;
+        continue;
+      }
+      if (late && !missing) {
         this.update(job, { charged: 'maybe' });
         throw await this.withCopy(page, new ProviderError('TIMEOUT', `${job.provider}: no video ${Math.round((Date.now() - sent) / 1000)} s after it was sent`));
       }

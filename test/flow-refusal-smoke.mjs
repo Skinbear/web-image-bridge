@@ -7,12 +7,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { bench, png } from './flow-site.mjs';
 
 const ROBOT = { status: 403, reason: 'PUBLIC_ERROR_UNUSUAL_ACTIVITY', toast: '我们检测到一些异常活动' };
 const RULES = { title: '生成失败', text: '此提示可能违反了我们的政策。', charge: '本次生成不计费。' };
 
-test('what goes wrong with Flow', { timeout: 300_000 }, async (t) => {
+test('what goes wrong with Flow', { timeout: 400_000 }, async (t) => {
   const { site, outputDir, step, close } = await bench('refusal');
   const { FlowProvider } = await import('../dist/providers/flow.js');
   const { flowPause } = await import('../dist/providers/flow-pause.js');
@@ -81,6 +82,7 @@ test('what goes wrong with Flow', { timeout: 300_000 }, async (t) => {
       ['not enough credits on the account', video, { account: { credits: 9, plan: 'PRO' } }, 'INSUFFICIENT_CREDITS no', 0],
       ['4K without the plan for it', video, { options: { resolution: '4k' } }, 'FEATURE_UNAVAILABLE no', 0],
       ['Google takes a video for the work of a robot', video, { quirks: { answer: ROBOT } }, 'RECAPTCHA_UNUSUAL_ACTIVITY no', 1],
+      ['the same on a slow connection, long after the page has drawn the video', video, { quirks: { answer: ROBOT, answerMs: 9500 } }, 'RECAPTCHA_UNUSUAL_ACTIVITY no', 1],
       ['a gateway gives up: nobody knows', video, { quirks: { answer: { status: 504 } } }, 'SUBMIT_FAILED maybe', 1],
       ['a video against the rules', video, { quirks: { answer: { ...RULES, charge: '我们将退还本次生成的费用。' } } }, 'REFUSED yes', 1],
       ['a video against the rules that has cost nothing', video, { quirks: { answer: RULES } }, 'REFUSED no', 1],
@@ -113,6 +115,27 @@ test('what goes wrong with Flow', { timeout: 300_000 }, async (t) => {
         } else assert.equal(flowPause.pausedAt, undefined);
       });
     }
+    await step(t, 'it fails while nobody looks, and the project no longer shows it: that is said once, and is final', async () => {
+      const before = site.made.length;
+      const quick = videoJobs(new FlowProvider(), {}, { render: 5000, look: 1000, poll: 200, gap: [0, 0], page: 30_000, long: 60_000 });
+      const wish = () => videoRequest({ prompt: 'a film that nobody saw fail', outputDir });
+      Object.assign(site, { renderMs: 3000, quirks: { answer: RULES } });
+      const { jobId } = await quick.start(wish(), { follow: false });
+      const sent = await quick.wait(jobId);
+      assert.deepEqual([sent.status, sent.charged], ['running', 'yes']);
+      await delay(3000);
+      await quick.resume(jobId);
+      const job = await quick.wait(jobId);
+      assert.deepEqual([job.errorCode, job.charged, job.final, site.made.length], ['NO_IMAGES', 'maybe', true, before + 1], job.errorMessage);
+      const report = formatErrorReport(describeError(errorOf(job), 'flow'));
+      assert.match(report, /^\[NO_IMAGES\][\s\S]*没有[\s\S]*积分：/);
+      assert.doesNotMatch(report, /video-status|get_media_task/);
+      // Still in the making after that time is something else.
+      Object.assign(site, { renderMs: 60_000, quirks: {} });
+      const slow = await quick.wait((await quick.start(wish())).jobId);
+      assert.deepEqual([slow.errorCode, slow.charged, slow.final, slow.jobId === jobId], ['TIMEOUT', 'maybe', undefined, false], slow.errorMessage);
+      await quick.cancel(slow.jobId);
+    });
     assert.deepEqual([site.files, site.created], [[], 0]);
   } finally {
     await jobs.close();

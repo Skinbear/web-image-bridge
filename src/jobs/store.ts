@@ -55,7 +55,7 @@ export interface VideoJob {
   /** What the site has said instead of a result. */
   errorReply?: string;
   debugDir?: string;
-  /** The site has said that there is no video. After any other failure one may be there: isOpen. */
+  /** There is no video: the site has said so, or its project no longer holds it. After any other failure one may be there: isOpen. */
   final?: boolean;
 }
 

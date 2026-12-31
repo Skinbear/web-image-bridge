@@ -320,7 +320,7 @@ node dist\cli.js video -P flow -p "红色纸船漂在湖面上" --resolution 360
 
 | 客户端 | 默认配置文件 | 说明 |
 |---|---|---|
-| [ChatGPT 桌面版 / Codex](https://developers.openai.com/codex/mcp/) | `~/.codex/config.toml` | 供支持 Codex 的本地会话使用。优先使用 `CODEX_HOME`。已有其他 TOML 配置时，安装程序会用桌面版附带的 Codex 或 PATH 中的 Codex CLI 校验临时副本。无法校验时保留原文件 |
+| [ChatGPT 桌面版 / Codex](https://developers.openai.com/codex/mcp/) | `~/.codex/config.toml` | 供支持 Codex 的本地会话使用。优先使用 `CODEX_HOME`。已有其他 TOML 配置时，安装程序会先用桌面版附带的 Codex 或 PATH 中的 Codex CLI 校验临时副本。没有 Codex 命令，或者副本里的相对路径失效时，改由安装程序自己检查。内容不完整、已有同名配置或 Codex 不接受原文件时，保留原文件并说明原因 |
 | [Antigravity](https://antigravity.google/docs/mcp/) | `~/.gemini/config/mcp_config.json` | 只有旧版配置时沿用 `~/.gemini/antigravity/mcp_config.json`。[Skill 目录说明](https://antigravity.google/docs/customization-discovery/) |
 | [Kimi Code](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/mcp) | `~/.kimi-code/mcp.json` | 优先使用 `KIMI_CODE_HOME`，只有旧版目录时沿用 `~/.kimi/mcp.json`。[Skill 目录说明](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/skills) |
 
@@ -415,7 +415,7 @@ Flow 暂停提交时，用 `query_web_image_studio` 的 `state` 操作传入 `{"
 | `PAGE_NOT_READY` | 网页加载太慢，模型选择按钮没有出现；再试一次，仍失败时检查网络或代理。生成视频时出现，也可能是这个 Google 账号还不能做视频，见[视频](#视频) |
 | `UPLOAD_FAILED` | 参考文件没有传上去，多半是网页没有加载好（程序已经自动重放过）。提示词还没有发送，可以直接再试一次；一直失败可能是网站改版 |
 | `PROMPT_NOT_FOUND` / `SUBMIT_FAILED` | 找不到输入框、提交失败，多半是网站改版。Muse 找不到输入框时，先看它的初次设置有没有做完 |
-| `NO_IMAGES` / `DOWNLOAD_FAILED` | 没找到图片、视频或保存失败。先检查输出目录与网页对话记录，避免重复生成。Flow 的视频用 `video-status` 再取一次 |
+| `NO_IMAGES` / `DOWNLOAD_FAILED` | 没找到图片、视频或保存失败。先检查输出目录与网页对话记录，避免重复生成。Flow 的视频保存失败时用 `video-status` 再取一次。Flow 的视频报 `NO_IMAGES` 时已确定没有生成，不用再取 |
 | `BROWSER_BUSY` | 登录窗口占用资料、浏览器关闭超时或运行中的任务需要不同显示模式。关闭登录窗口或等其他任务完成后再试 |
 | `BROWSER_NOT_FOUND` | 没有找到 Edge / Chrome / Brave |
 | `INTERRUPTED` | 工作室服务中途退出，任务没有完成。先到网页历史里看看，再决定是否重试。Flow 的视频显示它时，说明还没有提交，也没有扣积分 |
@@ -429,6 +429,8 @@ Flow 暂停提交时，用 `query_web_image_studio` 的 `state` 操作传入 `{"
 | 登录后仍显示未登录 | 确认登录完成后关掉了**整个**浏览器窗口，再检查一次 |
 | 不想让 AI 用掉 Flow 的积分 | 在「设置 → 渠道管理」关闭 Flow 的视频开关，或把视频默认渠道改成 Muse 或 Gemini。也可以设置 `FLOW_ALLOW_VIDEO_SPEND=false`。图片不受影响 |
 | Flow 的视频扣了积分，但没有保存下来 | 不要重新生成。运行 `video-status` 找到编号，再运行 `video-status --job 编号`，或在工作台点「取回视频」。网页的项目里也能看到它 |
+| Flow 的视频取不回来，网页的项目里也没有 | 它在生成途中失败了，而 Flow 重新打开项目后不再显示失败的卡片。用 `video-status --job 编号` 再取一次：提交满 15 分钟后，程序会重新打开项目核对，确认没有就结束这个任务，并报 `NO_IMAGES`。之后可以重新生成。按 Google 的说明，生成失败时积分会自动退回，可在网页右上角的账号面板查看 |
+| 接入 ChatGPT / Codex 失败 | 按提示里的原因处理。「手动添加」：先删除 `config.toml` 里的 `[mcp_servers.web-image-bridge]` 这一段。「内容不完整」：检查引号和括号。「Codex 不接受」：先修好 Codex 指出的那一项，它不修好时 Codex 自己也打不开。然后重新选「接入 AI 客户端」 |
 | 升级后 Gemini 或 Muse 变成未登录 | 现在每个渠道使用自己的浏览器，重新登录一次就会记住 |
 | 客户端里看不到工具 | 完全退出并重启客户端（Claude 要从右下角托盘图标退出） |
 | Claude 侧栏的页面显示「还没有连上生图工作室」 | 选「接入 AI 客户端」接入 Claude 桌面版，完全退出 Claude 再打开 |

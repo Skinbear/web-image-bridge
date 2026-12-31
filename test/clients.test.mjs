@@ -86,6 +86,113 @@ test('ChatGPT: managed TOML, paths with spaces, a moved installation and damaged
   assert.equal(read(f + '.wib-backup'), initial);
 });
 
+/** A Codex command that behaves as the text of its script says, and is the only program on the PATH. */
+function fakeCodex(t, script) {
+  const bin = fs.mkdtempSync(path.join(dir, 'fake codex '));
+  const saved = process.env.PATH;
+  t.after(() => { process.env.PATH = saved; });
+  process.env.PATH = process.platform === 'win32' ? bin + path.delimiter + path.join(process.env.SystemRoot, 'System32') : bin + path.delimiter + '/usr/bin' + path.delimiter + '/bin';
+  if (script === undefined) return;
+  fs.writeFileSync(path.join(bin, 'codex.mjs'), `
+    import fs from 'node:fs'; import path from 'node:path';
+    const args = process.argv.slice(2).join(' ');
+    const home = process.env.CODEX_HOME;
+    if (args === '--version') { console.log('codex-cli 1.0.0'); process.exit(0); }
+    const text = fs.readFileSync(path.join(home, 'config.toml'), 'utf-8');
+    const fail = (why) => { console.error('Error: failed to load configuration\\n\\nCaused by:\\n    ' + why); process.exit(1); };
+    ${script}
+    if (args.startsWith('mcp list')) console.log('[]');
+    else {
+      const [, command, server] = /\\[mcp_servers\\.web-image-bridge\\]\\r?\\ncommand = (.*?)\\r?\\nargs = \\[(.*?)\\]/.exec(text);
+      console.log(JSON.stringify({ transport: { type: 'stdio', command: JSON.parse(command), args: [JSON.parse(server)] } }));
+    }
+  `, 'utf-8');
+  const windows = process.platform === 'win32';
+  fs.writeFileSync(path.join(bin, windows ? 'codex.cmd' : 'codex'), windows
+    ? `@"${process.execPath}" "%~dp0codex.mjs" %*\r\n` : `#!/bin/sh\nexec "${process.execPath}" "$(dirname "$0")/codex.mjs" "$@"\n`, { encoding: 'utf-8', mode: 0o700 });
+}
+const codexHomeWith = (text) => {
+  const f = path.join(fs.mkdtempSync(path.join(dir, 'codex home ')), 'config.toml');
+  fs.writeFileSync(f, text, 'utf-8');
+  return f;
+};
+
+test('ChatGPT: connect and disconnect next to other settings without any Codex command', (t) => {
+  fakeCodex(t);
+  const original = [
+    '# a comment with [mcp_servers.web-image-bridge] in it', 'model = "m" # "', "path = 'C:\\\\'", 'text = """', '[mcp_servers.web-image-bridge]', 'say \\""" twice"""',
+    "raw = '''", "it's # [x", "'''", 'list = [ "a]", # ]', '  [1, 2],', ']', '[mcp_servers.other]', 'command = "web-image-bridge"', 'env = { A = "}" }', '',
+  ].join('\r\n');
+  const f = codexHomeWith(original);
+  for (const server of ['old.js', path.join(dir, 'moved', 'server.js')]) {
+    c.codexConnect(f, process.execPath, server);
+    assert.ok(read(f).startsWith(original));
+    assert.ok(read(f).includes(JSON.stringify(server)));
+    assert.equal(read(f).split('tool_timeout_sec').length, 2);
+  }
+  assert.ok(c.codexDisconnect(f));
+  assert.equal(read(f), original);
+});
+
+test('ChatGPT: without a Codex command, a file that our table cannot be added to stays as it is, and the reason is said', (t) => {
+  fakeCodex(t);
+  for (const [text, reason] of [
+    ['[mcp_servers.web-image-bridge]\ncommand = "node"\n', /手动添加/],
+    ['[ mcp_servers . "web-image-bridge" ] # mine\ncommand = "node"\n', /手动添加/],
+    ['[mcp_servers]\nweb-image-bridge = { command = "node" }\n', /手动添加/],
+    ['[mcp_servers]\n"web-image-bridge".command = "node"\n', /手动添加/],
+    ['mcp_servers.web-image-bridge.command = "node"\n', /手动添加/],
+    ['mcp_servers = { other = { command = "x" } }\n', /写在一行/],
+    ['text = """\nnever closed\n', /不完整/],
+    ['list = [ 1,\n', /不完整/],
+    ['name = "never closed\nnext = 1\n', /不完整/],
+  ]) {
+    const f = codexHomeWith(text);
+    assert.throws(() => c.codexConnect(f, process.execPath, 'server.js'), (e) => reason.test(e.message) && /没有改动/.test(e.message), text);
+    assert.equal(read(f), text);
+  }
+});
+
+test('ChatGPT: what Codex keeps below our entry stays on repair and goes with it, or Codex would not start any more', (t) => {
+  fakeCodex(t);
+  const [first, last] = ['model = "m"\n', '# about the features\n[features]\nplugins = true\n'];
+  const allowed = '\n[mcp_servers.web-image-bridge.tools.generate_web_image]\napproval_mode = "approve"\n\n[mcp_servers."web-image-bridge".env]\nA = """\n[x]\n"""\n\n';
+  const f = codexHomeWith(first);
+  c.codexConnect(f, process.execPath, 'old.js');
+  fs.appendFileSync(f, allowed + last, 'utf-8');
+  c.codexConnect(f, process.execPath, 'new.js');
+  assert.ok(read(f).includes('"new.js"') && read(f).endsWith(allowed + last));
+  assert.ok(c.codexDisconnect(f));
+  assert.equal(read(f), first + '\n' + last);
+  // Left behind by an older version: a new entry makes it whole again.
+  fs.writeFileSync(f, first + allowed, 'utf-8');
+  c.codexConnect(f, process.execPath, 'new.js');
+  assert.ok(c.codexDisconnect(f));
+  assert.equal(read(f).trim(), first.trim());
+});
+
+test('ChatGPT: a file next to the settings is not in the private copy, and the settings are fine all the same', (t) => {
+  fakeCodex(t, "if (text.includes('./my.md') && !fs.existsSync(path.join(home, 'my.md'))) fail('failed to read model instructions file');");
+  const original = 'model_instructions_file = "./my.md"\n';
+  const f = codexHomeWith(original);
+  fs.writeFileSync(path.join(path.dirname(f), 'my.md'), 'Be brief.', 'utf-8');
+  const home = process.env.CODEX_HOME;
+  c.codexConnect(f, process.execPath, 'server.js');
+  assert.ok(c.codexConnected(f));
+  assert.ok(c.codexDisconnect(f));
+  assert.equal(read(f), original);
+  assert.equal(process.env.CODEX_HOME, home);
+  assert.deepEqual(fs.readdirSync(path.dirname(f)).sort(), ['config.toml', 'my.md']);
+});
+
+test('ChatGPT: settings that Codex itself refuses stay as they are, and the user hears why', (t) => {
+  fakeCodex(t, "if (text.includes('chat')) fail('`wire_api = \\\\\"chat\\\\\"` is no longer supported.');");
+  const original = '[model_providers.x]\nwire_api = "chat"\n';
+  const f = codexHomeWith(original);
+  assert.throws(() => c.codexConnect(f, process.execPath, 'server.js'), /Codex 不接受[\s\S]*no longer supported[\s\S]*没有改动/);
+  assert.equal(read(f), original);
+});
+
 test('ChatGPT: skip CLI-only and older desktop versions without sidebar entrypoints', () => {
   const desktop = (v) => path.join(dir, 'OpenAI.Codex_' + v + '.0_x64', 'app', 'resources', 'codex.exe');
   assert.equal(chatgptSidebarSupported(null), false);

@@ -65,6 +65,8 @@ const CREDITS: Record<Charged, string> = {
 };
 /** The site itself says that there is no video: support.google.com/flow/answer/16353333 (2026-12-26). */
 const REFUNDED = '生成开始时已经扣除。按 Google 的说明，生成失败或被安全过滤时，会在 1 小时内自动退回。';
+/** Its project does not hold it any more, and nobody was there when it failed (Look.missing). */
+const PERHAPS_REFUNDED = '可能已经扣除。按 Google 的说明，生成失败时会在 1 小时内自动退回。';
 
 /** A video that has been sent, and may still come (jobs/store.ts). */
 const videoStatus = (jobId: string): string => cliCommand(`video-status --job ${jobId}`);
@@ -294,6 +296,18 @@ export function describeError(e: unknown, providerHint?: string): ErrorReport {
           ],
         };
       case 'NO_IMAGES':
+        if (p === 'flow' && charged === 'maybe') {
+          return {
+            ...base,
+            code: e.code,
+            reason: `${p} 没有生成出这个视频：项目里找不到它，重新打开项目后也没有。`,
+            recovery: [
+              `打开网页上的项目再确认一次${projectUrl ? `：${projectUrl}` : '。'}`,
+              '在 Flow 网页右上角的账号面板查看剩余积分。',
+              '确认没有这个视频后，由用户决定要不要重新生成，不要自动重新提交。',
+            ],
+          };
+        }
         return {
           ...base,
           code: e.code,
@@ -428,8 +442,8 @@ export function describeError(e: unknown, providerHint?: string): ErrorReport {
 /** What has become of the credits, where a task can take some. */
 export function creditsZh({ code, charged }: Pick<ErrorReport, 'code' | 'charged'>): string | undefined {
   if (!charged) return undefined;
-  const failedThere = charged === 'yes' && (code === 'REFUSED' || code === 'NO_IMAGES');
-  return `积分：${failedThere ? REFUNDED : CREDITS[charged]}`;
+  if (charged === 'yes' && (code === 'REFUSED' || code === 'NO_IMAGES')) return `积分：${REFUNDED}`;
+  return `积分：${charged === 'maybe' && code === 'NO_IMAGES' ? PERHAPS_REFUNDED : CREDITS[charged]}`;
 }
 
 export function formatErrorReport(r: ErrorReport): string {

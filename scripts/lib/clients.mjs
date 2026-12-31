@@ -257,26 +257,110 @@ export function withCodexPlugin(file, change) {
   }
 }
 
-/** The desktop app ships a TOML parser in its CLI. Check a private copy before changing the real file.
- * Never run 'mcp add/remove' on the user's config: those commands can rewrite unrelated tables.
+/** One piece of TOML. A quote that is left over never found its other half. */
+const TOML = /#[^\n]*|"""(?:\\[\s\S]|[^\\])*?"{3,5}|'''[\s\S]*?'{3,5}|"""|'''|"(?:\\[^\n]|[^"\\\n])*"|'[^'\n]*'|[^\s#"'[\]{}=.,]+|[^\S\n]+|[\s\S]/g;
+
+/**
+ * The tables that this TOML opens and the names that it gives values to, in their order. It does not judge the values:
+ * this is only to know whether a table can be added at the end, or taken out. undefined: something is not closed.
  */
-function checkCodex(file, text, node, server, program) {
+function tomlNames(text) {
+  const names = [];
+  let [state, depth, parts, table, from] = ['name', 0, [], [], 0];
+  const end = (at) => { if (state !== 'name') names.at(-1).to = at; };
+  for (const { 0: token, index } of text.matchAll(TOML)) {
+    if (/^(?:#|[^\S\n])/.test(token)) continue;
+    if (/^(?:"""|'''|["'])$/.test(token)) return undefined;
+    if (token === '\n') {
+      if (state === 'value' && depth) continue;
+      if (parts.length || state === 'header') return undefined;
+      end(index + 1);
+      state = 'name';
+    } else if (state === 'value') {
+      if (/^[[{]$/.test(token)) depth++;
+      else if (/^[\]}]$/.test(token) && --depth < 0) return undefined;
+    } else if (token === '[' && !parts.length) {
+      if (state === 'name') [state, from] = ['header', index];
+    } else if (token === ']') {
+      if (state === 'header') names.push({ name: (table = parts), table, header: true, from });
+      else if (state !== 'opened') return undefined;
+      [state, parts] = ['opened', []];
+    } else if (token === '=' && state === 'name') {
+      names.push({ name: [...table, ...parts], table, header: false, from });
+      [state, parts] = ['value', []];
+    } else if (token !== '.') {
+      if (state === 'name' && !parts.length) from = index;
+      parts.push(token.replace(/^(["'])([\s\S]*)\1$/, '$2'));
+    }
+  }
+  if (depth || parts.length || state === 'header') return undefined;
+  end(text.length);
+  return names;
+}
+
+const isOurs = (name) => name[0] === 'mcp_servers' && name[1] === SERVER_NAME;
+/** Codex keeps more about a server in tables below it, such as the tools that the user always allows. */
+const isBelowOurs = (name) => isOurs(name) && name.length > 2;
+
+/** Whether our table can stand between these two parts of the user's file. Throws when it cannot. */
+function checkToml(file, before, after) {
+  const parts = [before, after].map(tomlNames);
+  if (parts.includes(undefined)) throw new Error(`${file} 的内容不完整（有没写完的引号或括号），没有改动它`);
+  const names = parts.flat();
+  if (names.some(({ name, table, header }) => isOurs(name) && !isBelowOurs(header ? name : table))) {
+    throw new Error(`${file} 里已有手动添加的 web-image-bridge，没有改动它。请先删除 [mcp_servers.web-image-bridge] 这一段，再重新接入`);
+  }
+  if (names.some(({ name, header }) => !header && name.length === 1 && name[0] === 'mcp_servers')) {
+    throw new Error(`${file} 把 mcp_servers 写在一行里，没有改动它。请改成 [mcp_servers.名称] 的写法，再重新接入`);
+  }
+}
+
+/** Without the entry above them they would be half a server, and Codex refuses to start with one. */
+function withoutTablesBelow(text) {
+  const names = tomlNames(text) ?? [];
+  for (const [i, { name, header, from }] of [...names.entries()].reverse()) {
+    if (!header || !isBelowOurs(name)) continue;
+    const next = names.findIndex((n, at) => at > i && n.header);
+    const { to } = names.at(next < 0 ? -1 : next - 1);
+    text = text.slice(0, from) + text.slice(to).replace(/^(?:[^\S\n]*\n)+/, '');
+  }
+  return text;
+}
+
+/**
+ * Codex is asked first: it reads the file in the end. It gets a private copy, before the real file is changed. Never run
+ * 'mcp add/remove' on the user's config: those commands can rewrite unrelated tables.
+ *
+ * But it judges everything in the file, and a "no" may have nothing to do with our table: in the copy a relative path
+ * leads nowhere, and there may be no Codex command at all. Then our own look at the file decides. When Codex does not
+ * accept the file as it is now, in its own place, the user has to hear why: with or without our table it would not start.
+ */
+function checkCodex(file, { before, after }, text, node, server, program, adding) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-toml-'));
+  const ask = (args, home = dir) => {
+    const opts = { cwd: dir, windowsHide: true, encoding: 'utf-8', timeout: 15000,
+      env: { ...process.env, CODEX_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] };
+    // npm's Windows shim is a .cmd file. All shell arguments here are constants.
+    return program ? spawnSync(program, args, opts) : spawnSync(['codex', ...args].join(' '), { ...opts, shell: true });
+  };
   try {
     fs.writeFileSync(path.join(dir, 'config.toml'), text, { encoding: 'utf-8', mode: 0o600 });
-    const args = ['mcp', 'get', SERVER_NAME, '--json'];
-    const opts = { cwd: dir, windowsHide: true, encoding: 'utf-8', timeout: 15000,
-      env: { ...process.env, CODEX_HOME: dir }, stdio: ['ignore', 'pipe', 'ignore'] };
-    // npm's Windows shim is a .cmd file. All shell arguments here are constants.
-    const result = program ? spawnSync(program, args, opts)
-      : spawnSync('codex mcp get web-image-bridge --json', { ...opts, shell: true });
-    if (result.status === 0) {
-      const entry = JSON.parse(result.stdout.replace(/^\uFEFF/, '')).transport;
+    const { status, stdout } = ask(['mcp', 'get', SERVER_NAME, '--json']);
+    if (status === 0) {
+      let entry;
+      try {
+        entry = JSON.parse(stdout.replace(/^\uFEFF/, '')).transport;
+      } catch { /* Not an answer to rely on. */ }
       if (entry?.type === 'stdio' && entry.command === node && entry.args?.length === 1 && entry.args[0] === server) return;
+      if (entry) throw new Error(`Codex 从 ${file} 读到的 web-image-bridge 和安装程序写的不同，没有改动它。请检查有没有同名配置`);
     }
-    throw new Error();
-  } catch {
-    throw new Error(`无法用 Codex 验证 ${file}，没有改动它。请检查 TOML 和同名配置，并确认 ChatGPT 桌面版或 Codex CLI 可用。`);
+    checkToml(file, before, after);
+    if (!adding || ask(['--version']).status !== 0) return;
+    const now = ask(['mcp', 'list', '--json'], path.dirname(file));
+    // 1: it has read the file. Anything else says nothing about it, such as 2 for a command that an old one does not know.
+    if (now.status !== 1) return;
+    const why = (now.stderr.split('Caused by:')[1] ?? now.stderr).replace(/\s+/g, ' ').trim().slice(0, 300);
+    throw new Error(`Codex 不接受 ${file} 现在的内容：${why || '没有说明原因'}。没有改动它，请先修好这一项，再重新接入`);
   } finally {
     // Only the private directory returned by mkdtempSync; the CLI creates its own tmp subdirectory.
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
@@ -291,7 +375,7 @@ export function codexConnect(file, node, server, program) {
   const before = managed?.before ?? withNewline(text, eol);
   const after = managed?.after ?? '';
   const next = before + codexBlock(node, server).replaceAll('\n', eol) + after;
-  if ((before + after).trim()) checkCodex(file, next, node, server, program);
+  if ((before + after).trim()) checkCodex(file, { before, after }, next, node, server, program, true);
   writeText(file, old, next);
 }
 
@@ -306,14 +390,13 @@ export function codexDisconnect(file, program) {
     return removeBackup(file);
   }
   const { before, after, node, server } = managed;
-  const rest = before + after;
-  if (rest.trim()) {
-    checkCodex(file, text, node, server, program);
+  if ((before + after).trim()) {
+    checkCodex(file, managed, text, node, server, program, false);
     // The app may have added fields underneath our table. Don't move them to someone else's.
     const next = patchLines(after)[0];
     if (next && !next.trimStart().startsWith('[')) throw new Error(`${file} 的 web-image-bridge 表有其他设置，请手动移除`);
   }
-  writeText(file, text, rest);
+  writeText(file, text, withoutTablesBelow(before) + withoutTablesBelow(after));
   removeBackup(file);
   return true;
 }

@@ -156,6 +156,13 @@ test('videos of Flow', { timeout: 300_000 }, async (t) => {
       assert.ok(fs.readFileSync(job.savedFiles[0]).equals(newest()), 'not only the piece that the player has asked for');
     });
 
+    await step(t, 'the site takes ten seconds to accept it: the video is sent once and fetched', async () => {
+      const before = site.made.length;
+      site.quirks = { answerMs: 9500 };
+      succeeded(await run('a boat on a slow connection'));
+      assert.equal(site.made.length, before + 1);
+    });
+
     await step(t, 'the connection drops again and again: the page is opened once more, and the video is sent once', async () => {
       const before = site.made.length;
       site.quirks = { drop: 3 };

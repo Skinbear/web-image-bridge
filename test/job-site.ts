@@ -19,6 +19,8 @@ export class Site {
   /** Milliseconds until a request has become a video. */
   after = 0;
   failed?: ProviderError;
+  /** Its project holds nothing that could be the video, or become it. */
+  gone = false;
   /** Called at that moment. "click" comes before the site has the request, "clicked" when it has it. */
   on: Partial<Record<Moment, () => unknown>> = {};
   /** What each way to download makes of the file. `spend` pays for a larger one. */
@@ -78,6 +80,7 @@ export class Site {
       },
       look: async (_page, job) => {
         await this.moment('look');
+        if (this.gone) return { ready: [], busy: true, missing: true };
         const mine = this.sent.filter((r) => r.prompt === job.prompt && !job.baselineMediaKeys!.includes(r.key));
         const ready = this.failed ? [] : mine.filter((r) => Date.now() - r.at >= this.after).map((r) => r.key);
         return { ready, busy: !this.failed && ready.length < mine.length, failed: this.failed };

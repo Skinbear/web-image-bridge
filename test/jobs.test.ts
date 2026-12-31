@@ -188,6 +188,55 @@ test('a video that takes too long may have been paid for: it is not sent again, 
   assert.equal(facts(await later.resume(jobId)), 'done yes', 'nothing is left to do');
 });
 
+test('nothing is left in the project: after the longest time that a video takes, and a page opened anew, that is final', async () => {
+  const s = newSite();
+  s.gone = true;
+  const jobs = s.manager({ render: 200 });
+  const started = Date.now();
+  const job = await jobs.wait((await jobs.start(s.request())).jobId);
+  assert.equal(facts(job), 'failed maybe NO_IMAGES');
+  assert.ok(Date.now() - started >= 200, 'not before that time');
+  assert.equal(s.log.filter((m) => m === 'open').length, 1, 'the first page could be out of date');
+  assert.deepEqual([s.copies, job.final, s.sent.length], [['NO_IMAGES'], true, 1]);
+  assert.match(report(job), new RegExp(`^\\[NO_IMAGES\\][\\s\\S]*积分：[\\s\\S]*${PROJECT}`));
+  assert.doesNotMatch(report(job), /video-status|get_media_task/, 'there is nothing to go back to');
+  const { length } = s.log;
+  assert.equal(facts(await jobs.resume(job.jobId)), 'failed maybe NO_IMAGES');
+  assert.equal(s.log.length, length, 'no page is opened for it any more');
+  s.gone = false;
+  const next = await jobs.wait((await jobs.start(s.request())).jobId);
+  assert.deepEqual([facts(next), next.jobId === job.jobId, s.sent.length], ['done yes', false, 2], 'a new wish is a new video');
+});
+
+test('nothing is in the project yet, or it comes after the page was opened anew: the video is not given up', async () => {
+  const s = newSite();
+  s.gone = true;
+  s.on.look = () => { if (s.log.filter((m) => m === 'look').length === 5) s.gone = false; };
+  const early = s.manager();
+  assert.equal(facts(await early.wait((await early.start(s.request())).jobId)), 'done yes');
+  s.on = { open: () => (s.gone = false) };
+  s.gone = true;
+  const late = s.manager({ render: 100 });
+  assert.equal(facts(await late.wait((await late.start(s.request('another'))).jobId)), 'done yes');
+  // The user wants to wait less than a video may take: that proves nothing.
+  s.on = {};
+  s.gone = true;
+  const job = await early.wait((await early.start(s.request('a third', { timeoutMs: 50 }))).jobId);
+  assert.deepEqual([facts(job), job.final], ['failed maybe TIMEOUT', undefined]);
+  assert.equal(s.sent.length, 3);
+});
+
+test('a video that nobody has fetched, and that is gone: whoever comes back hears it soon', async () => {
+  const s = newSite();
+  const { jobId } = await s.manager().start(s.request(), { follow: false });
+  await until(() => s.store.read(jobId)?.charged === 'yes' && !s.store.taken(jobId));
+  await delay(120);
+  s.gone = true;
+  const later = s.manager({ render: 100, look: 60_000 });
+  await later.resume(jobId);
+  assert.equal(facts(await later.wait(jobId, 5000)), 'failed maybe NO_IMAGES');
+});
+
 test('one key, one video: also after it is done, but never for another request', async () => {
   const s = newSite();
   const jobs = s.manager();

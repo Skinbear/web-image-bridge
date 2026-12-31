@@ -406,8 +406,9 @@ function app() {
     });
   }
 
+  const opened = Date.now();
   async function refresh() {
-    state = await (await fetch(`/state?project=${id ?? ''}`)).json();
+    state = await (await fetch(`/state?project=${id ?? ''}&opened=${opened}`)).json();
   }
 
   function project() {
@@ -526,9 +527,11 @@ export async function openSite({ film }) {
       if (kind === 'state') {
         const project = site.projects.find((p) => p.id === searchParams.get('project'));
         const { signedIn, account, quirks } = site;
+        // The real page shows a failure only until the project is opened again (seen on 2026-12-31).
+        const forgotten = (c) => stateOf(c) === 'failed' && c.at < Number(searchParams.get('opened'));
         return send(200, JSON.stringify({
           signedIn, account, quirks, projects: site.projects.map(({ id, name }) => ({ id, name })),
-          cards: (project?.cards ?? []).map((id) => cards.get(id)).map((c) => ({ ...c, state: stateOf(c), percent: stateOf(c) === 'pending' ? 1 + Math.round(Math.random() * 98) : undefined })),
+          cards: (project?.cards ?? []).map((id) => cards.get(id)).filter((c) => !forgotten(c)).map((c) => ({ ...c, state: stateOf(c), percent: stateOf(c) === 'pending' ? 1 + Math.round(Math.random() * 98) : undefined })),
         }), 'application/json');
       }
       if (kind === 'make') {
@@ -642,7 +645,7 @@ export async function bench(name, own) {
   // The selectors are those of the real page. Only the address is another one, and the waiting is shorter.
   const config = JSON.parse(fs.readFileSync(path.join(here, '..', 'config', 'selectors.json'), 'utf-8'));
   config.flow.url = `${site.origin}/`;
-  Object.assign(config.flow.timeouts, { promptReadyMs: 15_000, controlsMs: 5000, submitMs: 8000, uploadMs: 15_000, stableMs: 600, pollMs: 300, pauseMs: 60 });
+  Object.assign(config.flow.timeouts, { promptReadyMs: 15_000, controlsMs: 5000, submitMs: 12_000, uploadMs: 15_000, stableMs: 600, pollMs: 300, pauseMs: 60 });
   const selectors = path.join(home, 'selectors.json');
   fs.writeFileSync(selectors, JSON.stringify(config), 'utf-8');
   Object.assign(process.env, {
