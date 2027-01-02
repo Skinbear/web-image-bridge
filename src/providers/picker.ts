@@ -11,10 +11,7 @@ function aliases(map: Record<string, string[]> | undefined, value: string): stri
 export class ModelPicker {
   constructor(private readonly page: Page, private readonly input: Locator, private readonly cfg: ProviderConfig) {}
 
-  /**
-   * Waits for the picker's button. Gemini loads its composer controls after the prompt box: usually
-   * within 3 seconds, on a slow connection 10 to 20 seconds later (measured 2026-12-21).
-   */
+  /** Waits for the picker's button. The one of Gemini comes with a script of 1.7 MB, long after the prompt box (2027-01-02). */
   async ready(timeoutMs = this.cfg.timeouts.controlsMs): Promise<boolean> {
     const selectors = this.cfg.modeSwitch?.openButton;
     if (!selectors) return false;

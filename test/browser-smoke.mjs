@@ -14,11 +14,14 @@ import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { dropLoads } from './dropped.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const dist = (name) => path.join(root, 'dist', name + '.js');
 const oldId = '11111111-1111-1111-1111-111111111111';
 const newId = '22222222-2222-2222-2222-222222222222';
+/** Two tasks never take the same conversation. */
+const laterId = '42222222-2222-2222-2222-222222222222';
 
 // Exercise the real bundled selectors against both types of model pickers.
 function picker(chatgpt) {
@@ -105,18 +108,19 @@ function fixture(chatgpt, loading) {
           return;
         }
         document.querySelector('#prompt').value = '';
+        fetch('/sent' + location.pathname, {method: 'POST'});
         if(location.pathname === '/images') {
           if(prompt === 'quota fixture') { fetch('/quota', {method: 'POST'}); return; }
           show(640, 640);
           const a = document.createElement('a');
-          const id = batch ? await (await fetch('/claim')).text() : '${newId}';
+          const id = batch ? await (await fetch('/claim')).text() : '${loading === 'file lost' ? laterId : newId}';
           a.href = '/c/' + id; a.textContent = 'New'; document.body.append(a);
         } else if(batch) {
           const size = Number(await (await fetch('/draw/gemini', {method: 'POST'})).text());
           show(512, size);
         } else show(512, 1024);
       }
-      if(location.pathname === '/c/${newId}') show(768, 768);
+      if(['/c/${newId}', '/c/${laterId}'].includes(location.pathname)) show(768, 768);
       if(location.pathname.startsWith('/c/3333333')) {
         fetch('/draw/chatgpt', {method: 'POST'}).then(r => r.text()).then(size => show(Number(size), Number(size)));
       }
@@ -143,11 +147,21 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
   let pickerFailures = 0;
   let fileFailures = 0;
   const guestPages = [];
-  /** What the next Gemini pages lack, one entry per page. */
+  /** What the next pages lack, one entry per page. */
   const loading = [];
   /** What the browsers have sent to the two sites. Both are on one host: in one profile, each would get both cookies. */
   const cookies = { '/images': new Set(), '/image': new Set() };
+  /** The connection drops twice for each page, also for the chat of ChatGPT, which is opened after sending. */
+  const { left, drop } = dropLoads({ '/images': 2, '/image': 2, ['/c/' + newId]: 2 });
+  /** The pages that have sent a prompt. */
+  const prompts = [];
   const server = http.createServer((req, res) => {
+    if (drop(req)) return;
+    if (req.url.startsWith('/sent/')) {
+      prompts.push(req.url.slice('/sent'.length));
+      res.end();
+      return;
+    }
     if (req.url.startsWith('/guest/')) {
       guestPages.push(req.url);
       const signIn = req.url.endsWith('gemini') ? '<a href="https://accounts.google.com/v3/signin">Sign in</a>' : '<header><button>登录</button></header>';
@@ -181,7 +195,7 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
       res.setHeader('Set-Cookie', `account=${req.url.slice(1)}; Max-Age=3600`);
     }
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.end(fixture(req.url === '/images', req.url === '/image' ? loading.shift() : undefined));
+    res.end(fixture(req.url === '/images', /^\/images?$/.test(req.url) ? loading.shift() : undefined));
   });
   const client = new Client({ name: 'wib-local-test', version: '1' });
   let isolated = false;
@@ -193,7 +207,7 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
       responseContainer: ['#results'], generatedImage: ['#results img'], conversationLinks: ['a[href]'],
       fileInput: ['form input'], uploadStrategy: ['input'], uploadPreview: ["form img[src^='blob:']"],
       downloadContainer: [], downloadButton: ['#results a'], errorTexts: [], fullSizeUrlRewrite: [],
-      timeouts: { navigationMs: 10000, promptReadyMs: 3000, controlsMs: 1500, submitMs: 3000, generateMs: 12000, stableMs: 100, pollMs: 60 },
+      timeouts: { navigationMs: 10000, promptReadyMs: 3000, controlsMs: 1500, submitMs: 3000, generateMs: 12000, stableMs: 100, pollMs: 60, pauseMs: 50 },
     };
     const bundled = JSON.parse(fs.readFileSync(path.join(root, 'config', 'selectors.json'), 'utf-8').replace(/^\uFEFF/, ''));
     const menus = (p) => Object.fromEntries(Object.entries(bundled[p]).filter(([k]) => /^(mode|reasoning)/.test(k)));
@@ -244,6 +258,7 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
       return json.savedFiles[0];
     }));
     assert.notEqual(results[0], results[1]);
+    assert.deepEqual([Object.values(left), prompts.sort()], [[0, 0, 0], ['/image', '/images']], 'pages are loaded again, prompts go out once');
     const running = await status();
     const { chatgpt, gemini, muse } = running.sharedBrowser;
     assert.deepEqual([chatgpt.visibility, gemini.visibility, muse], ['headless', 'headless', 'never used']);
@@ -341,11 +356,11 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
     loading.push('no picker');
     const unread = await client.callTool({ name: 'query_web_image_studio', arguments: { op: 'list_models', params: { provider: 'gemini' } } });
     assert.ok(unread.isError && unread.content[0].text.includes('没有加载完'), unread.content[0].text);
-    // A reference that the page has lost is added again, and only then the prompt goes out.
+    // A reference that the page of ChatGPT has lost is added again, and only then the prompt goes out.
     const reference = state.images[slow.images[0]].path;
     for (const page of ['', 'file lost']) {
       loading.push(page);
-      const drawn = await client.callTool({ name: 'generate_web_image', arguments: { provider: 'gemini', allow_fallback: false, prompt: 'reference fixture', reference_images: [reference] } });
+      const drawn = await client.callTool({ name: 'generate_web_image', arguments: { provider: 'chatgpt', allow_fallback: false, prompt: 'reference fixture', reference_images: [reference] } });
       assert.ok(!drawn.isError, drawn.content[0].text);
     }
     assert.equal(fileFailures, 0, 'each prompt went out with exactly one file');

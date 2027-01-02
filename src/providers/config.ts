@@ -109,6 +109,8 @@ const config = z.object({
     promptReadyMs: ms,
     controlsMs: ms.default(30_000),
     submitMs: ms.default(10_000),
+    /** From the click on "send" until the page has taken the prompt. A file may still be on its way. */
+    sentMs: ms.default(90_000),
     uploadMs: ms.default(90_000),
     generateMs: ms.default(240_000),
     videoMs: ms.default(900_000),

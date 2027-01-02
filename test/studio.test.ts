@@ -158,6 +158,24 @@ describe('library', () => {
     assert.equal(library.list().items[0].width, 1024);
   });
 
+  test('what cannot be read, and the recycle bin of a drive, do not keep the scan from the rest', async (t) => {
+    const library = new Library(newDir());
+    const out = newDir();
+    const at = (...names: string[]) => path.join(out, ...names);
+    for (const folder of ['System Volume Information', '$RECYCLE.BIN', 'trip']) fs.mkdirSync(at(folder));
+    for (const [i, file] of [at('$RECYCLE.BIN', '$R1.png'), at('locked.png'), at('trip', 'kept.png')].entries()) fs.writeFileSync(file, png(i));
+    const refuse = (code: string) => { throw Object.assign(new Error(code), { code }); };
+    const opendir = fs.promises.opendir;
+    const open = fs.openSync;
+    t.mock.method(fs.promises, 'opendir', async (folder: string) =>
+      (folder === at('System Volume Information') ? refuse('EPERM') : opendir(folder)));
+    t.mock.method(fs, 'openSync', (file: string, flags: string, mode?: number) => (file === at('locked.png') ? refuse('EBUSY') : open(file, flags, mode)));
+    await library.firstScan(out);
+    assert.deepEqual(library.list().items.map((i) => i.name), ['kept']);
+    t.mock.method(fs.promises, 'opendir', async () => refuse('EACCES'));
+    await assert.rejects(library.scan(out), /EACCES/, 'the chosen folder itself has to be readable');
+  });
+
   test('a JPEG with a long metadata block keeps its dimensions on scan', async () => {
     const library = new Library(newDir());
     const out = newDir();

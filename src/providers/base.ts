@@ -13,7 +13,7 @@ import type { BrowserContext, ElementHandle, Locator, Page } from 'playwright-co
 import { APP_HOME, createLogger, type Logger } from '../utils/logger.js';
 import { ImageSaver, validateImage } from '../utils/image.js';
 import { VideoSaver } from '../utils/video.js';
-import { anyVisible, firstVisible, sleep } from './locators.js';
+import { anyVisible, firstVisible, loadPage, sleep } from './locators.js';
 import { ModelPicker } from './picker.js';
 import { InvalidInputError } from '../utils/input.js';
 import { NetworkImageCapture } from './capture.js';
@@ -91,6 +91,8 @@ export abstract class BaseProvider {
   private quota?: QuotaWatcher;
   /** What the running task makes. */
   protected kind: MediaKind = 'image';
+  /** Files that the page shows no sign of are lost, not late: they are added again. */
+  protected readonly losesFiles: boolean = true;
 
   protected constructor(readonly name: ProviderName, private readonly minImageSide: number) {
     this.log = createLogger(name);
@@ -269,8 +271,13 @@ export abstract class BaseProvider {
 
   // ----- overridable steps -------------------------------------------------
 
+  /** Opens an address of the site, again when the connection drops. */
+  protected load(page: Page, url: string, deadline?: number): Promise<void> {
+    return loadPage(page, url, { name: this.name, log: this.log, timeouts: this.cfg.timeouts, deadline });
+  }
+
   protected async openFresh(page: Page): Promise<void> {
-    await page.goto(this.cfg.url, { waitUntil: 'domcontentloaded', timeout: this.cfg.timeouts.navigationMs });
+    await this.load(page, this.cfg.url);
     const dismiss = await firstVisible(page, this.cfg.dismissButtons ?? [], 0);
     if (dismiss) await dismiss.click({ timeout: 2000 }).catch(() => undefined);
   }
@@ -498,7 +505,7 @@ export abstract class BaseProvider {
       }
       // The composer can be there before the page reacts to it, or be drawn again: files added too early are gone
       // without a trace (ChatGPT, 2026-12-23). Without preview selectors nobody can tell.
-      if (loading || !previews.length || more(previews, previewsBefore)) {
+      if (!this.losesFiles || loading || !previews.length || more(previews, previewsBefore)) {
         silentSince = Date.now();
       } else if (Date.now() - silentSince >= UPLOAD_SILENCE_MS) {
         if (tries === UPLOAD_TRIES) throw new ProviderError('UPLOAD_FAILED', `${this.name}: the page did not take the reference files (${tries} tries)`);
@@ -559,19 +566,23 @@ export abstract class BaseProvider {
     return false;
   }
 
-  /** The send button only appears after text is entered: wait for it, click, verify; fall back to Enter. */
+  /**
+   * Sends once. A page may carry out the click much later, when it has time, or has all files: a second click would then
+   * cancel it, and Enter on top of it has sent the prompt twice (Gemini, 2027-01-02). Enter is for pages without a button,
+   * which only appears after text is entered, and for one that something covers: that click never reached the page.
+   */
   protected async submit(page: Page, input: Locator): Promise<void> {
+    const { submitMs, sentMs } = this.cfg.timeouts;
     const urlBefore = page.url();
     const responsesBefore = await this.responseCount(page);
-    const btn = await firstVisible(page, this.cfg.sendButton, this.cfg.timeouts.submitMs);
-    if (btn) {
-      await btn.click().catch((e) => this.log.warn('send click failed', e));
-      if (await this.waitSubmitted(page, input, urlBefore, responsesBefore, 8000)) return;
+    const button = await firstVisible(page, this.cfg.sendButton, submitMs);
+    const clicked = await button?.click({ noWaitAfter: true }).then(() => true, (e) => this.log.warn('send click failed', e));
+    if (!clicked) {
+      this.log.warn(`${button ? 'send button could not be clicked' : 'send button did not appear'}, pressing Enter`);
+      await input.press('Enter');
     }
-    this.log.warn(btn ? 'submission not confirmed, pressing Enter' : 'send button did not appear, pressing Enter');
-    await input.press('Enter');
-    if (await this.waitSubmitted(page, input, urlBefore, responsesBefore, 8000)) return;
-    throw new ProviderError('SUBMIT_FAILED', `${this.name}: prompt was typed but could not be submitted (send button / Enter had no effect)`);
+    if (await this.waitSubmitted(page, input, urlBefore, responsesBefore, sentMs)) return;
+    throw new ProviderError('SUBMIT_FAILED', `${this.name}: the page did not take the prompt within ${sentMs} ms after ${clicked ? 'a click on the send button' : 'Enter'}`);
   }
 
   // ----- detection -----------------------------------------------------------------

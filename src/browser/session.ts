@@ -217,6 +217,12 @@ try {
 } catch (e) {}
 `;
 
+/**
+ * After a click in a page that stands still, a hidden browser gives it no idle moment (`requestIdleCallback`) until it is
+ * drawn again, for 20 s and more (Edge 159, 2027-01-02). Gemini shows an added file, and sends a prompt, only in such a moment.
+ */
+const KEEP_DRAWING = 'if (top === window) setInterval(() => requestAnimationFrame(() => {}), 250);';
+
 const isEdge = (target: KeeperTarget) => programOf(target.id) === 'msedge' || /msedge/i.test(target.executablePath ?? '');
 
 /**
@@ -325,7 +331,10 @@ export async function openSession(opts: OpenSessionOptions): Promise<Session> {
       page.once('close', () => mine.delete(page));
       try {
         if (visibility === 'minimized') await minimizeWindow(context, page);
-        if (visibility === 'headless' || visibility === 'offscreen') await page.setViewportSize({ ...VIEWPORT });
+        if (visibility === 'headless' || visibility === 'offscreen') {
+          await page.setViewportSize({ ...VIEWPORT });
+          await page.addInitScript(KEEP_DRAWING);
+        }
         return page;
       } catch (error) {
         await page.close().catch(() => undefined);

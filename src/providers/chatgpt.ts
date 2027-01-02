@@ -134,13 +134,9 @@ export class ChatGPTProvider extends BaseProvider {
     // page as a result. Discovery, navigation and generation share a single deadline.
     if (currentConversation(page) !== conversation) {
       wait.progress('Following conversation /c/' + conversation);
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new ProviderError('TIMEOUT', 'chatgpt: timed out before opening the new conversation');
+      if (Date.now() >= deadline) throw new ProviderError('TIMEOUT', 'chatgpt: timed out before opening the new conversation');
       try {
-        await page.goto(new URL('/c/' + conversation, this.cfg.url).toString(), {
-          waitUntil: 'domcontentloaded',
-          timeout: Math.min(this.cfg.timeouts.navigationMs, remaining),
-        });
+        await this.load(page, new URL('/c/' + conversation, this.cfg.url).toString(), deadline);
       } catch (e) {
         if (e instanceof Error && e.name === 'TimeoutError') throw new ProviderError('TIMEOUT', 'chatgpt: conversation navigation timed out');
         throw e;

@@ -135,7 +135,7 @@ describe('a page that never hears of its chat', () => {
     const here = () => (!seen.length ? address(second()) : seen.at(-1) !== 'about:blank' && site.verify || seen.at(-1)!);
     const id = () => (here().startsWith(at('')) ? here().slice(at('').length) : '');
     const page = {
-      isClosed: () => false, url: here, title: async () => '', goto: async (to: string) => { seen.push(to); },
+      isClosed: () => false, url: here, title: async () => '', emulateMedia: async () => {}, goto: async (to: string) => { seen.push(to); },
       locator: (selector: string) => ({
         filter() { return this; }, first() { return this; }, count: async () => 0,
         // A page that has lost touch looks busy for ever.
@@ -214,17 +214,19 @@ describe('a page that never hears of its chat', () => {
 });
 
 describe('the page for videos', () => {
-  /** `ready(n)`: does the page have the video tool when it is opened for the nth time? */
-  function open(kind: MediaKind, ready: (n: number) => boolean) {
+  /** `ready(n, s)`: does the page have the video tool, s seconds after it was opened for the nth time? `box(s)`: its prompt box? */
+  function open(kind: MediaKind, ready: (n: number, seconds: number) => boolean, box: (seconds: number) => boolean = () => true) {
+    let since = 0;
+    const seconds = () => (Date.now() - since) / 1000;
     const seen = { opened: [] as string[], pressed: [] as string[], watched: [] as { selector: string; close: () => Promise<void>; options: object }[] };
     const { promptInput, pageReady } = cfg;
     const page = {
-      goto: async (url: string) => { seen.opened.push(url); }, url: () => seen.opened.at(-1) ?? '', title: async () => '', isClosed: () => false,
+      emulateMedia: async () => {}, goto: async (url: string) => { seen.opened.push(url); since = Date.now(); }, url: () => seen.opened.at(-1) ?? '', title: async () => '', isClosed: () => false,
       keyboard: { press: async (key: string) => { seen.pressed.push(key); } },
       addLocatorHandler: async (locator: { selector: string }, close: () => Promise<void>, options: object) => { seen.watched.push({ selector: locator.selector, close, options }); },
       locator: (selector: string) => ({
         selector, filter() { return this; }, first() { return this; },
-        isVisible: async () => selector === promptInput[0] || (selector === pageReady![0] && ready(seen.opened.length)),
+        isVisible: async () => (selector === promptInput[0] && box(seconds())) || (selector === pageReady![0] && ready(seen.opened.length, seconds())),
       }),
     } as unknown as Page;
     class Opened extends GeminiProvider {
@@ -249,6 +251,14 @@ describe('the page for videos', () => {
     const without = open('video', () => false);
     await assert.rejects(without.run(), { code: 'PAGE_NOT_READY' });
     assert.equal(without.seen.opened.length, 2);
+  });
+
+  it('gets the time that a slow connection needs: opened again, it would begin its downloads anew', async (t) => {
+    fakeClock(t);
+    const tool = open('video', (_, s) => s > 70);
+    await tool.run();
+    assert.equal(tool.seen.opened.length, 1);
+    await open('image', () => false, (s) => s > 70).run();
   });
 
   it('may be covered by the introduction at any time: Escape closes it', async (t) => {

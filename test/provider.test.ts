@@ -9,7 +9,7 @@ import { firstVisible, type GenerationWait, type ImageCandidate } from '../src/p
 import { NetworkImageCapture } from '../src/providers/capture.js';
 import { ChatGPTProvider } from '../src/providers/chatgpt.js';
 import { GeminiProvider } from '../src/providers/gemini.js';
-import { selectorsFor } from '../src/providers/config.js';
+import { selectorsFor, type ProviderConfig } from '../src/providers/config.js';
 import { createLogger } from '../src/utils/logger.js';
 
 const png = Buffer.alloc(32 * 1024);
@@ -76,7 +76,7 @@ function loginPage(provider: GeminiProvider | ChatGPTProvider, visible: (selecto
   const cfg = selectorsFor(provider.name);
   const start = Date.now();
   return {
-    goto: async () => {},
+    emulateMedia: async () => {}, goto: async () => {},
     url: () => cfg.url,
     title: async () => '',
     isClosed: () => false,
@@ -125,20 +125,34 @@ it('custom composers do not time out waiting for guest indicators', async (t) =>
   assert.ok(Date.now() - start < 50);
 });
 
-class TestProvider extends GeminiProvider {
-  constructor(uploadMs = 22_000, uploadPreview = ['preview', 'idle']) {
+/** A site with simple selectors. */
+const simple = (cfg: ProviderConfig, uploadMs: number, uploadPreview = ['preview', 'idle']): ProviderConfig => ({
+  ...cfg, sendButton: ['send'], busyIndicators: [], responseContainer: [], uploadStrategy: ['input'], fileInput: ['file'],
+  uploadPreview, uploadPendingIndicators: ['pending', 'idle'], uploadBlockers: [],
+  timeouts: { ...cfg.timeouts, uploadMs },
+});
+
+/** Its page loses files that are added too early. */
+class TestChatGPT extends ChatGPTProvider {
+  constructor(uploadMs: number, uploadPreview?: string[]) {
     super();
-    this.cfg = {
-      ...this.cfg, busyIndicators: [], responseContainer: [], uploadStrategy: ['input'], fileInput: ['file'],
-      uploadPreview, uploadPendingIndicators: ['pending', 'idle'], uploadBlockers: [],
-      timeouts: { ...this.cfg.timeouts, uploadMs },
-    };
+    this.cfg = simple(this.cfg, uploadMs, uploadPreview);
+  }
+
+  upload(page: Page) { return this.uploadReferences(page, ['a.png', 'b.png']); }
+}
+
+class TestProvider extends GeminiProvider {
+  constructor(uploadMs = 22_000) {
+    super();
+    this.cfg = simple(this.cfg, uploadMs);
   }
 
   override async collectImages() { return []; }
   wait(wait: GenerationWait, baseline = new Set<string>()) { return this.waitForImages({} as Page, baseline, wait); }
   read(input: Locator) { return this.readInput(input); }
   upload(page: Page) { return this.uploadReferences(page, ['a.png', 'b.png']); }
+  send(page: Page, input: Locator) { return this.submit(page, input); }
   controls(page: Page) { return this.downloadControls(page); }
   ratio(page: Page) { return this.applyAspectRatio(page, '3:4'); }
   download(context: BrowserContext) {
@@ -234,7 +248,7 @@ it('adds files again that the page has lost, and gives up when it never takes th
       count: async () => (sel === 'file' ? 1 : sel === 'preview' && puts >= works ? 3 : 1),
     }),
   } as unknown as Page;
-  const provider = new TestProvider(90_000);
+  const provider = new TestChatGPT(90_000);
   let start = Date.now();
   await provider.upload(page);
   assert.equal(puts, 2);
@@ -261,12 +275,77 @@ it('never adds files twice while the page shows them, or when nobody can tell', 
   // Two files: a spinner, or only one of two previews, for the whole time.
   for (const shown of ['pending', 'preview']) {
     puts = 0;
-    await assert.rejects(new TestProvider(60_000).upload(loading(shown)), { code: 'UPLOAD_FAILED', message: /did not finish/ });
+    await assert.rejects(new TestChatGPT(60_000).upload(loading(shown)), { code: 'UPLOAD_FAILED', message: /did not finish/ });
     assert.equal(puts, 1, shown);
   }
   puts = 0;
-  await new TestProvider(60_000, []).upload(loading('nothing'));
+  await new TestChatGPT(60_000, []).upload(loading('nothing'));
   assert.equal(puts, 1, 'no preview selectors');
+});
+
+it('gives Gemini its files only once, however late its page shows them', async (t) => {
+  fakeClock(t);
+  let puts = 0;
+  let shownAt = Infinity;
+  const page = {
+    locator: (sel: string) => ({
+      first() { return this; },
+      filter() { return this; },
+      setInputFiles: async () => { puts++; shownAt = Date.now() + 40_000; },
+      count: async () => (sel === 'preview' && Date.now() >= shownAt ? 3 : 1),
+    }),
+  } as unknown as Page;
+  await new TestProvider(90_000).upload(page);
+  assert.equal(puts, 1);
+  assert.ok(Date.now() >= shownAt, 'not before the page shows them');
+});
+
+/** A page that takes the prompt some time after it was asked to, or never. */
+function sendPage({ button = true, takes = Infinity, covered = false } = {}) {
+  const asked: string[] = [];
+  let takenAt = Infinity;
+  const ask = (how: string) => {
+    asked.push(how);
+    takenAt = Math.min(takenAt, Date.now() + takes);
+  };
+  const page = {
+    isClosed: () => false,
+    url: () => 'https://example.test/',
+    locator: (sel: string) => ({
+      first() { return this; },
+      filter() { return this; },
+      isVisible: async () => button && sel === 'send',
+      click: async () => {
+        if (covered) throw new Error('locator.click: Timeout 30000ms exceeded.');
+        ask('click');
+      },
+    }),
+  } as unknown as Page;
+  const input = { press: async (key: string) => ask(key), evaluate: async () => (Date.now() >= takenAt ? '' : 'the prompt') } as unknown as Locator;
+  return { page, input, asked };
+}
+
+it('sends a prompt once, even when the page carries out the click a minute later', async (t) => {
+  fakeClock(t);
+  const { page, input, asked } = sendPage({ takes: 62_000 });
+  await new TestProvider(90_000).send(page, input);
+  assert.deepEqual(asked, ['click']);
+});
+
+it('presses Enter only where the button did not come, or could not be clicked', async (t) => {
+  fakeClock(t);
+  for (const missing of [{ button: false }, { covered: true }]) {
+    const { page, input, asked } = sendPage({ takes: 100, ...missing });
+    await new TestProvider().send(page, input);
+    assert.deepEqual(asked, ['Enter'], JSON.stringify(missing));
+  }
+});
+
+it('says so when the page never takes the prompt', async (t) => {
+  fakeClock(t);
+  const { page, input, asked } = sendPage();
+  await assert.rejects(new TestProvider().send(page, input), { code: 'SUBMIT_FAILED' });
+  assert.deepEqual(asked, ['click']);
 });
 
 it('uses the Gemini menu first, but never waits for a menu item after a direct download', async (t) => {

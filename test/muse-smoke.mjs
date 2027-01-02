@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { dropLoads } from './dropped.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const dist = (name) => path.join(root, 'dist', name + '.js');
@@ -87,7 +88,10 @@ test('Muse makes pictures and videos at the same time, and nobody loses a file',
     held[kind] = null;
     files.forEach((send) => send());
   };
+  /** The connection drops twice for the first page. */
+  const { left, drop } = dropLoads({ '/thread/new': 2 });
   const server = http.createServer((req, res) => {
+    if (drop(req)) return;
     if (req.url.startsWith('/original/')) {
       const [, , kind, n] = req.url.split('/');
       const video = kind === 'video';
@@ -127,7 +131,7 @@ test('Muse makes pictures and videos at the same time, and nobody loses a file',
 
   const { muse } = JSON.parse(fs.readFileSync(path.join(root, 'config', 'selectors.json'), 'utf-8').replace(/^\uFEFF/, ''));
   const url = `http://127.0.0.1:${server.address().port}/thread/new`;
-  fs.writeFileSync(file, JSON.stringify({ muse: { ...muse, url, timeouts: { ...muse.timeouts, stableMs: 200, pollMs: 60, idleMs: 1500 } } }), 'utf-8');
+  fs.writeFileSync(file, JSON.stringify({ muse: { ...muse, url, timeouts: { ...muse.timeouts, stableMs: 200, pollMs: 60, pauseMs: 50, idleMs: 1500 } } }), 'utf-8');
   const info = JSON.parse(await cli('status', '--json'));
   assert.equal(info.appHome, path.join(home, '.web-image-bridge'));
   assert.equal(info.sharedBrowser.muse, 'never used');
@@ -220,6 +224,7 @@ test('Muse makes pictures and videos at the same time, and nobody loses a file',
   assert.equal(moved.structuredContent.videos[0].durationSec, 2);
   assert.equal(moved.content[1]?.mimeType, 'image/jpeg', 'a still of the clip');
 
+  assert.deepEqual([left['/thread/new'], asked.length], [0, 6], 'the page is loaded again, and nothing was asked for twice');
   assert.deepEqual(fs.readdirSync(stray), [], 'every file was taken by its own task');
   const { total } = await studio('query', 'list_images', { filter: 'video' });
   assert.equal(total, 3);

@@ -13,7 +13,7 @@ import { InvalidInputError } from '../utils/input.js';
 import type { Logger } from '../utils/logger.js';
 import type { FlowControl, ProviderConfig, Workbench } from './config.js';
 import { flowPause } from './flow-pause.js';
-import { anyVisible, firstVisible, jitter, sleep } from './locators.js';
+import { anyVisible, firstVisible, jitter, loadPage, sleep } from './locators.js';
 import { PROVIDER_ERROR_CODES, ProviderError, type MediaKind, type ProviderErrorCode } from './types.js';
 
 const CLICK_MS = 10_000;
@@ -185,27 +185,11 @@ export class FlowPage {
 
   // ----- where we are ------------------------------------------------------------------
 
-  /** Behind a proxy the connection drops now and then (2026-12-27). Loading a page once more sends nothing. */
-  private async load(url: string): Promise<void> {
-    for (let tries = 1; ; tries++) {
-      try {
-        await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: this.cfg.timeouts.navigationMs });
-        return;
-      } catch (e) {
-        const problem = /net::ERR_\w+/.exec(String(e))?.[0];
-        if (!problem) throw e;
-        if (tries === 4) throw new Error(`flow: the page cannot be loaded: ${problem}`, { cause: e });
-        this.log.warn(`${problem}: loading the page again`);
-        await this.rest(6 * tries);
-      }
-    }
-  }
-
   /** Opens an address and waits for what the site shows there. "gone": no such project, or that of another account. */
   async open(url: string): Promise<Place> {
     const { promptReadyMs } = this.cfg.timeouts;
     for (let tries = 1; ; tries++) {
-      await this.load(url);
+      await loadPage(this.page, url, { name: 'flow', log: this.log, timeouts: this.cfg.timeouts });
       this.openedAt = Date.now();
       const place = await this.arrive(promptReadyMs);
       if (place) return place;

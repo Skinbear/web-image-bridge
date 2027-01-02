@@ -4,7 +4,8 @@
     "url": "https://gemini.google.com/image",
     "timeouts": {
       "navigationMs": 60000,
-      "promptReadyMs": 30000,
+      "promptReadyMs": 90000,
+      "controlsMs": 90000,
       "submitMs": 10000,
       "uploadMs": 90000,
       "generateMs": 240000,
@@ -143,6 +144,8 @@
     ],
     "uploadSteps": [
       [
+        "input-area-v2 button[aria-label='上传和工具']",
+        "input-area-v2 button[aria-label='Upload & tools' i]",
         "input-area-v2 button[aria-label='添加文件']",
         "button[aria-label='添加文件']",
         "button[aria-label*='Add files' i]",

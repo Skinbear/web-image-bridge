@@ -234,7 +234,7 @@ export function describeError(e: unknown, providerHint?: string): ErrorReport {
         return {
           ...base,
           code: e.code,
-          reason: `${p} 页面上找不到输入框：网站可能改版，或有弹窗挡住了页面。${e.reply ? `页面上写着：「${e.reply.slice(0, 160)}」` : ''}`,
+          reason: `${p} 页面上找不到输入框：网页没有加载完，网站改版，或有弹窗挡住了页面。${e.reply ? `页面上写着：「${e.reply.slice(0, 160)}」` : ''}`,
           recovery: jobId ? comeBack(jobId, projectUrl) : p === 'flow' ? [
             `在终端运行 ${login} ，打开你的项目，亲自处理挡住页面的弹窗，关闭窗口后再试。`,
             `没有弹窗时，运行 ${inspect} 保存现在的页面，再按它更新 config/selectors.json。`,

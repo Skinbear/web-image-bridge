@@ -417,7 +417,7 @@ Flow 暂停提交时，用 `query_web_image_studio` 的 `state` 操作传入 `{"
 | `TIMEOUT` | 等待超时。图片或视频可能仍在生成，先到网页历史里看看。Flow 的视频用 `video-status` 取回，不要重新提交 |
 | `PAGE_NOT_READY` | 网页加载太慢，模型选择按钮没有出现；再试一次，仍失败时检查网络或代理。生成视频时出现，也可能是这个 Google 账号还不能做视频，见[视频](#视频) |
 | `UPLOAD_FAILED` | 参考文件没有传上去，多半是网页没有加载好（程序已经自动重放过）。提示词还没有发送，可以直接再试一次；一直失败可能是网站改版 |
-| `PROMPT_NOT_FOUND` / `SUBMIT_FAILED` | 找不到输入框、提交失败，多半是网站改版。Muse 找不到输入框时，先看它的初次设置有没有做完 |
+| `PROMPT_NOT_FOUND` / `SUBMIT_FAILED` | 找不到输入框，或网页没有收下提示词：网络太慢、有弹窗挡住，或网站改版。Muse 找不到输入框时，先看它的初次设置有没有做完 |
 | `NO_IMAGES` / `DOWNLOAD_FAILED` | 没找到图片、视频或保存失败。先检查输出目录与网页对话记录，避免重复生成。Flow 的视频保存失败时用 `video-status` 再取一次。Flow 的视频报 `NO_IMAGES` 时已确定没有生成，不用再取 |
 | `BROWSER_BUSY` | 登录窗口占用资料、浏览器关闭超时或运行中的任务需要不同显示模式。关闭登录窗口或等其他任务完成后再试 |
 | `BROWSER_NOT_FOUND` | 没有找到 Edge / Chrome / Brave |

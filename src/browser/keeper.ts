@@ -18,7 +18,7 @@ import type { Browser } from 'playwright-core';
 import { createLogger } from '../utils/logger.js';
 import {
   cdpAlive, idleTimeoutMs, keeperErrorFile, readRunInfo, removeRunInfo, RUN_DIR,
-  unpublishIfIdle, withLaunchLock, writeRunInfo, type KeeperTarget,
+  unpublishIfIdle, withLaunchLock, writeRunInfo, type KeeperTarget, type RunInfo,
 } from './broker.js';
 import { connect, withCdp } from './cdp.js';
 import { pruneDownloads, setDownloadFolder } from './downloads.js';
@@ -84,7 +84,14 @@ async function main(): Promise<void> {
   const exe = target.executablePath;
   if (!exe) return fail(`Cannot find the executable for ${target.label}; set BROWSER_PATH.`);
   fs.mkdirSync(profileDir, { recursive: true });
-  const portFile = path.join(profileDir, 'DevToolsActivePort');
+  /** The browser writes its port and a new id into this file when it is ready. */
+  const readPort = () => {
+    try {
+      return fs.readFileSync(path.join(profileDir, 'DevToolsActivePort'), 'utf-8');
+    } catch {
+      return ''; // not yet
+    }
+  };
   pruneDownloads();
 
   const args = [`--user-data-dir=${profileDir}`, '--remote-debugging-port=0', ...STEALTH_ARGS, ...sameProcessArgs(target), ...noDownloadsPanelArgs(target)];
@@ -95,7 +102,8 @@ async function main(): Promise<void> {
   // without ever opening the port (seen on the very first run of a profile) is killed and restarted.
   let userAgent = visibility === 'headless' ? rememberedUserAgent(target.id) : undefined;
   const launch = async (): Promise<{ child: ChildProcess; port: number } | { error: string }> => {
-    fs.rmSync(portFile, { force: true });
+    // What an earlier one has written stays: should it still run, nobody could find it without that.
+    const before = readPort();
     const child = spawn(exe, [...args, ...visibilityArgs(visibility, userAgent), ...(visibility === 'offscreen' ? [] : ['about:blank'])], { stdio: 'ignore', windowsHide: false, detached: false });
     child.once('error', (error) => fail(`Cannot start ${target.label} (BROWSER_PATH): ${error.message}`));
     let exited = false;
@@ -110,12 +118,9 @@ async function main(): Promise<void> {
             '(e.g. a "web-image-bridge login" window). Close it and retry.',
         };
       }
-      try {
-        const n = Number(fs.readFileSync(portFile, 'utf-8').split(/\r?\n/)[0]);
-        if (n > 0 && (await cdpAlive(n))) return { child, port: n };
-      } catch {
-        /* not yet */
-      }
+      const now = readPort();
+      const n = Number(now.split(/\r?\n/)[0]);
+      if (now !== before && n > 0 && (await cdpAlive(n))) return { child, port: n };
       await sleep(250);
     }
     try {
@@ -171,7 +176,7 @@ async function keep(
     for (const page of context.pages()) await minimizeWindow(context, page);
   }
 
-  writeRunInfo({
+  const own: RunInfo = {
     keeperPid: process.pid,
     browserPid,
     port,
@@ -180,7 +185,8 @@ async function keep(
     visibility,
     startedAt: new Date().toISOString(),
     keepsDownloads: true,
-  });
+  };
+  writeRunInfo(own);
   log.info(`shared browser ready on 127.0.0.1:${port}`);
 
   let finished = false;
@@ -209,8 +215,9 @@ async function keep(
       // The CDP probe above can take seconds. Recheck task ownership under
       // the same lock used for a mode change or a client-initiated shutdown.
       const closed = await withLaunchLock(target.id, async () => {
-        const info = readRunInfo(target.id);
-        if (info?.keeperPid !== process.pid || !unpublishIfIdle(info)) return false;
+        // No entry: a program has ended between taking it away and closing the browser. Nobody else would close it now.
+        const info = readRunInfo(target.id) ?? own;
+        if (info.keeperPid !== process.pid || !unpublishIfIdle(info)) return false;
         log.info(`idle for ${Math.round(idleMs / 1000)}s, closing browser`);
         await closeAndWait(child, port, browser);
         return true;

@@ -196,7 +196,8 @@ function startOrSwitch(
       log.info(`restarting the idle shared browser: ${again.visibility} -> ${visibility}`);
       await closeBrowser(again);
     }
-    removeRunInfo(target.id);
+    // An entry that is left stays until the new browser writes its own. It may belong to one that only was too slow to
+    // answer: without it, that one would hold the profile, and nobody could find it any more (2027-01-02).
     fs.rmSync(keeperErrorFile(target.id), { force: true });
 
     const keeperPid = spawnKeeper({ WIB_KEEPER_TARGET: JSON.stringify(target), WIB_KEEPER_VISIBILITY: visibility });
@@ -206,7 +207,7 @@ function startOrSwitch(
     while (Date.now() < deadline) {
       await sleep(400);
       const info = await liveRunInfo(target.id);
-      if (info) return { info };
+      if (info && satisfies(info.visibility, wanted)) return { info };
       if (fs.existsSync(keeperErrorFile(target.id))) {
         throw new Error(fs.readFileSync(keeperErrorFile(target.id), 'utf-8'));
       }

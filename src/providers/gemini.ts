@@ -4,9 +4,8 @@
  * Calibrated facts (inspect 2026-12-20, zh-CN):
  * - prompt: rich-textarea > div.ql-editor[contenteditable][role=textbox], aria-label "为 Gemini 输入提示",
  *   data-placeholder "描述你的图片"
- * - no send button while empty (mic button instead) -> base.submit waits for it, Enter fallback
- * - "+" = button[aria-label="添加文件"].menu-placeholder-button (lazy) -> menu "上传文件" -> filechooser;
- *   there is NO persistent <input type=file>
+ * - no send button while empty (mic button instead) -> base.submit waits for it
+ * - "+" = button[aria-label="上传和工具"] (2027-01-02, "添加文件" before) -> menu "上传文件" -> filechooser
  * - an idle [role=progressbar] lives in a shadow root outside the composer, so upload-pending
  *   indicators are scoped to uploader-file-preview / input-area-v2 and compared to the idle baseline
  * - 宽高比 / 格式 / 分辨率 chips (input-companion-chip) sit in a zero-height row until the composer is focused;
@@ -46,6 +45,8 @@ const chatId = (address: string): string | undefined => /^https?:\/\/[^/?#]+(?:\
 const letters = (text: string | null): string => (text ?? '').replace(/[^\p{L}\p{N}]+/gu, '');
 
 export class GeminiProvider extends BaseProvider {
+  /** It shows them late, once a script of 1.7 MB is there. Added again, they were in the composer three times (2027-01-02). */
+  protected override readonly losesFiles = false;
   /** The address of the chat of this video, as soon as it is known. */
   private chat = '';
   /** For a page that never hears of it: the words that were sent, the chats there were before, how often it was looked for. */
@@ -55,6 +56,16 @@ export class GeminiProvider extends BaseProvider {
 
   constructor() {
     super('gemini', 384); // Skip the low-resolution placeholder.
+  }
+
+  /**
+   * The start page never stops moving, and a hidden browser draws it as often as the screen could show it: 240 times a
+   * second on some. Then the page has no idle moment, but only in one does it show a file, or carry out a click on "send".
+   * Files seemed lost, and prompts went out 4 to 60 s late, or never (2027-01-02). Told to reduce motion, it stands still.
+   */
+  protected override async openFresh(page: Page): Promise<void> {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await super.openFresh(page);
   }
 
   /** Without the video tool Gemini would answer a prompt with words. */
@@ -129,7 +140,7 @@ export class GeminiProvider extends BaseProvider {
     this.learnChat(page);
     if (this.chat) {
       this.log.info('no video yet, opening the chat again');
-      await this.open(page, this.chat);
+      await this.load(page, this.chat);
     } else if (!await this.findChat(page)) return [];
     let patience = Date.now() + CHAT_MS;
     while (Date.now() < patience) {
@@ -139,10 +150,6 @@ export class GeminiProvider extends BaseProvider {
       await sleep(500);
     }
     return [];
-  }
-
-  private async open(page: Page, address: string): Promise<void> {
-    await page.goto(address, { waitUntil: 'domcontentloaded', timeout: this.cfg.timeouts.navigationMs });
   }
 
   /** The page goes to its chat by itself, usually within a minute. */
@@ -160,11 +167,11 @@ export class GeminiProvider extends BaseProvider {
     this.looks++;
     this.log.warn('the page has not heard of its chat, looking for it in the list');
     try {
-      await this.open(page, this.cfg.url);
+      await this.load(page, this.cfg.url);
       let chats: string[] = [];
       for (const end = Date.now() + CHAT_MS; !chats.length && Date.now() < end; await sleep(500)) chats = await this.newChats(page);
       for (const address of chats) {
-        await this.open(page, address);
+        await this.load(page, address);
         const id = chatId(address)!;
         if (!await this.hasOurWords(page) || taken.has(id)) continue;
         taken.add(id);

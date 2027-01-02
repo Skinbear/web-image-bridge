@@ -10,12 +10,13 @@ import type { RoutedResult } from '../providers/router.js';
 import { PROVIDERS, type GenerateOptions } from '../providers/types.js';
 import { detectImageExt, imageSize, sanitizeBaseName, writeUnique } from '../utils/image.js';
 import { InvalidInputError } from '../utils/input.js';
-import { APP_HOME } from '../utils/logger.js';
+import { APP_HOME, createLogger } from '../utils/logger.js';
 import { detectVideoExt, videoInfo, VIDEO_FILE } from '../utils/video.js';
 import { moveToTrash } from './shell.js';
 import { JsonStore } from './store.js';
 import type { Channel, LibraryItem, LibraryQuery } from './types.js';
 
+const log = createLogger('library');
 export const STUDIO_DIR = path.join(APP_HOME, 'studio');
 /** Imported files are copied into this subfolder of the output folder. */
 const IMPORT_FOLDER = 'imported';
@@ -228,13 +229,15 @@ export class Library {
     const walk = async (folder: string, depth: number): Promise<void> => {
       // opendir streams batches, letting the service answer clicks between them.
       const entries = await fs.promises.opendir(folder).catch((e) => {
-        if (e.code !== 'ENOENT') throw e;
+        // Further down some are only for the system, for example when a whole drive was chosen.
+        if (!depth && e.code !== 'ENOENT') throw e;
       });
       if (!entries) return;
       for await (const entry of entries) {
         if (found.length >= SCAN_LIMIT) return;
         const file = path.join(folder, entry.name);
-        if (entry.isDirectory() && depth < 3 && !entry.name.startsWith('.')) await walk(file, depth + 1);
+        // Not in hidden folders, and not in $RECYCLE.BIN.
+        if (entry.isDirectory() && depth < 3 && !/^[.$]/.test(entry.name)) await walk(file, depth + 1);
         if (!entry.isFile() || !(IMAGE_FILE.test(entry.name) || VIDEO_FILE.test(entry.name)) || known.has(pathKey(file))) continue;
         try {
           const { head, stat } = readHead(file);
@@ -250,8 +253,8 @@ export class Library {
             ...(provider ? { provider } : {}),
           });
         } catch (e) {
-          // A file may have been renamed or removed since the directory was read.
-          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+          // Moved since the directory was read, or held by another program: that must not keep out the others.
+          log.warn(`not added to the library: ${file}`, e);
         }
       }
     };
