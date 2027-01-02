@@ -131,7 +131,7 @@ export interface Job {
   videoJob?: string;
   /** It has failed here, but may still come: `resume_job` fetches it. */
   open?: boolean;
-  /** Cancelled: what has become of the credits. */
+  /** For the user. Cancelled: what has become of the credits. Done: the file is not the original. */
   note?: string;
 }
 

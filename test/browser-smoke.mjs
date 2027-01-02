@@ -91,12 +91,12 @@ function fixture(chatgpt, loading) {
         }
         return c.toDataURL();
       }
-      function show(size, full) {
+      function show(size, full, original = true) {
         const img = new Image();
         img.src = png(size);
         const a = document.createElement('a');
         a.href = png(full); a.textContent = 'Download'; a.download = 'test.png';
-        results.append(img, a);
+        results.append(img, ...(original ? [a] : []));
       }
       async function submitPrompt(){
         const prompt = document.querySelector('#prompt').value;
@@ -118,7 +118,7 @@ function fixture(chatgpt, loading) {
         } else if(batch) {
           const size = Number(await (await fetch('/draw/gemini', {method: 'POST'})).text());
           show(512, size);
-        } else show(512, 1024);
+        } else show(512, 1024, prompt !== 'no download');
       }
       if(['/c/${newId}', '/c/${laterId}'].includes(location.pathname)) show(768, 768);
       if(location.pathname.startsWith('/c/3333333')) {
@@ -127,7 +127,7 @@ function fixture(chatgpt, loading) {
     </script>`;
 }
 
-test('isolated CLI, MCP and studio share a headless browser for each platform, follow new conversations and download originals', { timeout: 150_000 }, async () => {
+test('isolated CLI, MCP and studio share a headless browser for each platform, follow new conversations and download originals', { timeout: 240_000 }, async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wib-browser-'));
   const prelude = path.join(home, 'home.cjs');
   const file = path.join(home, 'selectors.json');
@@ -275,13 +275,38 @@ test('isolated CLI, MCP and studio share a headless browser for each platform, f
     assert.equal(image.structuredContent?.images[0].width, 1024, image.content[0].text);
     assert.equal(image.content[1]?.mimeType, 'image/jpeg');
 
+    // A client that runs out of time asks again: it gets the picture that is being drawn. Only its own wait may differ.
+    const sentSoFar = prompts.length;
+    const clock = new AbortController();
+    const wish = { provider: 'gemini', prompt: 'no download', filename: 'once' };
+    const draw = (more, options) => client.callTool({ name: 'generate_web_image', arguments: { ...wish, ...more } }, undefined, options);
+    await assert.rejects(draw({}, { signal: clock.signal, onprogress: () => clock.abort() }));
+    const caughtUp = await draw({ timeout_ms: 300_000 });
+    assert.match(caughtUp.structuredContent?.savedFiles[0] ?? '', /once\.png$/, caughtUp.content[0].text);
+    assert.equal(prompts.length - sentSoFar, 1, 'one wish, one picture');
+    // This page has no button for the original.
+    assert.equal(caughtUp.structuredContent.images[0].width, 512);
+    assert.match(caughtUp.structuredContent.warning ?? '', /^没能下载原图，.*Gemini/);
+    // Two at once are two wishes.
+    const pair = await Promise.all([0, 1].map(() => draw({ prompt: 'two at once' })));
+    assert.ok(pair.every((made) => made.structuredContent.warning === undefined));
+    assert.equal(new Set([caughtUp, ...pair].map((made) => made.structuredContent.savedFiles[0])).size, 3);
+    assert.equal(prompts.length - sentSoFar, 3);
+    // What fails when nobody waits any more is at least told in the log.
+    const gone = new AbortController();
+    await assert.rejects(draw({ provider: 'chatgpt', allow_fallback: false, prompt: 'quota fixture' }, { signal: gone.signal, onprogress: () => gone.abort() }));
+    const logs = path.join(home, '.web-image-bridge', 'logs');
+    const noted = () => fs.readdirSync(logs).some((name) => /generate_web_image failed after its client gave up ProviderError: chatgpt/.test(fs.readFileSync(path.join(logs, name), 'utf-8')));
+    for (const end = Date.now() + 15_000; !noted() && Date.now() < end;) await new Promise((r) => setTimeout(r, 100));
+    assert.ok(noted(), 'a failure that nobody was told of');
+
     // The studio service: Claude's page works through these two tools, and every earlier result is in the library.
     const studio = async (tool, op, params = {}) => {
       const reply = await client.callTool({ name: tool + '_web_image_studio', arguments: { op, params } });
       assert.ok(!reply.isError, reply.content[0].text);
       return JSON.parse(reply.content[0].text);
     };
-    assert.equal((await studio('query', 'list_images')).total, 3);
+    assert.equal((await studio('query', 'list_images')).total, 6);
     const [{ id }] = await studio('update', 'generate', { prompt: 'studio fixture', provider: 'gemini' });
     let state;
     let job;

@@ -163,6 +163,34 @@ class TestProvider extends GeminiProvider {
   }
 }
 
+it('what is saved in place of the original is said, and nothing when it is the original', async (t) => {
+  fakeClock(t);
+  /** `gives`: what the site still gives out. */
+  class Saving extends GeminiProvider {
+    constructor(private readonly gives: string[], nativeDownload = true) {
+      super();
+      this.cfg = { ...this.cfg, nativeDownload };
+    }
+
+    private give(file: string) { return this.gives.includes(file) ? png : null; }
+    protected override async nativeDownload() { return this.give('original'); }
+    protected override async fetchFile(_context: BrowserContext, _page: Page, url: string) { return this.give(url.endsWith('=s0') ? 'full size' : 'display size'); }
+    async said() {
+      const page = {
+        keyboard: { press: async () => {} }, mouse: { move: async () => {} }, evaluate: async () => { throw new Error('blocked'); },
+        locator: () => ({ first() { return this; }, count: async () => 1, screenshot: async () => png }),
+      } as unknown as Page;
+      const capture = { get: () => undefined, list: () => [] } as unknown as NetworkImageCapture;
+      assert.equal(await this.downloadImage({} as BrowserContext, page, result, capture, 1), png);
+      return this.warning;
+    }
+  }
+  for (const gives of [['original'], ['full size', 'display size']]) assert.equal(await new Saving(gives).said(), undefined);
+  assert.match(await new Saving(['display size']).said() ?? '', /^没能下载原图，.*比原图小.*Gemini/);
+  assert.match(await new Saving([]).said() ?? '', /^没能下载原图，.*截图.*Gemini/);
+  assert.equal(await new Saving(['display size'], false).said(), undefined, 'without a download of its own the page shows the original');
+});
+
 it('the prompt goes out word for word, with the fixed lines of the site after it', () => {
   class Prompts extends ChatGPTProvider {
     lines = this.cfg.freshStartPrompt!;

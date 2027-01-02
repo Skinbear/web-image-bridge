@@ -18,6 +18,7 @@ import { JobQueue, type JobDeps } from '../src/studio/jobs.js';
 import { Library, recordGenerated } from '../src/studio/library.js';
 import { Previews } from '../src/studio/previews.js';
 import { startService } from '../src/studio/service.js';
+import { sidebarCall } from '../src/studio/sidebar.js';
 import { JsonStore } from '../src/studio/store.js';
 import { Studio } from '../src/studio/studio.js';
 import type { ImageView, Job, SavedPrompt, StudioSettings, StudioState } from '../src/studio/types.js';
@@ -78,6 +79,25 @@ describe('library', () => {
     await recordGenerated(result, { prompt: 'again', outputDir: out }, library);
     assert.equal(library.size, 2, 'the same file is listed once');
     if (process.platform === 'win32') assert.equal(library.byPath([file.toUpperCase()]).length, 1);
+  });
+
+  test('a new file in the place of a deleted one has nothing of the old one, a file that is recorded twice keeps all of it', async () => {
+    const [library, out] = [new Library(newDir()), newDir()];
+    const file = path.join(out, 'cover.png');
+    const record = async (prompt: string, bytes: Buffer, width: number) => {
+      fs.writeFileSync(file, bytes);
+      await recordGenerated({ images: [{ path: file, width, height: 768, bytes: bytes.length }], actualProvider: 'gemini' } as RoutedResult, { prompt, outputDir: out }, library);
+      return library.byPath([file])[0];
+    };
+    const old = await record('红色的门', png(1), 1024);
+    await library.update([old.id], (item) => Object.assign(item, { favorite: true, tags: ['封面'] }));
+    // A video of Flow can be fetched again and again.
+    assert.deepEqual(await record('红色的门', png(1), 1024), { ...old, favorite: true, tags: ['封面'] });
+    fs.unlinkSync(file);
+    const next = await record('蓝色的门', Buffer.concat([png(2), png(3)]), 2048);
+    assert.deepEqual([next.prompt, next.width, next.bytes, next.favorite, next.tags], ['蓝色的门', 2048, 8192, undefined, undefined]);
+    assert.notEqual(next.id, old.id, 'the thumbnails belong to the id');
+    assert.deepEqual([library.size, library.get([old.id])], [1, []]);
   });
 
   test('imports: identical bytes once, no foreign formats, no overwriting', async () => {
@@ -338,6 +358,14 @@ describe('jobs', () => {
     const [missing] = await q.submit({ prompt: 'also saved' });
     await until(() => !q.active);
     assert.deepEqual([missing.status, missing.images, missing.error], ['done', [], undefined]);
+  });
+
+  test('a finished job tells what was saved in place of the original', async () => {
+    const { queue: q, deps } = queue(async () => []);
+    deps.generate = async () => ({ savedFiles: ['small.png'], actualProvider: 'gemini', warning: '没能下载原图' }) as unknown as RoutedResult;
+    const [job] = await q.submit({ prompt: 'small' });
+    await until(() => !q.active);
+    assert.deepEqual([job.status, job.note], ['done', '没能下载原图']);
   });
 
   test('one at a time per platform, stages, results and errors', async () => {
@@ -774,6 +802,17 @@ test('simultaneous studio changes merge switches against the latest settings', a
     studio.stop();
     await saveSettings({ disabledProviders: undefined, preferredProvider: undefined, preferredVideoProvider: undefined });
   }
+});
+
+test('what keeps the sidebar from the studio is in the log, once, however often its page asks', async (t) => {
+  const lines: string[] = [];
+  t.mock.method(process.stderr, 'write', (line: string) => lines.push(line) > 0);
+  for (let i = 0; i < 2; i++) {
+    const reply = await sidebarCall('studio_read', 'images', { ids: [] });
+    assert.equal(reply.content[0].text, '工作室请求失败，请重新打开侧栏。');
+  }
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^\S+ \[ERROR\] \[sidebar\] images failed Error: 图片参数无效/);
 });
 
 test('idle state polls release their listeners without waiting for another change', async () => {

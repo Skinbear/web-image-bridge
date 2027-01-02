@@ -331,6 +331,7 @@ async function cmdGen(argv: string[], kind: MediaKind): Promise<void> {
   result.savedFiles.forEach((f) => out(`  ${f}`));
   out(`  markdown: ${result.markdown.replaceAll('\n', '\n            ')}`);
   if (result.notes) out(`  note: ${result.notes}`);
+  if (result.warning) out(`  warning: ${result.warning}`);
 }
 
 const FLOW_OPTIONS = { model: { type: 'string' }, resolution: { type: 'string' }, count: { type: 'string' } } as const;

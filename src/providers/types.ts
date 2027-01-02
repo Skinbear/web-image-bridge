@@ -167,6 +167,8 @@ export interface GenerateResult extends Partial<Pick<GenerateVideoResult, 'estim
   videos?: SavedVideo[];
   durationMs: number;
   notes?: string;
+  /** For the user, in Chinese: what was saved is not the original. */
+  warning?: string;
 }
 
 export interface VideoMeta {

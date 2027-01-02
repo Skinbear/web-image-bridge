@@ -253,6 +253,7 @@ export class FlowPage {
     await this.need('promptBox');
     const title = await this.find('projectName', 5000);
     if (!title) return this.log.warn('the new project keeps the name that the site has given it');
+    await this.dismissOverlays(); // The site may show its news in front of a new project.
     await title.click({ timeout: CLICK_MS });
     await title.fill(name);
     await title.press('Enter');

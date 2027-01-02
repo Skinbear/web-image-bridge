@@ -224,6 +224,7 @@ async function exercise(page) {
   const factor = await page.getByLabel('缩放').locator('option:checked').innerText();
   assert.equal(factor, `${Math.round((await zoomed()) / 3)}%`, 'both zooms count, and the tools show the same scale');
   await button('返回本批图片').click();
+  three.note = '没能下载原图，保存的是网页截图。';
   finish(three);
   four.status = 'failed';
   four.error = { code: 'TIMEOUT', reason: '图片生成超时', recovery: [] };
@@ -232,6 +233,7 @@ async function exercise(page) {
   await shot('finished');
   brokenViews = 1;
   await button('查看第 3 张').click();
+  await page.getByText(three.note).waitFor();
   await page.getByText('这张图片暂时无法显示').waitFor();
   await page.waitForTimeout(600);
   assert.equal(brokenViews, 2, 'a picture that cannot be fetched is not asked for without end');

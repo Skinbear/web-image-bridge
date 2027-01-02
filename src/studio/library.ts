@@ -157,19 +157,19 @@ export class Library {
     };
   }
 
-  /** Files that are listed already are returned as they are. */
+  /** A file that is listed already is returned as it is. One of another size has taken the place of a deleted one: it gets an item of its own. */
   add(entries: readonly NewItem[]): Promise<LibraryItem[]> {
     return this.store.update((index) => {
       const known = new Map(index.items.map((i) => [pathKey(i.path), i]));
       return entries.map(({ references, ...entry }) => {
         const file = path.resolve(entry.path);
-        let item = known.get(pathKey(file));
-        if (!item) {
-          const from = (references ?? []).map((r) => known.get(pathKey(r))?.id).filter((id) => id !== undefined);
-          item = { id: newId(), createdAt: Date.now(), name: displayName(file, entry.prompt), ...entry, path: file, ...(from.length ? { references: from } : {}) };
-          index.items.push(item);
-          known.set(pathKey(file), item);
-        }
+        const listed = known.get(pathKey(file));
+        if (listed?.bytes === entry.bytes) return listed;
+        const from = (references ?? []).map((r) => known.get(pathKey(r))?.id).filter((id) => id !== undefined);
+        const item: LibraryItem = { id: newId(), createdAt: Date.now(), name: displayName(file, entry.prompt), ...entry, path: file, ...(from.length ? { references: from } : {}) };
+        if (listed) index.items.splice(index.items.indexOf(listed), 1);
+        index.items.push(item);
+        known.set(pathKey(file), item);
         return item;
       });
     });

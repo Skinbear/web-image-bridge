@@ -30,6 +30,12 @@ import { normalUserAgent, parseVisibility, visibilityArgs, type Visibility } fro
 const log = createLogger('keeper');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * So many questions in a row without an answer, one every 5 to 7 seconds, and the browser counts as hung. It is ended then,
+ * and its tasks with it. So it gets about two minutes while there are any: a computer with a lot to do is only slow.
+ */
+const HUNG_AFTER = { idle: 3, busy: 20 };
+
 // ----- headless user agent ---------------------------------------------------------------
 // Headless reports "HeadlessChrome/…". The normal UA can only be set by a launch switch if it is
 // to cover every tab and worker, but the version is only certain once the browser runs (the
@@ -207,7 +213,7 @@ async function keep(
     await sleep(5000);
     const busy = locksOn(target.id).length > 0;
     if (await cdpAlive(port)) failures = 0;
-    else if (++failures >= 3) return finish('DevTools endpoint unreachable');
+    else if (++failures >= HUNG_AFTER[locksOn(target.id).length ? 'busy' : 'idle']) return finish(`no answer from the browser, ${failures} times in a row`);
     // A client of an older version takes the folder away when it is done.
     void setDownloadFolder(downloads).catch(() => undefined);
     if (busy) lastBusy = Date.now();

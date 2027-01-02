@@ -27,7 +27,7 @@ interface Entry<T> extends Task {
   started: number;
   work: Promise<T>;
   stop: AbortController;
-  /** Of the newest call: an older one may have been given up. */
+  /** Of the newest call: an older one may have been given up. Without one nobody waits. */
   report?: Report;
   /** Somebody has the result: an equal call now wants another one. */
   fetched?: boolean;
@@ -42,13 +42,16 @@ export class LongCalls<T> {
   private readonly entries = new Set<Entry<T>>();
   private count = 0;
 
-  /** `newId` makes the ids that clients get. */
-  constructor(private readonly waitMs: number, private readonly newId: () => string = () => `task${++this.count}`) {}
+  /**
+   * `newId` makes the ids that clients get. With `keepMs` equal calls at the same time want a result each: a call only joins
+   * what nobody waits for any more, because the client gave up. A result is kept for it that long, a failure not at all.
+   */
+  constructor(private readonly waitMs: number, private readonly newId: () => string = () => `task${++this.count}`, private readonly keepMs?: number) {}
 
   async call(
     key: string, work: (report: Report, task: Task) => Promise<T>, report: Report, signal?: AbortSignal, { waitMs, once }: { waitMs?: number; once?: string } = {},
   ): Promise<LongResult<T>> {
-    let entry = this.find((e) => e.key === key && (!e.fetched || !!e.once));
+    let entry = this.find((e) => e.key === key && (!e.fetched || !!e.once) && !(this.keepMs && e.report));
     if (!entry) {
       signal?.throwIfAborted();
       if (once && this.find((e) => e.once === once)) throw usedKey();
@@ -60,6 +63,8 @@ export class LongCalls<T> {
       };
       added.work = work((message) => added.report?.(message), added);
       added.work.catch(() => undefined); // It is told to the next call, should nobody wait right now.
+      const forget = () => this.entries.delete(added);
+      if (this.keepMs) added.work.then(() => setTimeout(forget, this.keepMs).unref(), forget);
       this.entries.add((entry = added));
     }
     return this.wait(entry, report, signal, waitMs);
@@ -95,8 +100,16 @@ export class LongCalls<T> {
     const unfinished = () => ({ done: false as const, id: entry.id, seconds: Math.round((Date.now() - entry.started) / 1000) });
     if (signal?.aborted) return unfinished();
     entry.report = report;
+    const gone = () => {
+      if (entry.report === report) entry.report = undefined;
+    };
     let leave!: () => void;
-    const later = new Promise<typeof LATER>((resolve) => (leave = () => resolve(LATER)));
+    const later = new Promise<typeof LATER>((resolve) => {
+      leave = () => {
+        gone();
+        resolve(LATER);
+      };
+    });
     const timer = setTimeout(leave, waitMs);
     // A cancelled call must not take the result with it.
     signal?.addEventListener('abort', leave, { once: true });
@@ -110,7 +123,7 @@ export class LongCalls<T> {
       if (!signal?.aborted) this.entries.delete(entry);
       throw e;
     } finally {
-      if (entry.report === report) entry.report = undefined;
+      gone();
       clearTimeout(timer);
       signal?.removeEventListener('abort', leave);
     }

@@ -360,6 +360,7 @@ export function Canvas({ kind, image, job, index, overview, canGoBack }: {
         </div>
       )}
       {job?.fallbackReason && image && <p class="note bar">{job.fallbackReason}，这{video ? '个视频' : '张图'}由 {job.provider ? CHANNEL[job.provider] : '另一个渠道'} 完成。</p>}
+      {job?.note && image && <p class="note bar" data-warn>{job.note}</p>}
       {image && <ImageActions image={image} job={job} />}
     </section>
   );

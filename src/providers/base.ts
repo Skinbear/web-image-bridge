@@ -22,7 +22,7 @@ import { armDownload } from '../browser/downloads.js';
 import { QuotaWatcher, type QuotaHit } from './quota.js';
 import { configFor, selectorsFor, type ProviderConfig } from './config.js';
 import {
-  ProviderError, type GenerateOptions, type GenerateResult, type LoginState, type MediaKind, type ProviderErrorCode, type ProviderName, type RunHooks,
+  PROVIDER_LABEL, ProviderError, type GenerateOptions, type GenerateResult, type LoginState, type MediaKind, type ProviderErrorCode, type ProviderName, type RunHooks,
 } from './types.js';
 
 // ---------------------------------------------------------------------------
@@ -85,12 +85,16 @@ const CAPTCHA_GRACE_MS = 8000;
 const UPLOAD_SILENCE_MS = 10_000;
 const UPLOAD_TRIES = 3;
 
+/** Saved when the site does not give out the original. */
+const COPIES = { shown: '网页上显示的版本，通常比原图小', screenshot: '网页截图，没有原图清晰' };
+
 export abstract class BaseProvider {
   protected readonly log: Logger;
   protected cfg: ProviderConfig;
   private quota?: QuotaWatcher;
   /** What the running task makes. */
   protected kind: MediaKind = 'image';
+  private readonly copies = new Set<keyof typeof COPIES>();
   /** Files that the page shows no sign of are lost, not late: they are added again. */
   protected readonly losesFiles: boolean = true;
 
@@ -110,6 +114,7 @@ export abstract class BaseProvider {
     };
     const refs = opts.referenceImages ?? [];
     this.kind = opts.kind ?? 'image';
+    this.copies.clear();
     this.cfg = configFor(this.cfg, this.kind);
     const video = this.kind === 'video';
     // Only pictures are captured: next to a video they are its still, or a reference.
@@ -173,7 +178,7 @@ export abstract class BaseProvider {
         const dir = await this.saveDebugArtifacts(page, null, capture).catch(() => undefined);
         if (dir) notes.push(`debug: ${dir}`);
       }
-      return { provider: this.name, savedFiles, ...made, durationMs: Date.now() - started, notes: notes.join('; ') || undefined };
+      return { provider: this.name, savedFiles, ...made, durationMs: Date.now() - started, notes: notes.join('; ') || undefined, warning: this.warning };
     } catch (caught) {
       // Only reinterpret failures before the result is obtained.
       let e = caught;
@@ -873,6 +878,12 @@ export abstract class BaseProvider {
     throw new Error('clicked download, but no file or full-size response arrived within 90 s');
   }
 
+  /** What the user has to know about the files of this task. */
+  protected get warning(): string | undefined {
+    const copies = [...this.copies].map((copy) => COPIES[copy]);
+    return copies.length ? `没能下载原图，保存的是${copies.join('，还有')}。需要原图时，可以到 ${PROVIDER_LABEL[this.name]} 网页的历史对话里找。` : undefined;
+  }
+
   protected async downloadImage(
     context: BrowserContext,
     page: Page,
@@ -880,9 +891,14 @@ export abstract class BaseProvider {
     capture: NetworkImageCapture,
     total: number,
   ): Promise<Buffer> {
+    // Where the site has a download for the original, its page shows a smaller copy.
+    const shown = (b: Buffer): Buffer => {
+      if (this.cfg.nativeDownload) this.copies.add('shown');
+      return b;
+    };
     if (img.fromNetwork) {
       const b = capture.get(img.src);
-      if (isImage(b)) return b;
+      if (isImage(b)) return shown(b);
     }
 
     if (this.cfg.nativeDownload && !img.fromNetwork) {
@@ -916,10 +932,10 @@ export abstract class BaseProvider {
     const captured = capture.get(img.src);
     if (isImage(captured)) {
       this.log.info('saved via captured network response');
-      return captured;
+      return shown(captured);
     }
     const direct = await get(img.src);
-    if (isImage(direct)) return direct;
+    if (isImage(direct)) return shown(direct);
 
     try {
       const b64 = await page.evaluate(async (src: string) => {
@@ -931,7 +947,7 @@ export abstract class BaseProvider {
         return btoa(s);
       }, img.src);
       const b = Buffer.from(b64, 'base64');
-      if (isImage(b)) return b;
+      if (isImage(b)) return shown(b);
     } catch (e) {
       this.log.debug('in-page fetch failed', e);
     }
@@ -944,7 +960,7 @@ export abstract class BaseProvider {
       const b = best ? capture.get(best.url) : undefined;
       if (isImage(b)) {
         this.log.warn('saved via captured network image (display size, not the full-size download)');
-        return b;
+        return shown(b);
       }
     }
 
@@ -952,6 +968,7 @@ export abstract class BaseProvider {
     if ((await loc.count()) > 0) {
       this.log.warn('falling back to element screenshot (lossy)');
       await this.saveDebugArtifacts(page, new Error('download fell back to element screenshot'), capture).catch(() => undefined);
+      this.copies.add('screenshot');
       return loc.screenshot({ type: 'png' });
     }
     throw new ProviderError('DOWNLOAD_FAILED', `${this.name}: could not download ${img.src.slice(0, 120)}`);

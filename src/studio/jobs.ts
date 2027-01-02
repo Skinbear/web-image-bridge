@@ -201,6 +201,7 @@ export class JobQueue {
       const result = await (job.videoJob ? this.deps.fetch(job.videoJob, hooks) : this.deps.generate(this.route(job), job, hooks));
       job.provider = result.actualProvider;
       job.fallbackReason = result.fallbackReason;
+      job.note = result.warning;
       this.finish(job, 'done');
       // A file already saved by the provider must never invite a second generation.
       try {

@@ -215,7 +215,7 @@ Claude 左侧栏里的页面由 Claude 保存，卸载程序删不掉它。可�
 
 - **不要把 `.web-image-bridge` 文件夹发给任何人。** `profiles` 相当于你的登录状态，`debug` 里可能有邮箱和聊天标题。提 Issue 时只贴错误文字，截图先打码。
 - 提示词和参考文件会发送给使用的平台。图片自动切换时可能将同一份内容发给多个平台，Flow 没有扣积分就做不了的视频也会这样。只允许发给某个平台时，请指定平台并加 `--no-fallback`，MCP 调用传 `allow_fallback: false`。
-- 保存的图片优先取自网站下载按钮、原图链接或网络响应。仅在这些方式都不可用时才会尝试截取图片元素。截图可能低于原始分辨率。视频和 Muse 的图片总是保存原文件。Flow 的图片和视频里的 SynthID 水印原样保留。
+- 保存的图片优先取自网站下载按钮、原图链接或网络响应。仅在这些方式都不可用时才会尝试截取图片元素。截图可能低于原始分辨率。没能存下原图时，对话、命令行和工作台都会说明。视频和 Muse 的图片总是保存原文件。Flow 的图片和视频里的 SynthID 水印原样保留。
 - 每个后台浏览器运行时会在本机（`127.0.0.1`）开一个随机调试端口，外网连不上，但本机上的其他程序理论上可以访问。空闲 5 分钟（Flow 是 2 分钟）后自动关闭。
 - 打开工作室时，本机会运行一个只监听 `127.0.0.1` 的小服务，每次请求都要带随机口令，别的网页和电脑用不了它。10 分钟没人用就自动退出。
 - 使用工作室或管理菜单时，最多每 12 小时到 GitHub 查看一次有没有新版本：下载公开的程序压缩包（用 git 安装时是 `git fetch`）并比较版本号，不发送任何你的内容。设置 `WIB_UPDATE_CHECK=0` 可以关闭。点了「更新」才会安装。
@@ -341,7 +341,7 @@ node dist\cli.js video -P flow -p "红色纸船漂在湖面上" --resolution 360
 ```
 
 - 提示 `spawn node ENOENT` 时，把 `node` 换成 `where.exe node` 查到的完整路径。
-- 生图需要 30 秒～4 分钟，客户端的工具超时要足够长。视频一次调用最多等 45 秒，没做完就先返回，再由 AI 继续取。DeepSeek Harness 默认只有 60 秒，手动配置请参考 [templates/dsh_cordis.patch.yml](../templates/dsh_cordis.patch.yml)。
+- 生图需要 30 秒～4 分钟，客户端的工具超时要足够长。客户端先放弃时，图片会继续画完并保存。只要它放弃时发出了 MCP 的取消通知，AI 用完全相同的参数再调用一次，就会接着等那一张，不会多画，画好后保留 10 分钟。视频一次调用最多等 45 秒，没做完就先返回，再由 AI 继续取。DeepSeek Harness 默认只有 60 秒，手动配置请参考 [templates/dsh_cordis.patch.yml](../templates/dsh_cordis.patch.yml)。
 - [templates/SKILL.md](../templates/SKILL.md) 是给 AI 看的使用说明，可以作为 Skill 添加。
 - DeepSeek Harness 的侧栏插件会自动装好。自动安装失败时可以手动装：「插件」→「添加插件」，填入安装目录里 `dsh-plugin` 文件夹的完整路径。
 
@@ -359,7 +359,7 @@ Flow 暂停提交时，用 `query_web_image_studio` 的 `state` 操作传入 `{"
 
 使用 `save_settings` 和 `params: {"imageModels":{"flow":"nano-banana-2.1"}}` 可单独修改 Flow 的默认生图模型，其他渠道保持原样。模型名以 `list_models` 的结果为准。将对应值设为 `null` 时，ChatGPT 和 Gemini 恢复「跟随网页」，Flow 恢复 Nano Banana 3。
 
-`generate_web_image` 接受最多 8000 个字符的非空提示词和最多 10 张参考图（Flow 14 张）。路径请用绝对路径。`timeout_ms` 范围为 30000～900000。结果包含文件路径、实际使用的平台、耗时和图片尺寸。默认只返回 JSON，`return_preview: true` 时会尝试附带第一张图的 JPEG 缩略图。
+`generate_web_image` 接受最多 8000 个字符的非空提示词和最多 10 张参考图（Flow 14 张）。路径请用绝对路径。`timeout_ms` 范围为 30000～900000。结果包含文件路径、实际使用的平台、耗时和图片尺寸。没能存下原图时，`warning` 说明存的是什么。默认只返回 JSON，`return_preview: true` 时会尝试附带第一张图的 JPEG 缩略图。
 
 `generate_web_video` 每次调用最多等 `wait_seconds` 秒，默认 35，上限 45。没做完时返回 `status: "running"`、`job_id`、`charged` 和 `project_url`，视频会继续生成，用 `get_media_task` 继续等待或取回。没收到 `done` 之前，用相同参数再次调用 `generate_web_video` 也只会等同一段视频。收到 `done` 后再次调用会新建任务，传了相同的 `idempotency_key` 时除外。Flow 的任务在客户端重启后仍然有效。Muse 和 Gemini 的不行，重启后请先查看素材库、保存目录或网页历史，避免重复生成。
 
@@ -448,7 +448,7 @@ Flow 暂停提交时，用 `query_web_image_studio` 的 `state` 操作传入 `{"
 | 安装时提示 `destination path '$HOME\web-image-bridge;' already exists` | 旧版命令在命令提示符中会创建名称错误的文件夹。改用 [README 中的一键安装命令](../README.md#一键安装)，可自动清理该文件夹。 |
 | 一键安装时 `irm` 报错、一直没有反应，或被安全软件拦截 | 多半是当前网络打不开 `raw.githubusercontent.com`，设置代理后重试。仍不行或被拦截时，改用 [README](../README.md#一键安装) 里折叠的 `cmd` 命令，它不下载脚本 |
 | 移动了安装文件夹 | 在新位置运行 `install.bat`，选「重新安装 / 修复」 |
-| 客户端提示工具超时 | 图片或视频通常仍会保存，先看输出目录再重试 |
+| 客户端提示工具超时 | 图片或视频通常仍会保存，先看素材库或输出目录。要图片时也可以让 AI 用相同的参数再试一次，一般会接着等原来那张 |
 | 视频等了几分钟还没好 | 一般要 1～5 分钟，同时做几段会更久，Gemini 忙的时候可能要十几分钟。可以先做别的，做好后会出现在素材库里 |
 | 用 Gemini 做视频，回答「我是一个语言模型……」 | 它拒绝了这次请求。内容没有问题时，过一会儿再试，或换个说法。用视频当参考一直被拒时，可能是所在地区不支持，改用图片或 Muse |
 | 对话里不能播放视频 | 聊天窗口一般放不了本地视频。点回复里的链接打开文件，或到工作室里播放 |
@@ -478,7 +478,7 @@ npm run smoke:browser
 用户安装和更新的都是 `main` 分支上的源码，在自己的电脑上编译。推送到 `main` 就是发布，不使用 GitHub Releases 和 Actions。
 
 1. 同步更新 `package.json`、`package-lock.json` 和 `dsh-plugin/package.json` 的版本号。版本号变大，已安装的用户才会收到更新提示。
-2. 运行 `npm run typecheck`、`npm test`，构建后运行 `npm run smoke:mcp` 和 `npm run smoke:browser`。
+2. 运行 `npm run typecheck`、`npm test`，构建后运行 `npm run smoke:mcp` 和 `npm run smoke:browser`。`npm test` 和 `npm run smoke:browser` 要先后运行：同时跑会让电脑太忙，看时间的测试会失败。
 3. 把新增文件加入 Git，运行 `node scripts/stamp-release.mjs`，一并提交 `scripts/release.sha256`，然后推送。
 
 macOS 可以在克隆后运行 `node scripts/setup.mjs` 使用同一个菜单，尚未实测。代码结构和约定见 [AGENTS.md](../AGENTS.md)。

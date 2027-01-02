@@ -44,7 +44,7 @@ const RUN = { shared: true, replacedBy };
 
 const INSTRUCTIONS =
   'web-image-bridge 通过用户本机已登录的 ChatGPT / Gemini / Flow / Muse 网页账号生成图片，用 Flow、Muse 或 Gemini 生成视频，文件保存在本地。' +
-  '用 generate_web_image 生成或修改图片（每次 30 秒～4 分钟，不要重复调用同一请求），返回本地绝对路径；' +
+  '用 generate_web_image 生成或修改图片（每次 30 秒～4 分钟，不要重复调用，客户端自己等到超时的情况见它的说明），返回本地绝对路径；' +
   '用哪个渠道由用户决定，默认渠道写在各工具的说明里：除非用户自己点名，否则省略 provider，也不要因为某个渠道慢、超时或出错就自己换一个。未登录、额度耗尽或需要人机验证时程序会自动切换。图片都不用积分。' +
   // Not the setting itself: a client reads this text once, but the tool descriptions again after a change.
   'prompt 怎么写，按 generate_web_image 说明里「提示词润色」的状态来。每次都按用户这次的话重新画，不要沿用以前的提示词或图片，用户要求时除外。' +
@@ -156,6 +156,9 @@ const filename = z
 /** Whatever is made again costs time, and with Flow credits: more than one only when the user says so. */
 const count = z.number().int().min(1).max(4).optional();
 
+/** Waited for to the end (a timer can count 24 days). A client that gives up earlier gets its picture with the same call, for ten minutes. */
+const pictures = new LongCalls<GeneratedResult>(2 ** 31 - 1, newId, 10 * 60_000);
+
 const generateDescription = () =>
   '用用户登录的 ChatGPT（chatgpt.com/images）、Gemini（gemini.google.com/image）、Flow（flow.google.com）或 Muse（muse.ai）网页版生成或修改图片，原图保存到本地。' +
   channelRule() + '当前平台额度用完、未登录或出现人机验证时，程序会自动切换到下一个平台。只有用户明确点名平台时才传 provider。' +
@@ -164,12 +167,13 @@ const generateDescription = () =>
   '用户在工作室里停用的渠道，点名也不能用。默认后台运行。要视频时用 generate_web_video。' +
   promptRule() +
   '返回 JSON：markdown（要在回复里显示图片时原样粘贴，不要改动里面的路径）、provider / actualProvider（实际出图平台）、attemptedProviders、fallbackReason（发生切换时的原因）、savedFiles（绝对路径）、' +
-  'durationMs、notes、images（宽高与字节数）。耗时 30 秒～4 分钟，不要重复调用。' +
+  'durationMs、notes、images（宽高与字节数）、warning（没能存下原图时才有，要转告用户）。耗时 30 秒～4 分钟，不要重复调用。' +
+  '唯一的例外：客户端自己等到超时，没有收到本工具的任何结果。这时图片还在画，用完全相同的参数再调用一次，一般会接着等那一张，不会多画；收到 [TIMEOUT] 等错误时不算。' +
   '修改已有图片时把本地绝对路径放进 reference_images。同一平台的请求自动排队，不同平台可并行。默认不返回图片数据，' +
   'return_preview=true 时附带一张 ≤512px 的 JPEG 缩略图。\n' +
   "Generate or edit images with the user's own ChatGPT / Gemini / Flow / Muse web account in their logged-in local browser. Omit provider: " +
   'the user has chosen the channel in the settings. It switches by itself when quota runs out, login or verification is needed; never switch on your own after a slow or failed attempt, ask the user. Saves images ' +
-  'to disk and returns JSON with absolute paths and ready-made markdown. Takes 30 s – 4 min. Pass reference_images (absolute paths) to edit or use references.';
+  'to disk and returns JSON with absolute paths and ready-made markdown. Takes 30 s – 4 min. Only if your client gave up waiting and you got no reply at all: call again with exactly the same arguments, which usually goes on waiting for the same picture. Pass reference_images (absolute paths) to edit or use references.';
 
 const generateTool = server.registerTool(
   'generate_web_image',
@@ -218,13 +222,14 @@ const generateTool = server.registerTool(
       markdown: z.string(),
       durationMs: z.number(),
       notes: z.string().optional(),
+      warning: z.string().optional(),
       images: z.array(z.object({ path: z.string(), width: z.number().nullable(), height: z.number().nullable(), bytes: z.number() })),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
-  async (args, extra) => {
+  async ({ return_preview, timeout_ms, ...args }, extra) => {
     extra.signal.addEventListener('abort', () =>
-      log.warn('client cancelled generate_web_image; the generation continues and still saves its files'),
+      log.warn('client cancelled generate_web_image; the generation continues and still saves its files. The same call goes on with it'),
     );
 
     try {
@@ -238,12 +243,17 @@ const generateTool = server.registerTool(
         model: args.model,
         resolution: args.resolution,
         count: args.count as GenerateOptions['count'],
-        timeoutMs: args.timeout_ms,
+        timeoutMs: timeout_ms,
       };
-      const result = await generate({ provider: args.provider, allowFallback: args.allow_fallback }, opts, { onProgress: progressTo(extra) }, RUN);
-      const payload = { ...result };
+      const draw = (onProgress: (message: string) => void) => generate({ provider: args.provider, allowFallback: args.allow_fallback }, opts, { onProgress }, RUN).catch((e) => {
+        if (extra.signal.aborted) log.error('generate_web_image failed after its client gave up', e); // Perhaps nobody gets to hear it.
+        throw e;
+      });
+      const call = await pictures.call(JSON.stringify(args), draw, progressTo(extra), extra.signal);
+      if (!call.done) return { isError: true, content: [] }; // Nobody reads it: the client has given up.
+      const payload = { ...call.result };
       const content: Content[] = [{ type: 'text', text: JSON.stringify(payload, null, 2) }];
-      if (args.return_preview) content.push(...await preview(result.savedFiles[0]));
+      if (return_preview) content.push(...await preview(payload.savedFiles[0]));
       return { content, structuredContent: payload };
     } catch (e) {
       return failed('generate_web_image', e, args.provider === 'auto' ? undefined : args.provider);

@@ -298,6 +298,67 @@ test('an unclaimed video remains available even after a long pause between calls
   assert.deepEqual(await calls.call('a', async () => 'duplicate.mp4', () => {}), { done: true, result: 'first.mp4' });
 });
 
+test('equal pictures at the same time are each drawn, and one that its client has given up goes to the next equal call', async () => {
+  const finish: ((file: string) => void)[] = [];
+  const work = () => new Promise<string>((resolve) => finish.push(resolve));
+  const calls = new LongCalls<string>(60_000, undefined, 60_000);
+  const draw = (signal?: AbortSignal) => calls.call('a cat', work, () => undefined, signal);
+  const done = (result: string) => ({ done: true, result });
+
+  // "Draw three of them": nobody gets the picture of somebody else.
+  const clients = [new AbortController(), new AbortController()];
+  const given = clients.map((client) => draw(client.signal));
+  const kept = draw();
+  assert.equal(finish.length, 3);
+
+  // Two clients run out of time. The next calls may come in the same moment: each of them goes on with one of the two.
+  clients.forEach((client) => client.abort());
+  const again = [draw(), draw()];
+  assert.equal(finish.length, 3, 'nothing is drawn twice');
+  ['1.png', '2.png', '3.png'].forEach((file, i) => finish[i](file));
+  assert.deepEqual(await Promise.all([...again, kept]), ['1.png', '2.png', '3.png'].map(done));
+  assert.deepEqual((await Promise.all(given)).map((call) => call.done), [false, false]);
+
+  // Somebody has each of them, so the same words now mean another picture.
+  const another = draw();
+  assert.equal(finish.length, 4);
+  finish[3]('4.png');
+  assert.deepEqual(await another, done('4.png'));
+});
+
+test('a picture that nobody has fetched is kept for a while only, and its failure is no answer to the next call', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let made = 0;
+  const calls = new LongCalls<number>(60_000, undefined, 10_000);
+  const soon = () => new Promise<void>((resolve) => setImmediate(resolve));
+  /** The client gives up, and only then it ends. */
+  const giveUp = async (end: () => number) => {
+    const client = new AbortController();
+    const call = calls.call('a cat', () => soon().then(end), () => undefined, client.signal);
+    client.abort();
+    assert.equal((await call).done, false);
+  };
+  const draw = () => calls.call('a cat', async () => ++made, () => undefined);
+  const signedOut = () => { throw new Error('signed out'); };
+
+  await giveUp(() => ++made);
+  await soon();
+  t.mock.timers.tick(9_000);
+  assert.deepEqual(await draw(), { done: true, result: 1 }, 'it is there when the user says: try again');
+  await giveUp(() => ++made);
+  await soon();
+  t.mock.timers.tick(11_000);
+  assert.deepEqual(await draw(), { done: true, result: 3 }, 'hours later the same words are a new wish');
+  // The user may have signed in again in the meantime.
+  await giveUp(signedOut);
+  await soon();
+  assert.deepEqual(await draw(), { done: true, result: 4 });
+  // A call that waits for it is told, of course.
+  await giveUp(signedOut);
+  await assert.rejects(draw(), /signed out/);
+  assert.equal(made, 4);
+});
+
 test('the rule for prompts says what a video needs, and nothing more when polishing is off', () => {
   assert.match(promptRule(true, 'video'), /已开启.*动作怎样发展、镜头怎样移动、有什么声音/);
   assert.doesNotMatch(promptRule(true), /镜头怎样移动/);

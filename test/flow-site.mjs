@@ -428,7 +428,7 @@ function app() {
     } else manual();
     drawCards();
     $('.page-container').onscroll = drawCards;
-    if (state.quirks.news) later(300, () => dialog('flow-news-dialog', '新功能：试试看'));
+    if (state.quirks.news) dialog('flow-news-dialog', '新功能：试试看');
     if (state.quirks.stubborn) dialog('flow-terms-dialog', '请先确认新的条款', { stubborn: true });
     setInterval(() => refresh().then(drawCards, () => undefined), 250);
   }
